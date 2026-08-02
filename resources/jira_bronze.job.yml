@@ -1,0 +1,108 @@
+resources:
+  jobs:
+    # -----------------------------------------------------------------------
+    # Hourly: pull the changed issue family + refresh reference data, then let
+    # the declarative pipeline publish it.
+    # -----------------------------------------------------------------------
+    jira_bronze_ingest:
+      name: jira-bronze-ingest
+      # :17 rather than :00 - Atlassian explicitly asks integrations not to all
+      # fire at the top of the hour.
+      schedule:
+        quartz_cron_expression: "0 17 * * * ?"
+        timezone_id: UTC
+        pause_status: ${var.schedule_pause}
+
+      # Two extractors running at once would race on the watermark table.
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      performance_target: STANDARD
+      timeout_seconds: 10800
+
+      email_notifications:
+        on_failure:
+          - ${var.alert_email}
+
+      tasks:
+        - task_key: extract
+          python_wheel_task:
+            package_name: jira_bronze
+            entry_point: jira-extract
+            parameters:
+              - --site-url=${var.jira_site_url}
+              - --secret-scope=${var.secret_scope}
+              - --catalog=${var.catalog}
+              - --schema=${var.bronze_schema}
+              - --volume=${var.landing_volume}
+              - --lookback-minutes=${var.lookback_minutes}
+              - --backfill-chunk-days=${var.backfill_chunk_days}
+              # Stop starting new windows at this point and check-point cleanly.
+              # Must stay under timeout_seconds above, with room for the
+              # reference refresh that runs afterwards.
+              - --max-runtime-minutes=${var.max_runtime_minutes}
+              - --requests-per-second=${var.requests_per_second}
+              - --initial-load-from=${var.initial_load_from}
+          environment_key: default
+          # Transient Jira 5xx that outlive the client's own retries.
+          max_retries: 2
+          min_retry_interval_millis: 300000
+
+        - task_key: publish
+          depends_on:
+            - task_key: extract
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.jira_bronze.id}
+
+      environments:
+        - environment_key: default
+          spec:
+            # Serverless environment 4 and 5 both ship Python 3.12.
+            environment_version: "4"
+            dependencies:
+              - ../dist/*.whl
+
+    # -----------------------------------------------------------------------
+    # Daily: find deleted issues. Deliberately does NOT trigger the pipeline -
+    # two jobs contending for the same pipeline update is not worth the extra
+    # freshness. Tombstones are published by the next hourly run.
+    # -----------------------------------------------------------------------
+    jira_bronze_reconcile:
+      name: jira-bronze-reconcile
+      schedule:
+        quartz_cron_expression: "0 40 2 * * ?"
+        timezone_id: UTC
+        pause_status: ${var.schedule_pause}
+
+      max_concurrent_runs: 1
+      performance_target: STANDARD
+      timeout_seconds: 21600
+
+      email_notifications:
+        on_failure:
+          - ${var.alert_email}
+
+      tasks:
+        - task_key: reconcile
+          python_wheel_task:
+            package_name: jira_bronze
+            entry_point: jira-reconcile
+            parameters:
+              - --site-url=${var.jira_site_url}
+              - --secret-scope=${var.secret_scope}
+              - --catalog=${var.catalog}
+              - --schema=${var.bronze_schema}
+              - --volume=${var.landing_volume}
+              - --requests-per-second=${var.requests_per_second}
+              - --max-deletes-per-run=5000
+              # An issue must be missing from its project's sweep on this many
+              # consecutive runs before it is tombstoned.
+              - --delete-confirm-runs=${var.delete_confirm_runs}
+          environment_key: default
+
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "4"
+            dependencies:
+              - ../dist/*.whl

@@ -1,0 +1,31 @@
+# Tests
+
+Pure-Python tests. They do not touch Databricks or a real Jira site.
+
+```bash
+pip install -e ".[dev]"
+python tests/test_registry_and_landing.py   # SPECS registry, reference coverage, timezone, landing files
+python tests/test_client.py                 # mock Jira: auth, 429 retry, 410, pagination, loop guard
+python tests/test_backfill.py               # window planning, budget exhaustion, crash resumption
+python tests/test_reconcile.py              # delete safety: permission loss, quarantine, moves
+```
+
+`test_client.py` stands up a local HTTP server and asserts the client's
+rate-limit, retry and pagination behaviour. `test_registry_and_landing.py`
+asserts that every table in the Lakeflow Connect Jira reference is covered, that
+fan-out specs are declared after their parents, and that landed NDJSON has a
+well-formed envelope.
+
+`test_backfill.py` is the one to run after touching windowing or watermarks. It
+drives the extractor against a fake Jira and an in-memory watermark table, runs it
+repeatedly with an artificially tiny budget, kills it mid-scan, and asserts that
+every issue still lands exactly once and the watermark never goes backwards. It
+also asserts that steady state is still a single window, so the backfill machinery
+cannot silently regress normal incremental runs.
+
+`test_reconcile.py` guards the most dangerous code path in the repo. Jira returns
+404 for both "deleted" and "you cannot see this", so a naive reconciler will
+delete a whole project when a permission scheme changes. Test 1 is exactly that
+scenario and asserts zero tombstones; the rest cover the per-project ratio guard,
+quarantine across runs, cross-project moves, and a failed sweep. Run it after any
+change to `reconcile.py`.

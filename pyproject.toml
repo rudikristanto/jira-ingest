@@ -1,0 +1,36 @@
+[project]
+name = "jira_bronze"
+version = "1.0.0"
+description = "Jira Cloud -> Databricks bronze ingestion over the REST API"
+requires-python = ">=3.12"
+dependencies = [
+    "requests>=2.32",
+    # databricks-sdk and pyspark are provided by serverless compute; listed as
+    # dev extras only so local type-checking works.
+]
+
+[project.optional-dependencies]
+dev = [
+    "databricks-sdk>=0.30",
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+# Both spellings are registered so python_wheel_task.entry_point works whichever
+# convention you reach for.
+jira-extract = "jira_bronze.main:extract"
+jira-reconcile = "jira_bronze.main:reconcile"
+jira_extract = "jira_bronze.main:extract"
+jira_reconcile = "jira_bronze.main:reconcile"
+
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

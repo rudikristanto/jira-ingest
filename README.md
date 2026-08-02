@@ -1,0 +1,478 @@
+# Jira Cloud → Databricks bronze (REST API)
+
+Ingests Jira Cloud into a Unity Catalog `bronze` schema using the Jira REST API
+directly, instead of the Lakeflow Connect managed Jira connector. Same table set
+as [the managed connector's reference](https://docs.databricks.com/aws/en/ingestion/lakeflow-connect/jira-reference),
+**plus `issue_changelog`**, which the managed connector does not give you.
+
+| | |
+|---|---|
+| Platform | Databricks on AWS, Unity Catalog, serverless |
+| Source | Jira Cloud, `https://<your-site>.atlassian.net` |
+| Auth | Basic auth with an unscoped API token (`email:token`) |
+| Transform | Lakeflow Declarative Pipelines, Python 3.12 |
+| Deploy | Declarative Automation Bundle via the VS Code extension |
+| Target | `<catalog>.bronze.*` — 29 tables (28 from the reference + `issue_changelog`) |
+
+---
+
+## 1. Why the work is split the way it is
+
+The single most important design decision: **HTTP extraction is a job task, the
+transformation is a declarative pipeline.** They are not the same thing and
+should not live in the same file.
+
+A Lakeflow Declarative Pipeline is a *declarative graph*. The functions you
+decorate are evaluated to build a plan, and the engine decides when and how often
+to run them. That is exactly wrong for paginated HTTP with a stateful watermark:
+you need "call this once, in order, and remember where you stopped", plus
+independent retries and rate-limit backoff. Putting `requests` calls inside a
+`@dp.table` function means side effects during graph planning, no control over
+re-execution, and a full refresh that hammers Jira.
+
+So: a serverless Python task talks to Jira and writes immutable files to a
+Unity Catalog Volume. The pipeline then owns everything from the Volume onward,
+where declarative really pays off — Auto Loader for exactly-once file intake,
+`AUTO CDC` for upserts and deletes, automatic lineage, expectations, and
+recompute-from-source whenever you change a projection.
+
+Both tasks live in the **same Lakeflow job**, so operationally it is still one
+pipeline you run and monitor. The transformation half is explained in full in
+[docs/pipeline.md](docs/pipeline.md) — the three curated table patterns, refresh
+semantics, and what is safe to prune.
+
+```
+                        ┌──────────────────────────────────────────┐
+  Jira Cloud            │  Lakeflow job: jira-bronze-ingest        │
+  <site>.atlassian.net  │  (serverless, hourly)                    │
+        │               │                                          │
+        │  REST         │   task 1: extract  (python_wheel_task)   │
+        └──────────────►│      • /search/jql  (issues, closed win) │
+                        │      • /changelog/bulkfetch              │
+                        │      • /worklog/{updated,deleted,list}   │
+                        │      • 22 reference endpoints            │
+                        │            │                             │
+                        │            ▼  gzipped NDJSON             │
+                        │   /Volumes/<cat>/bronze/jira_raw/<entity>│
+                        │            │                             │
+                        │   task 2: publish  (pipeline_task)       │
+                        └────────────┼─────────────────────────────┘
+                                     ▼
+                        ┌──────────────────────────────────────────┐
+                        │  Lakeflow Declarative Pipeline           │
+                        │                                          │
+                        │  Auto Loader ─► bronze.raw_<entity>      │
+                        │   (text + parse_json → VARIANT)          │
+                        │        │                                 │
+                        │        ├─ AUTO CDC SCD1 ─► bronze.issues │
+                        │        ├─ latest-snapshot MVs ─► children│
+                        │        └─ latest-run MVs ─► reference     │
+                        └──────────────────────────────────────────┘
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │  Lakeflow job: jira-bronze-reconcile (serverless, daily)      │
+  │  full id sweep → verify each suspect → write tombstones       │
+  └──────────────────────────────────────────────────────────────┘
+```
+
+### Why VARIANT everywhere
+
+`raw_*` tables store the whole Jira object in a single `VARIANT` column, read as
+text and parsed with `parse_json`. Jira instances have hundreds of custom fields
+whose shapes change without warning; JSON schema inference would produce a
+thousand-column table that breaks on the next `customfield_10123`. One fixed
+schema, forever, and querying is still pleasant:
+
+```sql
+SELECT issue_key, payload:fields.customfield_10014::string AS epic_link
+FROM   main.bronze.issues;
+```
+
+---
+
+## 2. Repository layout
+
+```
+databricks.yml                       bundle root: variables, wheel artifact, targets
+setup.sql                            one-time schema + volume + grants
+pyproject.toml                       wheel definition, console scripts
+
+resources/
+  jira_bronze.job.yml                hourly ingest job + daily reconcile job
+  jira_bronze.pipeline.yml           serverless declarative pipeline
+
+src/jira_bronze/                     ← the wheel, used by jobs AND the pipeline
+  config.py                          job params + secret resolution
+  client.py                          HTTP: auth, throttle, retry, both paginations
+  landing.py                         NDJSON envelope + staged writes to the Volume
+  state.py                           watermark table, JQL timestamp rendering
+  specs.py                           declarative registry of the 22 reference tables
+  extract_full.py                    walks that registry
+  extract_incremental.py             issues, children, changelog, worklogs
+  reconcile.py                       delete detection
+  main.py                            jira-extract / jira-reconcile entrypoints
+
+pipelines/transformations/           ← the declarative pipeline
+  00_raw.py                          Auto Loader → raw_* streaming tables
+  10_issues.py                       AUTO CDC SCD1 → bronze.issues
+  20_issue_children.py               comments, links, watchers, field values,
+                                     changelog, worklogs
+  30_reference.py                    the 22 lookup tables
+
+docs/
+  pipeline.md                        how the declarative pipeline works, in depth
+  jira-api-pitfalls.md               rate limits, consistency, timezones, gotchas
+  queries.md                         how to query VARIANT + monitoring SQL
+  local-dev.md                       edit loop, adding a table, before-PR checks
+  scaling.md                         what to change as volume grows
+
+tests/                               pure-Python, no Databricks or Jira needed
+  test_client.py                     mock Jira: auth, 429 retry, 410, pagination
+  test_registry_and_landing.py       reference coverage, timezones, envelope
+```
+
+---
+
+## 3. One-time setup
+
+**a. Jira API token.** In Jira, *Profile → Security → Create and manage API
+tokens → Create API token*. Unscoped, so it inherits the creating user's
+permissions — that user's project visibility *is* your ingestion scope. Use a
+dedicated service account with Browse Projects on everything you want, not a
+person's account. If the token owner leaves, the pipeline stops.
+
+**b. Databricks secrets.**
+
+```bash
+databricks secrets create-scope jira
+databricks secrets put-secret jira jira-email      --string-value "svc-jira@example.com"
+databricks secrets put-secret jira jira-api-token  --string-value "ATATT3xFfGF0..."
+```
+
+**c. Schema and volume.** Run `setup.sql` in a SQL editor (edit the catalog and
+principal names first).
+
+**d. Local tooling.**
+
+```bash
+pip install build databricks-sdk
+```
+
+---
+
+## 4. Deploy from VS Code
+
+1. Install the **Databricks** extension, then *Databricks: Configure* and pick
+   your workspace + auth profile.
+2. Open this folder. The extension detects `databricks.yml` and shows the
+   **Bundle Resource Explorer**.
+3. Set your values in `databricks.yml` under `variables` — at minimum
+   `jira_site_url`, `catalog`, `alert_email`.
+4. Pick the target (`dev` by default) in the extension's status bar, then
+   **Deploy Bundle**. Equivalent CLI:
+
+   ```bash
+   databricks bundle validate -t dev
+   databricks bundle deploy   -t dev
+   ```
+
+5. In the Resource Explorer, run `jira_bronze_ingest`. Or:
+
+   ```bash
+   databricks bundle run jira_bronze_ingest -t dev
+   ```
+
+`dev` mode prefixes resource names with your username and force-pauses schedules,
+so a dev deploy cannot collide with prod. Promote with `-t prod`.
+
+> The first run starts the backfill and is **not expected to finish it**. Work is
+> chunked into check-pointed windows and bounded by `max_runtime_minutes`, so the
+> job stops cleanly and each subsequent scheduled run resumes where it left off.
+> A few years of history typically converges overnight. See
+> [§6](#6-how-incremental-works-and-how-backfill-works) and
+> [docs/scaling.md](docs/scaling.md).
+
+---
+
+## 5. What lands in `bronze`
+
+Two tiers, both in `bronze` as required.
+
+**`raw_<entity>` (29 streaming tables)** — append-only, every payload ever
+landed, `VARIANT` + envelope. This is your replay buffer and your audit trail.
+Never truncate it casually: it is what lets you re-derive every curated table
+without calling Jira again.
+
+**Curated tables (29)** — the ones you query.
+
+| Table | Model | Notes |
+|---|---|---|
+| `issues` | SCD1 via `AUTO CDC` | keyed on numeric issue **id** |
+| `issue_changelog` | latest snapshot per issue | one row per changed field per transition — *extra vs. the managed connector* |
+| `issue_comments` | latest snapshot per issue | body kept as ADF `VARIANT` |
+| `issue_field_values` | latest snapshot per issue | one row per populated system/custom field |
+| `issue_links` | latest snapshot per issue | |
+| `issue_watchers` | latest snapshot per issue | only fetched when `watchCount > 0` |
+| `issue_worklogs` | SCD1 + cascade | real deletes from `/worklog/deleted` |
+| `projects`, `boards`, `sprints`, `project_board`, `project_components`, `version`, `project_categories`, `project_roles`, `project_role_actor`, `project_permissions`, `permission_schemes`, `security_schemes`, `security_level`, `issue_fields`, `issue_types`, `status`, `status_category`, `priority`, `resolutions`, `users`, `user_group`, `application_roles` | full refresh, latest run wins | 22 tables from the declarative registry in `specs.py` |
+
+Plus `jira_sync_state` — the extractor's watermark table. Owned by the extractor,
+not the pipeline, so a pipeline full refresh does not silently trigger a backfill.
+
+Want SCD2 history on issues? One character: `stored_as_scd_type = 2` in
+`10_issues.py`. The target gains `__START_AT` / `__END_AT`.
+
+---
+
+## 6. How incremental works — and how backfill works
+
+Each run reads a **closed window**:
+
+```
+updated >= <last_watermark - lookback>  AND  updated <= <run_start, floored to the minute>
+ORDER BY created ASC
+```
+
+Four decisions are packed into that, and each one is load-bearing:
+
+- **Closed upper bound.** Without it, issues updated *while you are paging* keep
+  entering the result set and cursor pagination skips rows. It also gives an
+  unambiguous value to checkpoint — `run_start`, not "the largest `updated` I
+  happened to see".
+- **`ORDER BY created ASC`.** `created` is immutable. Sorting by `updated` means
+  sorting by the column you are filtering on and mutating, so rows move
+  underneath the cursor mid-scan.
+- **The `lookback` overlap** (default 90 min) re-reads recent data every run.
+  Jira's search index is eventually consistent, so an issue updated at 09:59 may
+  not be searchable at 10:00. Re-reading is free because the pipeline is
+  idempotent — `AUTO CDC` on the natural key.
+- **Watermarks are stored in a Delta table**, not a file, so retries are
+  idempotent (`MERGE`) and you can inspect the state when something looks off:
+
+  ```sql
+  SELECT * FROM main.bronze.jira_sync_state ORDER BY entity;
+  ```
+
+Worklogs are the exception: `/worklog/updated` and `/worklog/deleted` take an
+epoch-millis `since`, so they get their own watermarks and their own real delete
+feed. Both are check-pointed **per page**, and they run *before* issues so a huge
+issue backfill cannot starve them.
+
+### Backfill
+
+A from-the-beginning load is the same machinery, just more windows. The span is
+split into `backfill_chunk_days` chunks and **the watermark advances after each
+one**, so a run that hits `max_runtime_minutes` — or gets killed outright — keeps
+everything it finished. The next run resumes from there and the backfill converges
+over several runs.
+
+This is load-bearing, not a nicety. Check-pointing once at the end of the run
+would mean the job's own `timeout_seconds` kills a large backfill mid-scan, the
+watermark never moves, and the next run starts from the beginning again. It would
+never complete, and it would look like it was working.
+
+With `initial_load_from` empty, the first run also asks Jira for its oldest issue
+and anchors there rather than at the hard 1990 floor — the difference between
+planning ~440 mostly-empty windows and ~38 real ones. In steady state the whole
+span is a couple of hours, so it collapses to exactly one window and behaves like
+a plain incremental sync.
+
+Track it with `notes` in `jira_sync_state`, which carries `window=<from>..<to>
+(7/37)`.
+
+---
+
+## 7. How deletes work
+
+This is the hardest part of the system, so it gets its own section.
+
+Jira Cloud has **no "issues deleted since X" endpoint**. Webhooks would solve it
+but need a public HTTPS receiver, which we do not have. So deletes are found by
+reconciliation — and reconciliation has one very sharp edge.
+
+### Jira refuses to tell you *why* an issue is missing
+
+`GET /rest/api/3/issue/{id}` returns **404 "Issue does not exist or you do not
+have permission to see it."** for all of:
+
+- the issue was deleted;
+- the token lost Browse Projects on that project;
+- an issue security scheme now excludes the token's account;
+- the token was revoked or expired;
+- it is a JSM issue and the account lost agent access.
+
+The conflation is deliberate — a 403 would leak the fact that the issue exists.
+**A per-issue probe therefore cannot distinguish deletion from permission loss.**
+Any design that treats 404 as "deleted" will erase a project's history the first
+time somebody edits a permission scheme, and will do it silently.
+
+### So we decide at the project level, then wait
+
+Permission changes happen at a granularity we *can* observe — a project, a role, a
+security scheme. Four layers:
+
+**1. Sweep per project.** `project = "ABC" ORDER BY created ASC` with
+`fields: ["id"]`, 1000 ids per page. Bounded JQL (which enhanced search wants
+anyway) and it tells us that project's live population.
+
+**2. Guard per project, not globally.** If a project's live count drops below 80%
+of what bronze holds, that is a permission or configuration change — skip it and
+alert. A global check cannot catch this: losing one project out of ten is a 10%
+drop, nowhere near any sane global threshold, and every issue in it would be
+tombstoned.
+
+**3. Skip what we cannot see.** A project absent from `/project/search` is either
+deleted or hidden, and we cannot tell which, so we do nothing. Same for a sweep
+that errors — "I could not look" is never read as "there is nothing there".
+
+**4. Quarantine.** An issue must be missing on `delete_confirm_runs` (default 2)
+*consecutive* runs before it is tombstoned. Index lag, an in-flight move and a
+brief permission blip all resolve within a run; a real deletion does not. This is
+what keeps the residual single-issue cases — an issue security level applied to
+one ticket — from being destructive.
+
+Before tombstoning we also check the **global** live set: an issue missing from
+its recorded project has usually moved, not died, and we swept every project
+anyway so the check is free.
+
+### After that
+
+**Tombstones** are ordinary landed records with `_op = "D"`, so `apply_as_deletes`
+in `AUTO CDC` turns them into real row removals. Because the sequence is
+extraction order, a false positive **self-heals**: the next incremental run
+re-lands the issue with a higher sequence and it comes back.
+
+**Cascade deletes** are declarative. Every child table `leftsemi`-joins
+`bronze.issues`, so when an issue disappears its comments, links, watchers, field
+values, changelog and worklogs go with it. No triggers, no cleanup job.
+
+**Child deletes** (a comment removed while the issue lives) need no API support at
+all. Every time we touch an issue we re-land its *entire* child collection stamped
+with the run sequence, and the curated table is "the rows from the highest
+sequence for that issue". A deleted comment is simply absent from the newest
+snapshot.
+
+**Issue moves** are handled by not handling them. A move changes the key but keeps
+the numeric id, and every table is keyed on the id — so a move is just an update.
+
+**Reference data deletes** are free: those entities are re-read in full every run,
+and the curated view is "the newest run's rows".
+
+**Worklogs** are the one child with a real delete feed (`/worklog/deleted`), so
+they use it directly rather than inferring.
+
+## 8. Jira API pitfalls
+
+The full list, with what the code does about each, is in
+**[docs/jira-api-pitfalls.md](docs/jira-api-pitfalls.md)**. The three that bite
+hardest:
+
+1. **`/rest/api/3/search` is gone** — it returns `410`. Only
+   `/rest/api/3/search/jql` exists, it defaults to returning *only* `id` unless
+   you pass `fields`, and there is no `total` any more, only `nextPageToken`.
+2. **JQL date literals are evaluated in the token owner's timezone**, not UTC and
+   not the site default. If your service account sits in `Asia/Singapore` and you
+   pass a UTC watermark, every window is silently shifted eight hours. We read
+   `/rest/api/3/myself` and render watermarks in that zone.
+3. **Timestamps in payloads are offset-local**, e.g.
+   `2026-07-30T09:15:22.123+0800`. Cast them with the offset
+   (`yyyy-MM-dd'T'HH:mm:ss.SSSZ`) or every timestamp in bronze is wrong by the
+   offset.
+
+---
+
+## 9. Runbook
+
+**Force a full backfill of the issue family**
+
+```sql
+DELETE FROM main.bronze.jira_sync_state
+WHERE entity IN ('issues','issue_worklogs','issue_worklogs_deleted');
+```
+Then run `jira_bronze_ingest`. It re-discovers the origin and works through the
+windows over several runs. The raw tables keep the old records; `AUTO CDC` upserts
+over them, so nothing is lost in the meantime.
+
+**Backfill looks stuck**
+Check that the watermark is actually moving:
+```sql
+SELECT watermark_utc, rows_landed, notes FROM main.bronze.jira_sync_state
+WHERE entity = 'issues';
+```
+`notes` shows `(7/37)`. If the watermark advances every run, it is converging —
+just slowly; raise `max_runtime_minutes` or `backfill_chunk_days`. If it does
+*not* advance, the first window is too large to finish inside the budget: drop
+`backfill_chunk_days` to 7 or 1.
+
+**Rebuild curated tables without touching Jira**
+Full refresh the pipeline. Curated tables rebuild from `raw_*`; a full refresh of
+`raw_*` itself re-reads every file in the Volume. No pipeline action ever calls
+Jira. Details and the pruning trap: [docs/pipeline.md §7](docs/pipeline.md).
+
+**Reconcile skipped projects**
+Expected and protective — check `notes` in `jira_sync_state` for
+`issues_reconcile`, which carries the full stat block. `projects_skipped_ratio`
+or `projects_skipped_invisible` above zero means the token's visibility changed.
+Check, in order: is the token still valid; did the service account lose Browse
+Projects; was an issue security scheme added; was a project archived (we pass
+`status=live,archived`, so archiving alone is not the cause). Nothing was deleted
+for those projects — fix the permission and the next run proceeds normally.
+
+**Something is stuck in the delete quarantine**
+```sql
+SELECT * FROM main.bronze.jira_delete_quarantine ORDER BY consecutive_misses DESC;
+```
+Rows here are missing from their project's sweep but not yet confirmed deleted.
+A large, growing count with no tombstones usually means an issue security scheme
+is hiding issues one at a time rather than at project level.
+
+**Rate-limited (`429`) repeatedly**
+Lower `requests_per_second` in `databricks.yml`. The client already obeys
+`Retry-After` and backs off exponentially with jitter, so sustained 429s mean the
+steady-state rate is too high, usually during a first backfill. See
+[docs/scaling.md](docs/scaling.md).
+
+**Extractor succeeded, pipeline shows no new rows**
+Check the file landed: `LIST '/Volumes/<cat>/bronze/jira_raw/issues/'`. Files are
+written to `_staging/` first and moved, and Auto Loader only matches
+`*.jsonl.gz`, so a partially written file is never read.
+
+**"How do I query this?" / "is it actually running?"**
+See [docs/queries.md](docs/queries.md) — VARIANT access patterns, ADF text
+extraction, a cycle-time query off `issue_changelog`, plus the freshness,
+delete-audit and rate-limit checks worth bookmarking.
+
+**Costs look high**
+`issue_field_values` and `issue_changelog` are materialized views over full raw
+history and can recompute rather than update incrementally. That is the main
+lever — see [docs/scaling.md](docs/scaling.md).
+
+---
+
+## 10. Developing on it
+
+[docs/local-dev.md](docs/local-dev.md) covers the edit loop. The one thing worth
+knowing up front: the extractor runs on your laptop, the pipeline does not. Use
+the pipeline's **Validate** button for graph errors, and iterate on VARIANT
+projections in a SQL editor against `raw_issues` rather than through pipeline runs.
+
+Adding a reference table is one line in `specs.py` — `00_raw.py` and
+`30_reference.py` both iterate the registry.
+
+---
+
+## 11. Known limitations
+
+- **Attachments** are captured as metadata inside `issues.payload` only; binaries
+  are not downloaded.
+- **`issue_watchers` costs one request per watched issue.** There is no bulk
+  watchers endpoint. If you do not need it, delete the entry from
+  `CHILDREN` in `20_issue_children.py` and the `_emit_watchers` call.
+- **`changelog/bulkfetch` returns full history** for each requested issue, not
+  just recent entries. Cheap for normal issues, heavy for a five-year-old ticket
+  with 800 transitions. We only request it for issues that changed, and dedupe on
+  the composite key.
+- **Comment `total`-based top-up** does one extra paginated call per issue with
+  more comments than the search response returned (typically >20).
+- **Sub-minute freshness is not achievable** — JQL has minute resolution and the
+  search index is eventually consistent. Hourly is the honest target.

@@ -1,0 +1,36 @@
+resources:
+  pipelines:
+    jira_bronze:
+      name: jira-bronze
+      catalog: ${var.catalog}
+      schema: ${var.bronze_schema}
+      serverless: true
+      channel: CURRENT
+      continuous: false
+
+      # root_path makes the folder importable, so transformations can share
+      # helper modules if you add any.
+      root_path: ../pipelines
+      libraries:
+        - glob:
+            include: ../pipelines/transformations/**
+
+      # The extractor wheel is installed into the pipeline too - the
+      # transformations import jira_bronze.specs so the entity list is defined
+      # in exactly one place.
+      environment:
+        dependencies:
+          - ../dist/*.whl
+
+      configuration:
+        jira.landing_root: /Volumes/${var.catalog}/${var.bronze_schema}/${var.landing_volume}
+        # Jira timestamps carry an offset; normalise all display/parsing to UTC
+        # so nobody has to wonder which timezone a bronze timestamp is in.
+        spark.sql.session.timeZone: UTC
+
+      notifications:
+        - email_recipients:
+            - ${var.alert_email}
+          alerts:
+            - on-update-failure
+            - on-flow-failure

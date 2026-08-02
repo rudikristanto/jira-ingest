@@ -1,0 +1,181 @@
+# Scaling notes
+
+Sized for the mid-size case: roughly 100k–1M issues, hourly refresh. Here is what
+to change, and in what order, as you move away from that.
+
+## Where the time goes
+
+An hourly run costs, approximately:
+
+| Work | Requests |
+|---|---|
+| Changed issues (`/search/jql`, 100 per page, `*all` fields) | `changed / 100` |
+| Changelog (`/changelog/bulkfetch`, 500 ids per call) | `changed / 500` |
+| Comment top-ups (only issues with >20 comments) | ~1 per such issue |
+| Watchers (only issues with `watchCount > 0`) | **1 per such issue** |
+| Worklog deltas | 2 + `updated / 1000` |
+| Reference data (22 entities, fan-out over projects/boards/groups) | `~50 + 3×projects + 2×boards + groups` |
+
+The reference block is a fixed cost paid every hour. The daily sweep is
+`live_issues / 1000` requests plus one per delete candidate.
+
+## First things to tune
+
+**1. Stop refreshing reference data hourly.** It is the biggest fixed cost and it
+changes daily at most. Add `--full-refresh-reference=false` to the hourly job's
+parameters and create a third job that runs `jira-extract` with
+`--full-refresh-reference=true` once a day. (`extract_incremental` and
+`extract_full` are already independent.)
+
+**2. Drop watchers.** One request per watched issue is the worst ratio in the whole
+extractor and watchers are rarely analysed. Remove `issue_watchers` from `CHILDREN`
+in `20_issue_children.py` and the `_emit_watchers(...)` call in
+`extract_incremental._emit_issue`.
+
+**3. Trim the fields you request.** `*all` is convenient and expensive. If you know
+which custom fields matter, replace `ISSUE_FIELDS` with an explicit list — payload
+size drops a lot and so does the per-request cost.
+
+**4. Raise `requests_per_second` carefully.** Default 8 is conservative. Burst
+limits are per tenant *and shared with every other integration on your site*, so
+going up is a negotiation with your Jira admin, not just a config change. Watch for
+`RateLimit-Reason: jira-burst-based` in the task logs.
+
+## The first backfill
+
+The first run is the only one that looks nothing like steady state, and it is
+designed to **not** finish in one go.
+
+### How it works
+
+The extractor plans the span from its start date to now as a series of
+`backfill_chunk_days` windows (30 by default) and **check-points the watermark
+after each one**. It works through as many windows as `max_runtime_minutes`
+allows, then stops cleanly. The next scheduled run resumes from the last
+completed window. A three-year history is ~37 windows; at an hour apart, a
+backfill that gets through five windows per run completes overnight without
+anyone touching it.
+
+That is the whole reason the watermark advances per window rather than per run.
+Check-pointing only at the end would mean a run killed by `timeout_seconds` loses
+everything it did, and a large instance would restart from the beginning forever.
+
+### Where it starts
+
+With `initial_load_from` empty, the first run asks Jira for its single oldest
+issue (`ORDER BY created ASC`, `fields: ["created"]`, one row) and anchors the
+backfill a day before that. Nothing can be updated before it was created, so this
+is a sound lower bound — and it matters: anchoring at the hard floor of 1990
+would plan ~440 mostly-empty windows for a site created in 2023, versus ~38 real
+ones. The probe happens once, only when the watermark is NULL.
+
+Set `initial_load_from` when you want *less* than all history:
+
+```yaml
+variables:
+  initial_load_from:
+    default: "2023-01-01"
+```
+
+It is a floor, not a slice — the window still runs to now. It only takes effect
+when there is no watermark yet, so changing it later does nothing until you clear
+the state row.
+
+### Watching it
+
+```sql
+SELECT entity, watermark_utc, rows_landed, notes
+FROM   main.bronze.jira_sync_state WHERE entity = 'issues';
+```
+
+`notes` carries `window=<from>..<to> (7/37)`. If `watermark_utc` climbs every run,
+it is converging; work out the ETA from the step size.
+
+### Tuning it
+
+| Symptom | Change |
+|---|---|
+| Backfill too slow | raise `max_runtime_minutes` (stay under `timeout_seconds`), raise `backfill_chunk_days` |
+| Run killed mid-window | lower `max_runtime_minutes` — the task should stop itself, not be killed |
+| One window too big to finish | lower `backfill_chunk_days` to 7 or 1 for dense periods |
+| Sustained 429s during backfill | lower `requests_per_second` to 4; a multi-hour scan at a high steady rate is what burst limits exist to stop |
+
+Windows are wall-clock, not row-count, so a busy recent month and a quiet 2019
+month are the same size. Recent windows are the slow ones.
+
+### Re-running a backfill
+
+```sql
+DELETE FROM main.bronze.jira_sync_state
+WHERE entity IN ('issues','issue_worklogs','issue_worklogs_deleted');
+```
+
+Then run the job. Origin discovery kicks in again. Nothing is lost — the raw
+tables and the Volume still hold everything, and re-landed rows upsert on the
+same keys.
+
+## When the child materialized views get expensive
+
+`issue_field_values` and `issue_changelog` are the two that grow fastest — field
+values are `issues × populated_fields`, changelog is `issues × transitions ×
+fields_changed`. Both are materialized views defined as "latest snapshot per
+issue", which can mean a recompute over the whole `raw_*` history on refresh.
+
+Two options, in increasing order of effort:
+
+**a. Prune superseded snapshots — carefully.** The snapshot logic only needs the
+*newest* `_seq` per issue, so older raw rows are replay insurance rather than
+correctness. But prune by supersession, never by age:
+
+```sql
+-- Safe: keeps exactly the newest snapshot per issue.
+DELETE FROM main.bronze.raw_issue_field_values AS r
+WHERE _seq < (SELECT max(_seq) FROM main.bronze.raw_issue_field_values x
+              WHERE x._parent_key = r._parent_key);
+```
+
+```sql
+-- WRONG. An issue not touched in 30 days has no snapshot left, so its field
+-- values vanish entirely the next time the view is rebuilt.
+DELETE FROM main.bronze.raw_issue_field_values
+WHERE _extracted_at < current_timestamp() - INTERVAL 30 DAYS;
+```
+
+The age-based form looks equivalent and is a data-loss bug: curated child tables
+are defined as "the newest snapshot per parent", so deleting a parent's only
+snapshot deletes its children.
+
+Also mind **which** raw tables can be pruned at all. Pattern B and C sources are
+read in batch (`spark.read`), so deletes are fine. `raw_issues` and
+`raw_issue_worklogs` are read with `spark.readStream`, and deleting from them
+breaks the stream outright — see [pipeline.md §7](pipeline.md#7-refresh-semantics--read-this-before-clicking-anything).
+Don't prune those; the Volume files are the archive.
+
+**b. Switch to streaming + AUTO CDC.** Trade correct child-delete detection for
+incremental processing. Replace the materialized view with the same pattern
+`issue_worklogs` uses: a `create_streaming_table` + `create_auto_cdc_flow` keyed on
+the child id. Deleted children then linger until you clean them up, which for
+changelog is fine (changelog entries are effectively immutable) and for field
+values is not (clearing a field would leave the old value behind).
+
+A reasonable end state is: `issue_changelog` streaming (append-only anyway),
+everything else left as snapshots.
+
+## Beyond ~2M issues or sub-hourly freshness
+
+At that point the honest answer is that polling stops being the right shape:
+
+- **Webhooks** (`jira:issue_updated`, `jira:issue_deleted`) turn both the
+  incremental scan and the whole reconciliation job into an event stream. That was
+  ruled out here for lack of an HTTPS receiver; if that changes, the landing-zone
+  contract in `landing.py` is exactly what a Lambda would write, so the pipeline
+  side needs no changes at all — a webhook receiver writing the same envelope
+  drops straight in.
+- **Parallelise by project.** Run the extractor per project group with separate
+  watermark rows. `state.py` is already keyed by entity name, so
+  `issues:PROJ-GROUP-A` works with no schema change. Mind the shared burst bucket:
+  parallelism does not raise your rate limit, it just spends it faster.
+- **Reconsider Lakeflow Connect.** If none of the reasons you avoided the managed
+  connector still apply, it does the operational work for you. The one thing it
+  will not give you is `issue_changelog`, which you can keep running from this
+  repo alongside it.

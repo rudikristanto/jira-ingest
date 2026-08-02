@@ -1,0 +1,89 @@
+# Declarative Automation Bundle (formerly Databricks Asset Bundles).
+# Deploy with the Databricks extension for VS Code, or `databricks bundle deploy -t dev`.
+
+bundle:
+  name: jira-bronze
+
+include:
+  - resources/*.yml
+
+# The extractor ships as a wheel so both the job tasks and the pipeline can
+# import the same code. Requires `pip install build` locally (or in CI).
+artifacts:
+  jira_bronze_wheel:
+    type: whl
+    path: .
+    build: python3 -m build --wheel
+
+variables:
+  catalog:
+    description: Unity Catalog catalog that holds the bronze schema.
+    default: main
+  bronze_schema:
+    description: Target schema. Everything lands here.
+    default: bronze
+  landing_volume:
+    description: UC managed volume used as the raw landing zone.
+    default: jira_raw
+  jira_site_url:
+    description: Your Jira Cloud site, e.g. https://acme.atlassian.net (never api.atlassian.com).
+    default: https://CHANGE-ME.atlassian.net
+  secret_scope:
+    description: Databricks secret scope holding jira-email and jira-api-token.
+    default: jira
+  alert_email:
+    description: Where failures are sent.
+    default: data-platform@example.com
+  requests_per_second:
+    description: Client-side throttle. Keep well under Jira's per-endpoint burst limits.
+    default: "8"
+  lookback_minutes:
+    description: Overlap re-read on every run, to absorb Jira's eventually consistent index.
+    default: "90"
+  initial_load_from:
+    description: >-
+      ISO date floor for the first backfill, e.g. 2020-01-01. Empty means all
+      history, and the extractor discovers the real start date from your oldest
+      issue rather than crawling from 1990.
+    default: ""
+  backfill_chunk_days:
+    description: Size of one check-pointed extraction window. Smaller = finer resume granularity.
+    default: "30"
+  delete_confirm_runs:
+    description: >-
+      Consecutive reconcile runs an issue must be missing before it is treated as
+      deleted. Jira returns 404 for both "deleted" and "you cannot see this", so
+      this quarantine is what keeps a permission change from erasing history.
+    default: "2"
+  max_runtime_minutes:
+    description: >-
+      Wall-clock budget for the extract task. It stops starting new windows at
+      this point and check-points, so a long backfill resumes on the next run
+      instead of being killed mid-window. Keep below the job timeout.
+    default: "120"
+  schedule_pause:
+    description: UNPAUSED in prod, PAUSED in dev.
+    default: PAUSED
+
+targets:
+  dev:
+    mode: development
+    default: true
+    # In development mode resources are prefixed with your username and
+    # schedules are paused, so a dev deploy cannot disturb prod.
+    variables:
+      schedule_pause: PAUSED
+
+  prod:
+    mode: production
+    variables:
+      schedule_pause: UNPAUSED
+    # Uncomment and set for a shared prod workspace:
+    # workspace:
+    #   host: https://your-workspace.cloud.databricks.com
+    #   root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+    # run_as:
+    #   service_principal_name: <sp-application-id>
+    permissions:
+      - level: CAN_VIEW
+        group_name: users

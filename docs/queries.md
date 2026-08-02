@@ -1,0 +1,240 @@
+# Querying and monitoring
+
+Two halves: how to get data out of the `VARIANT` columns, and the handful of
+queries you actually want when something looks wrong.
+
+---
+
+## Part 1 — Querying `VARIANT`
+
+Every table carries a `payload` column holding the verbatim Jira object. The
+curated columns are conveniences; `payload` is the source of truth.
+
+**Colon path + cast.** `:` walks the document, `::` casts out of `VARIANT`:
+
+```sql
+SELECT issue_key,
+       payload:fields.customfield_10014::string AS epic_link,
+       payload:fields.customfield_10020::double AS story_points
+FROM   main.bronze.issues
+WHERE  project_key = 'ABC';
+```
+
+**Find the custom field id first.** Nobody remembers `customfield_10014`:
+
+```sql
+SELECT id, name, payload:schema.type::string AS field_type
+FROM   main.bronze.issue_fields
+WHERE  lower(name) LIKE '%story point%';
+```
+
+**Arrays.** Explode straight out of the VARIANT:
+
+```sql
+SELECT i.issue_key, c.value:name::string AS component
+FROM   main.bronze.issues i,
+       LATERAL variant_explode(i.payload:fields.components) AS c;
+```
+
+**Atlassian Document Format.** Descriptions and comment bodies are nested
+documents, not strings — `::string` gives you JSON text, not prose. Pull the leaf
+text nodes:
+
+```sql
+SELECT comment_id, issue_id,
+       concat_ws(' ', collect_list(n.value:text::string)) AS body_text
+FROM   main.bronze.issue_comments c,
+       LATERAL variant_explode(c.body_adf:content) AS blk,
+       LATERAL variant_explode(blk.value:content)  AS n
+WHERE  n.value:type::string = 'text'
+GROUP  BY comment_id, issue_id;
+```
+
+That handles one nesting level. Bullet lists and tables nest deeper — worth a
+recursive UDF in silver rather than repeating this everywhere.
+
+**Field values, long form.** `issue_field_values` is the pivot-friendly shape:
+
+```sql
+SELECT v.issue_id, f.name AS field_name, v.value_string, v.value_json
+FROM   main.bronze.issue_field_values v
+JOIN   main.bronze.issue_fields f ON f.id = v.field_id
+WHERE  v.issue_id = '10042';
+```
+
+### The payoff query: cycle time from the changelog
+
+This is the thing the managed connector cannot give you — time spent in each
+status, derived from `issue_changelog`:
+
+```sql
+WITH transitions AS (
+  SELECT issue_id,
+         changed_at,
+         to_value   AS status,
+         lead(changed_at) OVER (PARTITION BY issue_id ORDER BY changed_at) AS next_change
+  FROM   main.bronze.issue_changelog
+  WHERE  field_name = 'status'
+)
+SELECT t.issue_id,
+       i.issue_key,
+       t.status,
+       round(sum(timestampdiff(SECOND, t.changed_at,
+                               coalesce(t.next_change, current_timestamp())))
+             / 86400.0, 2) AS days_in_status
+FROM   transitions t
+JOIN   main.bronze.issues i ON i.issue_id = t.issue_id
+GROUP  BY t.issue_id, i.issue_key, t.status;
+```
+
+Other things the changelog unlocks cheaply: reopen counts
+(`field_name = 'status' AND to_value = 'Reopened'`), assignee churn, sprint
+scope-change (`field_name = 'Sprint'`), and estimate revisions.
+
+---
+
+## Part 2 — Monitoring
+
+### Is it fresh?
+
+```sql
+SELECT entity,
+       watermark_utc,
+       last_success_at,
+       timestampdiff(MINUTE, watermark_utc, current_timestamp()) AS watermark_lag_min,
+       rows_landed,
+       notes
+FROM   main.bronze.jira_sync_state
+ORDER  BY entity;
+```
+
+Healthy hourly run: `watermark_lag_min` under ~120 (one interval plus the
+lookback). Persistently climbing means the extract task is failing or timing out —
+check the job run, not the pipeline.
+
+### Did anything actually land?
+
+```sql
+SELECT _entity,
+       count(*)          AS records,
+       max(_extracted_at) AS newest,
+       count(DISTINCT _run_id) AS runs
+FROM   main.bronze.raw_issues
+WHERE  _extracted_at > current_timestamp() - INTERVAL 24 HOURS
+GROUP  BY _entity;
+```
+
+Zero rows with a healthy watermark is normal on a quiet hour. Zero rows for a day
+is not.
+
+Landing zone directly, when you suspect the writer rather than Auto Loader:
+
+```sql
+LIST '/Volumes/main/bronze/jira_raw/issues/';
+```
+
+Files are staged then moved and Auto Loader only matches `*.jsonl.gz`, so you
+should never see a partial file. A non-empty `_staging/` directory means a run
+died mid-flush — safe to delete.
+
+### Delete audit
+
+Every tombstone is a permanent record in the raw layer, so deletions are fully
+auditable even though the curated row is gone:
+
+```sql
+SELECT _key AS issue_id, _extracted_at AS tombstoned_at, _run_id
+FROM   main.bronze.raw_issues
+WHERE  _op = 'D'
+ORDER  BY _extracted_at DESC;
+```
+
+Reconcile outcomes, run by run:
+
+```sql
+SELECT last_success_at, rows_landed AS confirmed_deletes, notes
+FROM   main.bronze.jira_sync_state
+WHERE  entity = 'issues_reconcile';
+```
+
+`notes` carries the full stat block. The fields to watch:
+
+| Field | Meaning if non-zero |
+|---|---|
+| `projects_skipped_invisible` | the token lost sight of a whole project — nothing deleted for it |
+| `projects_skipped_ratio` | a project's live count collapsed; permission or scheme change |
+| `projects_skipped_sweep_failed` | transient API failure; that project was left alone |
+| `moved` | issues that changed project rather than being deleted |
+| `quarantined` | missing this run, not yet confirmed |
+| `tombstoned` | missing long enough to be treated as deleted |
+
+A `quarantined` count that stays high while `tombstoned` stays at zero means
+something is hiding issues from the token one at a time — usually an issue
+security scheme — not that people are deleting things.
+
+What is currently pending deletion:
+
+```sql
+SELECT issue_id, project_key, consecutive_misses, first_missing_at
+FROM   main.bronze.jira_delete_quarantine
+ORDER  BY consecutive_misses DESC, first_missing_at;
+```
+
+Resurrections — a false positive that self-healed:
+
+```sql
+WITH ops AS (
+  SELECT _key, _op, _seq,
+         lag(_op) OVER (PARTITION BY _key ORDER BY _seq) AS prev_op
+  FROM   main.bronze.raw_issues
+)
+SELECT _key AS issue_id, count(*) AS resurrections
+FROM   ops WHERE prev_op = 'D' AND _op = 'U'
+GROUP  BY _key ORDER BY resurrections DESC;
+```
+
+A handful is the mechanism working as designed. Many, repeatedly, means
+`lookback_minutes` is too short for your instance's index lag.
+
+### Rate limits and API cost
+
+The client logs every retry with its `RateLimit-Reason`. In the job run output,
+look for `retryable 429 ... reason=jira-burst-based` and the
+`jira api requests this run: N` line at the end of each task. If N is climbing
+run over run without the changed-issue count climbing, something is fanning out
+more than you think — usually watchers or comment top-ups.
+
+### Pipeline health
+
+```sql
+SELECT timestamp, event_type, message
+FROM   event_log(TABLE(main.bronze.issues))
+WHERE  event_type IN ('flow_progress', 'update_progress')
+  AND  timestamp > current_timestamp() - INTERVAL 6 HOURS
+ORDER  BY timestamp DESC LIMIT 50;
+```
+
+Expectation failures (rows dropped for a null key or sequence) surface in the same
+log under `flow_progress` → `data_quality`. Any non-zero count there means the
+landing envelope is malformed, which should be impossible — treat it as a bug in
+`landing.py`, not as bad source data.
+
+### A crude but useful cross-check
+
+Compare bronze against Jira's own count for a project. `approximate-count` is
+cheap and close enough to spot a systematic gap:
+
+```bash
+curl -s -u "$JIRA_EMAIL:$JIRA_TOKEN" \
+  -X POST "https://acme.atlassian.net/rest/api/3/search/approximate-count" \
+  -H 'Content-Type: application/json' \
+  -d '{"jql":"project = ABC"}'
+```
+
+```sql
+SELECT count(*) FROM main.bronze.issues WHERE project_key = 'ABC';
+```
+
+Bronze slightly lower right after an hourly run is expected (index lag). Bronze
+*higher* means tombstones are not being applied — check that the reconcile job is
+running and not aborting on the ratio guard.
