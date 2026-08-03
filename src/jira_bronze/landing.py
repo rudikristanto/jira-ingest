@@ -93,9 +93,19 @@ class LandingWriter:
     ) -> None:
         self.write(entity, key, None, op="D", parent_key=parent_key)
 
-    def close(self) -> None:
+    def flush(self) -> None:
+        """Force every buffered record out into the entity directories.
+
+        Buffers normally drain on size alone, so a caller that is about to
+        record a check-point needs this: once it returns, the rows are in the
+        volume, and a watermark written afterwards cannot claim more than has
+        actually landed.
+        """
         for entity in list(self._buffers):
             self._flush_entity(entity)
+
+    def close(self) -> None:
+        self.flush()
         shutil.rmtree(self.staging, ignore_errors=True)
         log.info("landed records: %s", dict(sorted(self.counts.items())))
 

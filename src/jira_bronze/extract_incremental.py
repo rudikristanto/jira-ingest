@@ -7,13 +7,14 @@ Work is done in **bounded, checkpointed windows**::
     updated >= <window start>  AND  updated <= <window end>
     ORDER BY created ASC
 
-The watermark advances after *each* window, not at the end of the run. That is
-what makes a from-the-beginning backfill possible: a first run against a decade of
-history is hundreds of windows, the job will not get through them in one go, and
-it does not need to - it works through as many as its time budget allows, records
-exactly how far it got, and the next scheduled run resumes from there. A backfill
-converges over several runs instead of restarting from scratch every time it is
-killed.
+The watermark advances after *each* window, not at the end of the run. A run works
+through every window it plans - there is no wall-clock budget that stops it early
+- but the per-window check-point is what makes a from-the-beginning backfill
+survivable. A first run against a decade of history is hundreds of windows, and if
+the job's own `timeout_seconds` kills it partway through, the next scheduled run
+resumes from the last completed window instead of restarting from scratch. Landed
+rows are flushed before the watermark moves, so a check-point never claims more
+than is durably in the volume.
 
 In steady state the whole span is a couple of hours, so it collapses to a single
 window and behaves exactly like a plain incremental sync.
@@ -34,7 +35,6 @@ Why the JQL looks the way it does:
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -104,16 +104,8 @@ class IncrementalExtractor:
         self.cfg = cfg
         self.tz = client.account_timezone
         self.run_start = floor_to_minute(datetime.now(UTC))
-        self.deadline = time.monotonic() + cfg.max_runtime_minutes * 60
 
     # ------------------------------------------------------------------- run
-
-    @property
-    def out_of_time(self) -> bool:
-        return time.monotonic() >= self.deadline
-
-    def _budget_left(self) -> str:
-        return f"{max(0.0, (self.deadline - time.monotonic()) / 60):.1f} min"
 
     def run(self) -> None:
         # Worklogs first, deliberately. They are cheap and bounded, so running
@@ -128,8 +120,8 @@ class IncrementalExtractor:
         """Oldest `created` date the token can see.
 
         A backfill anchored at DEFAULT_BACKFILL_FROM plans hundreds of windows
-        across years that predate the Jira site, and the run budget has to walk
-        through every one of them before it reaches real data. One request for
+        across years that predate the Jira site, and the run has to walk through
+        every one of them before it reaches real data. One request for
         the single oldest issue collapses that. Nothing can be *updated* before
         it was *created*, so min(created) is a sound lower bound for an
         `updated` scan.
@@ -180,27 +172,22 @@ class IncrementalExtractor:
 
         if len(windows) > 1:
             log.info(
-                "issues: BACKFILL MODE - %s windows of %s days covering %s to %s, "
-                "budget %s. This spans several runs; the watermark advances after "
-                "each window.",
+                "issues: BACKFILL MODE - %s windows of %s days covering %s to %s. "
+                "The run works through all of them; the watermark advances after "
+                "each one, so a run cut short resumes from where it stopped.",
                 len(windows), self.cfg.backfill_chunk_days,
-                start.date(), self.run_start.date(), self._budget_left(),
+                start.date(), self.run_start.date(),
             )
 
-        done = 0
         grand_total = 0
         for index, (w_start, w_end) in enumerate(windows, start=1):
-            if self.out_of_time:
-                log.warning(
-                    "issues: time budget spent after %s/%s windows. Watermark sits at "
-                    "%s; the next run resumes from there.",
-                    done, len(windows), windows[done - 1][1] if done else start,
-                )
-                break
-
             total = self._extract_window(w_start, w_end, index, len(windows))
             grand_total += total
-            done += 1
+
+            # Flush first: nothing stops this run gracefully any more, so if the
+            # job's timeout kills it, the watermark must not already claim a
+            # window whose rows are still sitting in the writer's buffer.
+            self.writer.flush()
 
             # Check-point per window. This is the difference between a backfill
             # that converges and one that restarts from the beginning forever.
@@ -211,15 +198,11 @@ class IncrementalExtractor:
                 rows_landed=total,
                 notes=(
                     f"window={w_start.isoformat()}..{w_end.isoformat()} "
-                    f"({done}/{len(windows)}) tz={self.tz}"
+                    f"({index}/{len(windows)}) tz={self.tz}"
                 ),
             )
 
-        remaining = len(windows) - done
-        log.info(
-            "issues: %s changed across %s window(s); %s window(s) left for the next run",
-            grand_total, done, remaining,
-        )
+        log.info("issues: %s changed across %s window(s)", grand_total, len(windows))
 
     def _extract_window(
         self, w_start: datetime, w_end: datetime, index: int, of: int
@@ -244,10 +227,7 @@ class IncrementalExtractor:
             self._emit_changelogs(batch_ids)
 
         if total:
-            log.info(
-                "issues window %s/%s: %s issues (budget left %s)",
-                index, of, total, self._budget_left(),
-            )
+            log.info("issues window %s/%s: %s issues", index, of, total)
         return total
 
     def _search(self, jql: str) -> Iterator[dict[str, Any]]:
@@ -412,9 +392,6 @@ class IncrementalExtractor:
                 log.warning("worklog feed %s: `until` did not advance - stopping", path)
                 return
             since_ms = until
-            if self.out_of_time:
-                log.warning("worklog feed %s: time budget spent, resuming next run", path)
-                return
 
     def _sync_worklog_updates(self) -> None:
         since_ms = self._worklog_since_ms(S_WORKLOGS)

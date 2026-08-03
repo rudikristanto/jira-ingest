@@ -6,7 +6,7 @@ Pure-Python tests. They do not touch Databricks or a real Jira site.
 pip install -e ".[dev]"
 python tests/test_registry_and_landing.py   # SPECS registry, reference coverage, timezone, landing files
 python tests/test_client.py                 # mock Jira: auth, 429 retry, 410, pagination, loop guard
-python tests/test_backfill.py               # window planning, budget exhaustion, crash resumption
+python tests/test_backfill.py               # window planning, kill/crash resumption
 python tests/test_reconcile.py              # delete safety: permission loss, quarantine, moves
 ```
 
@@ -17,10 +17,12 @@ fan-out specs are declared after their parents, and that landed NDJSON has a
 well-formed envelope.
 
 `test_backfill.py` is the one to run after touching windowing or watermarks. It
-drives the extractor against a fake Jira and an in-memory watermark table, runs it
-repeatedly with an artificially tiny budget, kills it mid-scan, and asserts that
-every issue still lands exactly once and the watermark never goes backwards. It
-also asserts that steady state is still a single window, so the backfill machinery
+drives the extractor against a fake Jira and an in-memory watermark table, kills
+it repeatedly — once on a window boundary, once mid-scan — and asserts that every
+issue still lands exactly once and the watermark never goes backwards. Since the
+extractor has no wall-clock budget, being killed by the job's `timeout_seconds` is
+the only thing that ends a run early, so that is what the fakes simulate. It also
+asserts that steady state is still a single window, so the backfill machinery
 cannot silently regress normal incremental runs.
 
 `test_reconcile.py` guards the most dangerous code path in the repo. Jira returns

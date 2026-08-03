@@ -55,12 +55,6 @@ variables:
       deleted. Jira returns 404 for both "deleted" and "you cannot see this", so
       this quarantine is what keeps a permission change from erasing history.
     default: "2"
-  max_runtime_minutes:
-    description: >-
-      Wall-clock budget for the extract task. It stops starting new windows at
-      this point and check-points, so a long backfill resumes on the next run
-      instead of being killed mid-window. Keep below the job timeout.
-    default: "120"
   schedule_pause:
     description: UNPAUSED in prod, PAUSED in dev.
     default: PAUSED

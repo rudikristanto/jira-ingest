@@ -18,6 +18,10 @@ resources:
       queue:
         enabled: true
       performance_target: STANDARD
+      # The extractor no longer stops itself on a clock, so this is the only
+      # bound on a run. A backfill that hits it is killed mid-window, which is
+      # safe: the watermark is check-pointed after every completed window and
+      # the next run resumes from there.
       timeout_seconds: 10800
 
       email_notifications:
@@ -43,10 +47,6 @@ resources:
               - "--run-id={{job.run_id}}"
               - --lookback-minutes=${var.lookback_minutes}
               - --backfill-chunk-days=${var.backfill_chunk_days}
-              # Stop starting new windows at this point and check-point cleanly.
-              # Must stay under timeout_seconds above, with room for the
-              # reference refresh that runs afterwards.
-              - --max-runtime-minutes=${var.max_runtime_minutes}
               - --requests-per-second=${var.requests_per_second}
               - --initial-load-from=${var.initial_load_from}
           environment_key: default

@@ -50,15 +50,21 @@ designed to **not** finish in one go.
 
 The extractor plans the span from its start date to now as a series of
 `backfill_chunk_days` windows (30 by default) and **check-points the watermark
-after each one**. It works through as many windows as `max_runtime_minutes`
-allows, then stops cleanly. The next scheduled run resumes from the last
-completed window. A three-year history is ~37 windows; at an hour apart, a
-backfill that gets through five windows per run completes overnight without
-anyone touching it.
+after each one**. A run works through every window it planned — there is no
+wall-clock budget that stops it early — so on a small site the whole backfill may
+finish in one go. On a large one the job's `timeout_seconds` will cut it short
+instead, and the next scheduled run resumes from the last completed window. A
+three-year history is ~37 windows; at an hour apart, a backfill that gets through
+five windows per run completes overnight without anyone touching it.
 
 That is the whole reason the watermark advances per window rather than per run.
 Check-pointing only at the end would mean a run killed by `timeout_seconds` loses
 everything it did, and a large instance would restart from the beginning forever.
+
+The check-point is ordered behind a flush of the landing writer, so it can only
+ever claim rows already written to the Volume. That ordering is what makes being
+killed safe rather than merely survivable — without it the watermark would move
+past issues still sitting in an in-memory buffer.
 
 ### Where it starts
 
@@ -95,8 +101,8 @@ it is converging; work out the ETA from the step size.
 
 | Symptom | Change |
 |---|---|
-| Backfill too slow | raise `max_runtime_minutes` (stay under `timeout_seconds`), raise `backfill_chunk_days` |
-| Run killed mid-window | lower `max_runtime_minutes` — the task should stop itself, not be killed |
+| Backfill too slow | raise the job's `timeout_seconds` so each run covers more windows, raise `backfill_chunk_days` |
+| Run killed mid-window | expected on a large backfill — the completed windows are check-pointed. Only act if it happens on the *same* window every run |
 | One window too big to finish | lower `backfill_chunk_days` to 7 or 1 for dense periods |
 | Sustained 429s during backfill | lower `requests_per_second` to 4; a multi-hour scan at a high steady rate is what burst limits exist to stop |
 

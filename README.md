@@ -185,10 +185,10 @@ pip install build databricks-sdk
 `dev` mode prefixes resource names with your username and force-pauses schedules,
 so a dev deploy cannot collide with prod. Promote with `-t prod`.
 
-> The first run starts the backfill and is **not expected to finish it**. Work is
-> chunked into check-pointed windows and bounded by `max_runtime_minutes`, so the
-> job stops cleanly and each subsequent scheduled run resumes where it left off.
-> A few years of history typically converges overnight. See
+> The first run starts the backfill and may well not finish it. Work is chunked
+> into check-pointed windows, so if the job's `timeout_seconds` cuts the run
+> short, each subsequent scheduled run resumes where it left off. A few years of
+> history typically converges overnight. See
 > [§6](#6-how-incremental-works-and-how-backfill-works) and
 > [docs/scaling.md](docs/scaling.md).
 
@@ -262,9 +262,14 @@ issue backfill cannot starve them.
 
 A from-the-beginning load is the same machinery, just more windows. The span is
 split into `backfill_chunk_days` chunks and **the watermark advances after each
-one**, so a run that hits `max_runtime_minutes` — or gets killed outright — keeps
-everything it finished. The next run resumes from there and the backfill converges
-over several runs.
+one**, so a run that gets killed — by `timeout_seconds`, a 5xx storm, anything —
+keeps everything it finished. The next run resumes from there and the backfill
+converges over several runs. Nothing stops the run on a clock: it works through
+every window it planned, for as long as the job allows.
+
+Landed rows are flushed to the Volume *before* each check-point, so the watermark
+can never claim a window whose rows are still buffered in memory. Without that,
+a hard kill would advance the watermark past issues that never landed.
 
 This is load-bearing, not a nicety. Check-pointing once at the end of the run
 would mean the job's own `timeout_seconds` kills a large backfill mid-scan, the
@@ -400,9 +405,10 @@ SELECT watermark_utc, rows_landed, notes FROM main.bronze.jira_sync_state
 WHERE entity = 'issues';
 ```
 `notes` shows `(7/37)`. If the watermark advances every run, it is converging —
-just slowly; raise `max_runtime_minutes` or `backfill_chunk_days`. If it does
-*not* advance, the first window is too large to finish inside the budget: drop
-`backfill_chunk_days` to 7 or 1.
+just slowly; raise `backfill_chunk_days`, or raise the job's `timeout_seconds` to
+give each run more room. If it does *not* advance, the first window is too large
+to finish before the job timeout kills the run: drop `backfill_chunk_days` to 7
+or 1.
 
 **Rebuild curated tables without touching Jira**
 Full refresh the pipeline. Curated tables rebuild from `raw_*`; a full refresh of

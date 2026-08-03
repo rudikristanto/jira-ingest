@@ -39,7 +39,6 @@ class Settings:
     run_id: str  # Databricks job run id, injected as --run-id={{job.run_id}}
     lookback_minutes: int = 90  # eventual-consistency safety overlap
     backfill_chunk_days: int = 30  # size of one checkpointed extraction window
-    max_runtime_minutes: int = 120  # wall-clock budget; must stay under the job timeout
     max_page_size: int = 100  # issues per /search/jql page
     changelog_batch: int = 500  # issue ids per /changelog/bulkfetch call
     worklog_batch: int = 1000  # worklog ids per /worklog/list call
@@ -90,14 +89,6 @@ def build_settings(argv: list[str] | None = None) -> Settings:
     )
     p.add_argument("--lookback-minutes", type=int, default=90)
     p.add_argument("--backfill-chunk-days", type=int, default=30)
-    p.add_argument(
-        "--max-runtime-minutes",
-        type=int,
-        default=120,
-        help="Stop starting new windows after this long and check-point. Keep it "
-        "comfortably below the job's timeout_seconds so the run exits cleanly "
-        "instead of being killed mid-window.",
-    )
     p.add_argument("--requests-per-second", type=float, default=8.0)
     p.add_argument("--initial-load-from", default=None)
     p.add_argument("--full-refresh-reference", default="true")
@@ -123,7 +114,6 @@ def build_settings(argv: list[str] | None = None) -> Settings:
         run_id=args.run_id or f"local-{datetime.now(UTC):%Y%m%dT%H%M%SZ}",
         lookback_minutes=args.lookback_minutes,
         backfill_chunk_days=args.backfill_chunk_days,
-        max_runtime_minutes=args.max_runtime_minutes,
         requests_per_second=args.requests_per_second,
         initial_load_from=args.initial_load_from or None,
         full_refresh_reference=str(args.full_refresh_reference).lower() == "true",

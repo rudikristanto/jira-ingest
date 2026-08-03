@@ -129,28 +129,48 @@ def make_cfg(**over):
     base = dict(
         site_url="https://acme.atlassian.net", email="a@b.c", api_token="t",
         catalog="main", schema="bronze", volume="jira_raw", run_id="test",
-        lookback_minutes=90, backfill_chunk_days=30, max_runtime_minutes=120,
+        lookback_minutes=90, backfill_chunk_days=30,
     )
     base.update(over)
     return Settings(**base)
 
 
-class BudgetedExtractor(IncrementalExtractor):
-    """Runs out of time after `limit` windows, deterministically."""
+class Killed(RuntimeError):
+    """Stands in for the job's timeout_seconds killing the task."""
+
+
+class KilledExtractor(IncrementalExtractor):
+    """Dies after `limit` completed windows, deterministically.
+
+    The extractor has no wall-clock budget any more, so the only thing that ends
+    a run early is the platform killing it. That is what these tests simulate:
+    the kill lands *after* a window has been check-pointed, which is precisely
+    the boundary the per-window watermark exists to make safe.
+    """
 
     def __init__(self, *a, limit=2, **kw):
         super().__init__(*a, **kw)
         self.limit = limit
         self.windows_done = 0
 
-    @property
-    def out_of_time(self):
-        return self.windows_done >= self.limit
-
     def _extract_window(self, *a, **kw):
+        if self.windows_done >= self.limit:
+            raise Killed(f"killed after {self.windows_done} windows")
         total = super()._extract_window(*a, **kw)
         self.windows_done += 1
         return total
+
+
+def run_until_killed(jira, state, cfg, root, run_id, limit):
+    """One run that either completes or is killed. Returns True if it finished."""
+    try:
+        with LandingWriter(root, run_id) as w:
+            ex = KilledExtractor(jira, w, state, cfg, limit=limit)
+            ex.run_start = CLOCK  # freeze the clock so the test is deterministic
+            ex.run()
+        return True
+    except Killed:
+        return False
 
 
 def landed_issue_ids(root):
@@ -164,7 +184,7 @@ def landed_issue_ids(root):
 
 
 # --------------------------------------------------------------------------
-# 3. A backfill that needs many runs still gets everything
+# 3. A backfill repeatedly killed part-way still gets everything
 # --------------------------------------------------------------------------
 
 # 40 issues spread across ~3 years -> ~37 windows at 30 days
@@ -183,16 +203,14 @@ runs = 0
 progress = []
 while runs < 40:
     runs += 1
-    with LandingWriter(root, f"run{runs}") as w:
-        ex = BudgetedExtractor(jira, w, state, cfg, limit=3)  # only 3 windows/run
-        ex.run_start = CLOCK  # freeze the clock so the test is deterministic
-        ex.run()
+    # Killed after 3 windows every time, as the job timeout would do.
+    finished = run_until_killed(jira, state, cfg, root, f"run{runs}", limit=3)
     progress.append(state.marks["issues"].date().isoformat())
-    if state.marks["issues"] >= CLOCK:
+    if finished or state.marks["issues"] >= CLOCK:
         break
 
 got = landed_issue_ids(root)
-print(f"runs needed         : {runs} (3 windows each, ~37 windows total)")
+print(f"runs needed         : {runs} (killed after 3 windows each, ~37 total)")
 print(f"watermark per run   : {' -> '.join(progress[:6])} ... {progress[-1]}")
 print(f"issues landed       : {len(got)}/{len(EXPECTED)}")
 assert got == EXPECTED, f"missing {EXPECTED - got}, extra {got - EXPECTED}"
@@ -202,15 +220,18 @@ print("BACKFILL CONVERGES  : every issue landed, watermark reached the present")
 print()
 
 # --------------------------------------------------------------------------
-# 4. A hard crash mid-backfill does not lose completed windows
+# 4. A crash *inside* a window does not lose the windows before it
 # --------------------------------------------------------------------------
+# Distinct from 3: there the run died on a window boundary, with every finished
+# window already check-pointed. Here it dies mid-scan, so the current window is
+# never check-pointed and must be re-read whole on the next run.
 
 
-class ExplodingExtractor(BudgetedExtractor):
-    def _extract_window(self, *a, **kw):
-        if self.windows_done == 2:
-            raise RuntimeError("simulated 5xx storm / job kill")
-        return super()._extract_window(*a, **kw)
+class ExplodingExtractor(KilledExtractor):
+    def _emit_issue(self, issue):
+        if self.windows_done >= 2:
+            raise RuntimeError("simulated 5xx storm mid-window")
+        return super()._emit_issue(issue)
 
 
 root2 = tempfile.mkdtemp()
@@ -228,16 +249,13 @@ except RuntimeError as exc:
 
 after_crash = state2.marks.get("issues")
 assert after_crash is not None, "watermark lost - the whole point of the fix"
-print(f"watermark survived  : {after_crash.isoformat()}  (2 windows kept)")
+print(f"watermark survived  : {after_crash.isoformat()}  (completed windows kept)")
 
 # resume to completion
 runs2 = 0
 while runs2 < 40 and state2.marks["issues"] < CLOCK:
     runs2 += 1
-    with LandingWriter(root2, f"resume{runs2}") as w:
-        ex = BudgetedExtractor(jira2, w, state2, cfg, limit=5)
-        ex.run_start = CLOCK
-        ex.run()
+    run_until_killed(jira2, state2, cfg, root2, f"resume{runs2}", limit=5)
 
 got2 = landed_issue_ids(root2)
 assert got2 == EXPECTED, f"missing after resume: {EXPECTED - got2}"
@@ -255,7 +273,7 @@ state3.marks["issues"] = CLOCK - timedelta(hours=1)
 jira3 = FakeJira(ISSUES)
 
 with LandingWriter(root3, "steady") as w:
-    ex = BudgetedExtractor(jira3, w, state3, cfg, limit=99)
+    ex = KilledExtractor(jira3, w, state3, cfg, limit=99)
     ex.run_start = CLOCK
     ex.run()
 
@@ -280,10 +298,7 @@ naive = len(plan_windows(DEFAULT_BACKFILL_FROM, CLOCK, 30))
 runs4 = 0
 while runs4 < 60 and state4.marks.get("issues", DEFAULT_BACKFILL_FROM) < CLOCK:
     runs4 += 1
-    with LandingWriter(root4, f"auto{runs4}") as w:
-        ex = BudgetedExtractor(jira4, w, state4, cfg_auto, limit=5)
-        ex.run_start = CLOCK
-        ex.run()
+    run_until_killed(jira4, state4, cfg_auto, root4, f"auto{runs4}", limit=5)
 
 got4 = landed_issue_ids(root4)
 assert got4 == EXPECTED, f"missing: {EXPECTED - got4}"
