@@ -53,6 +53,24 @@ GROUP  BY comment_id, issue_id;
 That handles one nesting level. Bullet lists and tables nest deeper — worth a
 recursive UDF in silver rather than repeating this everywhere.
 
+**People have `displayName`, not `name`.** On `users`, `user_group` and
+`project_role_actor` the flat `name` column is NULL — Jira's GDPR migration
+removed `name`/`username` from user objects. The column exists because the
+reference projection is generic; the value never does:
+
+```sql
+SELECT id                              AS account_id,
+       name,                                            -- always NULL
+       payload:displayName::string     AS display_name, -- what you wanted
+       payload:active::boolean         AS is_active
+FROM   main.bronze.users;
+```
+
+`user_group` already exposes the *group* name as a real column (`group_name`,
+stamped from the fan-out parent); it is only the member's own name that lives in
+the payload. Full explanation and a one-line fix if you want the column
+populated: [pipeline.md §5, Pattern C](pipeline.md).
+
 **Field values, long form.** `issue_field_values` is the pivot-friendly shape:
 
 ```sql
@@ -136,6 +154,42 @@ LIST '/Volumes/main/bronze/jira_raw/issues/';
 Files are staged then moved and Auto Loader only matches `*.jsonl.gz`, so you
 should never see a partial file. A non-empty `_staging/` directory means a run
 died mid-flush — safe to delete.
+
+### Day-one sanity checks
+
+Two things about the reference tables depend on *your* Jira, not on the code, so
+they are worth confirming once after the first successful pipeline run rather
+than assuming. Both are explained in
+[pipeline.md §5, Pattern C](pipeline.md).
+
+**Is `sprints` one row per sprint, or one per (sprint, board)?** A sprint
+surfaced by two boards lands twice. Empty result means your boards do not
+overlap and you can treat `id` as unique — recheck after anyone copies a board:
+
+```sql
+SELECT id, name, count(*) AS boards, collect_set(board_id) AS on_boards
+FROM   main.bronze.sprints
+GROUP  BY id, name
+HAVING count(*) > 1;
+```
+
+**Which reference tables have a usable `name`?** The projection is generic, so
+person-shaped entities come back NULL. Anything at 0% is expected for `users`,
+`user_group` and `project_role_actor`; anything else at 0% is a real problem:
+
+```sql
+SELECT 'users' AS tbl, count(*) AS rows,
+       round(100 * count(name) / nullif(count(*), 0), 1) AS pct_name
+FROM   main.bronze.users
+UNION ALL SELECT 'user_group', count(*),
+       round(100 * count(name) / nullif(count(*), 0), 1) FROM main.bronze.user_group
+UNION ALL SELECT 'project_role_actor', count(*),
+       round(100 * count(name) / nullif(count(*), 0), 1) FROM main.bronze.project_role_actor
+UNION ALL SELECT 'projects', count(*),
+       round(100 * count(name) / nullif(count(*), 0), 1) FROM main.bronze.projects
+UNION ALL SELECT 'sprints', count(*),
+       round(100 * count(name) / nullif(count(*), 0), 1) FROM main.bronze.sprints;
+```
 
 ### Delete audit
 

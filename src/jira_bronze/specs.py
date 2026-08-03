@@ -184,7 +184,10 @@ SPECS: list[FullSpec] = [
         fanout_stamp=lambda b: {"_boardId": str(b["id"])},
         page_size=50,
         tolerate=(400, 403, 404),
-        comment="400/404 for boards that do not support sprints (most kanban boards)",
+        comment="Grain is (sprint, board), not sprint: a sprint surfaced by two boards "
+        "- copied boards, or overlapping JQL filters - lands once per board, so `id` is "
+        "not unique. Deduplicate on `payload:originBoardId`. Boards that do not support "
+        "sprints (most kanban) answer 400/404 and contribute nothing. See docs/pipeline.md.",
     ),
     FullSpec(
         entity="project_board",

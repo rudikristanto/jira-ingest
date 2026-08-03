@@ -257,6 +257,105 @@ maintenance for lookup tables nobody joins on more than a column or two. Reach i
 SELECT id, payload:lead.displayName::string AS project_lead FROM bronze.projects;
 ```
 
+Being generic has two consequences worth knowing before you build anything on
+these tables. Neither loses data — `payload` always has the full object — but
+both will mislead you if you assume the flat columns tell the whole story.
+
+#### Caveat 1 — `name` is NULL on the three person-shaped tables
+
+`REFERENCE_COLS` reads `$.name`. Jira's GDPR migration removed `name` and
+`username` from user objects and replaced them with `accountId` + `displayName`,
+so any entity whose rows are *people* has no `name` field at all and the column
+comes back NULL for every row:
+
+| Table | Endpoint | Why `name` is NULL | Use instead |
+|---|---|---|---|
+| `users` | `/rest/api/3/users/search` | user object: `accountId`, `displayName`, `active` | `payload:displayName::string` |
+| `user_group` | `/rest/api/3/group/member` | same user object, per group member | `payload:displayName::string` — and `group_name` is already a real column, stamped from the parent |
+| `project_role_actor` | `/rest/api/3/project/{id}/role/{roleId}` | `RoleActor` has a deprecated `name`, GDPR-stripped for user actors | `payload:displayName::string` |
+
+`project_role_actor` is the softest of the three: the `RoleActor` schema does
+still carry `name`, so *group* actors may populate it while *user* actors do not.
+Treat it as unreliable rather than reliably empty, and read `displayName`.
+
+Everything else is unaffected — `projects`, `boards`, `sprints`,
+`project_roles`, `status`, `priority` and the rest all have a genuine `name`.
+
+The gap is cosmetic, but the flat column is what people reach for first, and a
+silently-NULL column is worse than an absent one. Two ways out:
+
+```sql
+-- Per-query: read the VARIANT directly.
+SELECT id, payload:displayName::string AS display_name, active
+FROM   bronze.users;
+```
+
+```python
+# Or fix it once for all 22 tables, in REFERENCE_COLS (30_reference.py):
+"coalesce(try_variant_get(payload, '$.name', 'string'),"
+"         try_variant_get(payload, '$.displayName', 'string')) AS name",
+```
+
+The `coalesce` is safe for every entity: nothing that has a real `name` also has
+a conflicting `displayName` at the top level, so the fallback only ever fires
+where the column is NULL today.
+
+#### Caveat 2 — `sprints` is one row per *(sprint, board)*, not per sprint
+
+`sprints` fans out over `boards`, calling `/rest/agile/1.0/board/{boardId}/sprint`
+once per board, and keys each row on the sprint id alone. That is fine as long as
+each sprint is returned by exactly one board — which Jira does not guarantee.
+
+Atlassian documents the opposite ([Sprints appearing on multiple
+boards](https://support.atlassian.com/jira/kb/sprints-appearing-on-multiple-boards-in-jira-data-center-server-or-cloud/)).
+A sprint shows up on more than one board when:
+
+* a board referencing the sprint was **copied** — the sprint references are
+  copied with it;
+* two boards have **overlapping JQL filters**, so issues carrying the sprint
+  match both.
+
+When that happens the extractor lands the same sprint once per board. The rows
+are not identical — each carries its own `_boardId` stamp — so the reference view
+emits all of them and `bronze.sprints` holds *N* rows for that sprint, differing
+only in `board_id`.
+
+This is a grain question, not corruption: the table is genuinely
+`(sprint × board that surfaced it)`. Nothing is lost, but
+`SELECT count(*) FROM bronze.sprints` over-counts, and any join on `id` alone
+fans out.
+
+`originBoardId` is the discriminator — it holds the board the sprint was actually
+created on:
+
+```sql
+-- One row per sprint, attributed to its origin board.
+SELECT *
+FROM   bronze.sprints
+WHERE  board_id = payload:originBoardId::string;
+
+-- Or, robust to an origin board the token cannot see:
+SELECT * FROM bronze.sprints
+QUALIFY row_number() OVER (PARTITION BY id ORDER BY board_id) = 1;
+```
+
+Prefer the `QUALIFY` form for anything load-bearing. Filtering on
+`originBoardId` looks cleaner but silently drops sprints whose origin board has
+been deleted or is invisible to the ingestion token, and those sprints are
+exactly the ones you are least likely to notice missing.
+
+Check which situation you are in before assuming:
+
+```sql
+SELECT id, name, count(*) AS boards, collect_set(board_id) AS on_boards
+FROM   bronze.sprints
+GROUP  BY id, name
+HAVING count(*) > 1;
+```
+
+An empty result means your boards do not overlap and you can treat `id` as
+unique — but re-check it after anyone copies a board.
+
 ### `issue_worklogs`: A and B together
 
 Worklogs are the one entity that needs both. Jira reports worklog deletions

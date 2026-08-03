@@ -13,7 +13,10 @@ artifacts:
   jira_bronze_wheel:
     type: whl
     path: .
-    build: python3 -m build --wheel
+    # `python` not `python3`: on Windows there is no python3 executable, and the
+    # bundle runs this command through the OS shell, so `python3` fails the
+    # deploy before it starts.
+    build: python -m build --wheel
 
 variables:
   catalog:
