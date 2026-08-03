@@ -8,7 +8,6 @@ free: a component that no longer comes back simply is not in the new snapshot.
 
 from __future__ import annotations
 
-import itertools
 import logging
 from typing import Any
 
@@ -20,18 +19,9 @@ log = logging.getLogger(__name__)
 
 
 def _fanout_items(spec: FullSpec, ctx: dict[str, list[dict[str, Any]]]) -> list[Any]:
-    """Resolve the fan-out driver rows.
-
-    `"projects"`            -> each collected project
-    `"projects*project_roles"` -> cross product, exposed as
-                                  {"projects": {...}, "project_roles": {...}}
-    """
+    """Resolve the fan-out driver rows: one per collected row of `spec.fanout`."""
     if spec.fanout is None:
         return [None]
-    if "*" in spec.fanout:
-        names = spec.fanout.split("*")
-        pools = [ctx.get(n, []) for n in names]
-        return [dict(zip(names, combo, strict=True)) for combo in itertools.product(*pools)]
     return list(ctx.get(spec.fanout, []))
 
 

@@ -19,7 +19,7 @@ and issues one HTTP request per row, stitching all results together.
 
 | Field | Type | Purpose |
 |---|---|---|
-| `fanout` | `str \| None` | Name of the driver entity whose rows trigger the loop. Use `"A*B"` for a cross-product. |
+| `fanout` | `str \| None` | Name of the driver entity whose rows trigger the loop. |
 | `fanout_path_args` | `Callable[[row], dict[str,str]]` | Extracts template variables to fill placeholders in `path`. |
 | `fanout_params` | `Callable[[row], dict[str,Any]]` | Extracts extra query parameters to append to the request. |
 | `fanout_stamp` | `Callable[[row], dict[str,Any]]` | Columns to inject into **every child row** so the child can be joined back to its parent. |
@@ -33,21 +33,27 @@ A parent entity must also declare `collect=True` so its rows are held in memory.
 ```
 SPECS (ordered list)
 │
-├─ projects        collect=True  ──────────────────────────────────┐
-│                                                                   │ ctx["projects"]
-├─ boards          collect=True  ──────────────────────┐           │
-│                                                       │ ctx["boards"]
-├─ project_roles   collect=True  ────────────┐         │           │
-│                                            │          │           │
-├─ project_components  fanout="projects"     │          │           │
-│     for each project row: GET /rest/api/3/project/{id}/component │
-│                                                       │           │
-├─ sprints         fanout="boards"           │          │           │
-│     for each board row: GET /rest/agile/1.0/board/{id}/sprint    │
-│                                                       │           │
-└─ project_role_actor  fanout="projects*project_roles" ─┘───────────┘
-      for each (project × role) pair: GET /rest/api/3/project/{p}/role/{r}
+├─ projects        collect=True  ───────────────────────────────────┐
+│                                                                    │ ctx["projects"]
+├─ boards          collect=True  ───────────────────────┐           │
+│                                                        │ ctx["boards"]
+├─ project_components  fanout="projects"                 │          │
+│     for each project row: GET /rest/api/3/project/{id}/component  │
+│                                                        │          │
+├─ sprints         fanout="boards"  ─────────────────────┘          │
+│     for each board row: GET /rest/agile/1.0/board/{id}/sprint     │
+│                                                                    │
+├─ _project_roles  fanout="projects"  collect=True  ────────────────┘
+│     for each project row: GET /rest/api/3/project/{id}/role       ┐
+│                                                    ctx["_project_roles"]
+└─ project_role_actor  fanout="_project_roles"  ────────────────────┘
+      for each real (project, role) pair: GET /rest/api/3/project/{p}/role/{r}
 ```
+
+Note the chain in the last two entries: a spec can be both a **child** (it fans
+out over `projects`) and a **parent** (it sets `collect=True` so a later spec can
+fan out over it). That is how a two-key endpoint is reached without a
+cross-product — see below.
 
 ---
 
@@ -130,42 +136,73 @@ Result: for each group the extractor calls
 
 ---
 
-## Cross-product fanout — `"A*B"`
+## Two-key endpoints — chain, don't cross-product
 
-When a child endpoint requires **two** parent IDs, use `"A*B"` as the fanout value.
-The extractor computes the Cartesian product of the two collected entity lists.
+Some endpoints need **two** parent IDs. `project_role_actor` needs both a project
+and a role: `GET /rest/api/3/project/{projectIdOrKey}/role/{roleId}`.
+
+The obvious move is a Cartesian product of `projects` and `project_roles`. Don't.
+`GET /rest/api/3/role` is not a short site-wide list — it also contains the private
+roles that **every team-managed project** defines (Administrator / Member / Viewer),
+and those come back without a usable `scope` field
+([JRACLOUD-76117](https://jira.atlassian.com/browse/JRACLOUD-76117)), so you cannot
+filter them out. The role count therefore grows with the project count, and the
+cross-product is quadratic: 300 projects, half of them team-managed, is roughly
+**138,000 requests**, ~98% of which are 404s that `tolerate` throws away. Against
+the client's token bucket that is hours of wall clock.
+
+Instead, ask Jira which pairs exist. `GET /project/{id}/role` returns a
+`{roleName: selfUrl}` map of exactly the roles that apply to that project, so an
+internal spec turns one request per project into the real pair list:
 
 ```python
+# Intermediate — child of `projects`, parent of `project_role_actor`
+FullSpec(
+    entity="_project_roles",
+    path="/rest/api/3/project/{projectIdOrKey}/role",
+    pagination="none",
+    fanout="projects",
+    fanout_path_args=lambda p: {"projectIdOrKey": str(p["id"])},
+    fanout_stamp=lambda p: {"_projectId": str(p["id"])},   # applied *after* explode
+    explode=lambda r: (
+        [{"_roleId": url.rsplit("/", 1)[-1]} for url in r.values()]
+        if isinstance(r, dict) else []
+    ),
+    collect=True,
+    tolerate=(400, 403, 404),
+)
+
+# Child — one request per real (project, role) pair
 FullSpec(
     entity="project_role_actor",
     path="/rest/api/3/project/{projectIdOrKey}/role/{roleId}",
-    fanout="projects*project_roles",   # cross-product
-    fanout_path_args=lambda pr: {
-        "projectIdOrKey": str(pr["projects"]["id"]),     # pr is {"projects": {...}, "project_roles": {...}}
-        "roleId":         str(pr["project_roles"]["id"]),
-    },
-    fanout_stamp=lambda pr: {
-        "_projectId": str(pr["projects"]["id"]),
-        "_roleId":    str(pr["project_roles"]["id"]),
-    },
+    fanout="_project_roles",
+    fanout_path_args=lambda pr: {"projectIdOrKey": pr["_projectId"], "roleId": pr["_roleId"]},
+    fanout_stamp=lambda pr: {"_projectId": pr["_projectId"], "_roleId": pr["_roleId"]},
     explode=lambda r: (r.get("actors") or []) if isinstance(r, dict) else [],
     key=lambda r: f"{r.get('_projectId')}:{r.get('_roleId')}:{r.get('id')}",
     tolerate=(400, 403, 404),
 )
 ```
 
-If you have 50 projects and 10 roles the extractor issues up to **500 requests**
-(skipping 403/404 responses). The `driver` row passed to `fanout_path_args` and
-`fanout_stamp` is a dict keyed by entity name:
-```python
-{"projects": <project_row>, "project_roles": <role_row>}
-```
+Cost drops from `P × R` to `P + Σ Rp` — the 138,000-request site above becomes about
+**2,500**. On a site with no team-managed projects, where every role really does apply
+to every project, this costs `P` extra requests instead of saving any; that is the
+trade, and it is worth it.
+
+The stamped columns are unchanged, so the `project_role_actor` output schema is
+identical to the cross-product version. `project_roles` is still published from
+`/rest/api/3/role` — it is just no longer a fan-out driver.
+
+> **Ordering:** `_project_roles` must sit after `projects` and before
+> `project_role_actor`. The registry test in `tests/test_registry_and_landing.py`
+> enforces that every `fanout` parent is collected earlier in `SPECS`.
 
 ---
 
 ## Internal-only driver entities
 
-Entities prefixed with `_` (e.g. `_groups`) are **never published** to a bronze
+Entities prefixed with `_` (e.g. `_groups`, `_project_roles`) are **never published** to a bronze
 table. They exist purely to drive a fanout and are silently dropped after use.
 The check is in `extract_full.py`:
 
@@ -193,7 +230,8 @@ tolerate=(400, 403, 404)
 
 1. Make sure the **parent** spec appears earlier in `SPECS` and has `collect=True`.
 2. Add the child spec with:
-   - `fanout="<parent_entity>"` (or `"A*B"` for cross-product)
+   - `fanout="<parent_entity>"` (for a two-key endpoint, add an internal `_`-prefixed
+     intermediate that resolves the real pairs — see the section above)
    - `fanout_path_args` if the path has `{...}` placeholders
    - `fanout_params` if the parent id goes into the query string
    - `fanout_stamp` with any `_<column>` you need for joining
@@ -210,6 +248,7 @@ tolerate=(400, 403, 404)
 | `version` | `projects` | path arg `{projectIdOrKey}` | `_projectId` |
 | `sprints` | `boards` | path arg `{boardId}` | `_boardId` |
 | `project_board` | `boards` | path arg `{boardId}` | `_boardId`, `_projectId`, `_projectKey` |
-| `project_role_actor` | `projects × project_roles` | path args `{projectIdOrKey}` + `{roleId}` | `_projectId`, `_roleId` |
+| `_project_roles` (internal) | `projects` | path arg `{projectIdOrKey}` | `_projectId` |
+| `project_role_actor` | `_project_roles` (internal) | path args `{projectIdOrKey}` + `{roleId}` | `_projectId`, `_roleId` |
 | `security_level` | `security_schemes` | path arg `{schemeId}` | `_schemeId` |
 | `user_group` | `_groups` (internal) | query param `groupId` | `_groupId`, `_groupName` |

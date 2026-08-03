@@ -75,13 +75,6 @@ SPECS: list[FullSpec] = [
         collect=True,
     ),
     FullSpec(
-        entity="project_roles",
-        path="/rest/api/3/role",
-        pagination="none",
-        explode=lambda r: r if isinstance(r, list) else [],
-        collect=True,
-    ),
-    FullSpec(
         entity="security_schemes",
         path="/rest/api/3/issuesecurityschemes",
         pagination="none",
@@ -133,6 +126,14 @@ SPECS: list[FullSpec] = [
         path="/rest/api/3/projectCategory",
         pagination="none",
         explode=lambda r: r if isinstance(r, list) else [],
+    ),
+    FullSpec(
+        entity="project_roles",
+        path="/rest/api/3/role",
+        pagination="none",
+        explode=lambda r: r if isinstance(r, list) else [],
+        comment="site-wide role catalogue, including the per-project roles that "
+        "every team-managed project defines; not a fan-out driver, see _project_roles",
     ),
     FullSpec(
         entity="project_permissions",
@@ -201,17 +202,34 @@ SPECS: list[FullSpec] = [
         tolerate=(400, 403, 404),
     ),
     FullSpec(
+        entity="_project_roles",
+        path="/rest/api/3/project/{projectIdOrKey}/role",
+        pagination="none",
+        fanout="projects",
+        fanout_path_args=lambda p: {"projectIdOrKey": str(p["id"])},
+        fanout_stamp=lambda p: {"_projectId": str(p["id"])},
+        explode=lambda r: (
+            [{"_roleId": url.rsplit("/", 1)[-1]} for url in r.values()]
+            if isinstance(r, dict)
+            else []
+        ),
+        collect=True,
+        tolerate=(400, 403, 404),
+        comment="internal: the (project, role) pairs that actually exist. Response is a "
+        "{roleName: selfUrl} map, so the role id comes off the tail of the URL",
+    ),
+    FullSpec(
         entity="project_role_actor",
         path="/rest/api/3/project/{projectIdOrKey}/role/{roleId}",
         pagination="none",
-        fanout="projects*project_roles",
+        fanout="_project_roles",
         fanout_path_args=lambda pr: {
-            "projectIdOrKey": str(pr["projects"]["id"]),
-            "roleId": str(pr["project_roles"]["id"]),
+            "projectIdOrKey": pr["_projectId"],
+            "roleId": pr["_roleId"],
         },
         fanout_stamp=lambda pr: {
-            "_projectId": str(pr["projects"]["id"]),
-            "_roleId": str(pr["project_roles"]["id"]),
+            "_projectId": pr["_projectId"],
+            "_roleId": pr["_roleId"],
         },
         explode=lambda r: (r.get("actors") or []) if isinstance(r, dict) else [],
         key=lambda r: f"{r.get('_projectId')}:{r.get('_roleId')}:{r.get('id')}",
@@ -242,7 +260,7 @@ SPECS: list[FullSpec] = [
 ]
 
 #: entities whose rows are only needed for fan-out and are not published
-INTERNAL_ENTITIES = {"_groups"}
+INTERNAL_ENTITIES = {"_groups", "_project_roles"}
 
 #: entities produced by the incremental extractor
 INCREMENTAL_ENTITIES = (

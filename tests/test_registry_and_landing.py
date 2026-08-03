@@ -13,8 +13,7 @@ print("SPECS:", len(SPECS), "| full-refresh published:", len(FULL_REFRESH_ENTITI
 seen = set()
 for s in SPECS:
     if s.fanout:
-        for parent in s.fanout.split("*"):
-            assert parent in seen, f"{s.entity} fans out over {parent} which is not collected yet"
+        assert s.fanout in seen, f"{s.entity} fans out over {s.fanout} which is not collected yet"
     if s.collect:
         seen.add(s.entity)
 print("fan-out ordering OK")
