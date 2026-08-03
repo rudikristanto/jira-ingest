@@ -108,7 +108,7 @@ SPECS: list[FullSpec] = [
     ),
     FullSpec(
         entity="issue_fields",
-        path="/rest/api/3/fiel",
+        path="/rest/api/3/field",
         pagination="none",
         explode=lambda r: r if isinstance(r, list) else [],
         key=lambda r: str(r.get("id")),
