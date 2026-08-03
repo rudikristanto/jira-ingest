@@ -35,6 +35,12 @@ resources:
               - --catalog=${var.catalog}
               - --schema=${var.bronze_schema}
               - --volume=${var.landing_volume}
+              # {{...}} is a Jobs dynamic value resolved at run time, unlike
+              # ${...} which the bundle resolves at deploy time. There is no
+              # environment variable carrying the run id, and dynamic values are
+              # not interpolated in spark_env_vars, so this is the only route.
+              # job.run_id (not task.run_id) so extract and publish share a value.
+              - "--run-id={{job.run_id}}"
               - --lookback-minutes=${var.lookback_minutes}
               - --backfill-chunk-days=${var.backfill_chunk_days}
               # Stop starting new windows at this point and check-point cleanly.
@@ -93,6 +99,7 @@ resources:
               - --catalog=${var.catalog}
               - --schema=${var.bronze_schema}
               - --volume=${var.landing_volume}
+              - "--run-id={{job.run_id}}"
               - --requests-per-second=${var.requests_per_second}
               - --max-deletes-per-run=5000
               # An issue must be missing from its project's sweep on this many

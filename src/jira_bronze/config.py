@@ -8,9 +8,8 @@ scope, never from parameters.
 from __future__ import annotations
 
 import argparse
-import os
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 
 def _secret(scope: str, key: str) -> str:
@@ -37,7 +36,7 @@ class Settings:
     volume: str  # landing volume name
 
     # --- Behaviour ---
-    run_id: str
+    run_id: str  # Databricks job run id, injected as --run-id={{job.run_id}}
     lookback_minutes: int = 90  # eventual-consistency safety overlap
     backfill_chunk_days: int = 30  # size of one checkpointed extraction window
     max_runtime_minutes: int = 120  # wall-clock budget; must stay under the job timeout
@@ -80,6 +79,15 @@ def build_settings(argv: list[str] | None = None) -> Settings:
     p.add_argument("--catalog", required=True)
     p.add_argument("--schema", default="bronze")
     p.add_argument("--volume", default="jira_raw")
+    p.add_argument(
+        "--run-id",
+        default=None,
+        help="Pass --run-id={{job.run_id}} from the job definition. Databricks does "
+        "not expose the run id as an environment variable, and dynamic value "
+        "references are not interpolated in spark_env_vars either, so a task "
+        "parameter is the only way a wheel entry point can learn it. Defaults to a "
+        "local timestamp so runs stay distinguishable off-platform.",
+    )
     p.add_argument("--lookback-minutes", type=int, default=90)
     p.add_argument("--backfill-chunk-days", type=int, default=30)
     p.add_argument(
@@ -112,7 +120,7 @@ def build_settings(argv: list[str] | None = None) -> Settings:
         catalog=args.catalog,
         schema=args.schema,
         volume=args.volume,
-        run_id=os.environ.get("DATABRICKS_JOB_RUN_ID", "local"),
+        run_id=args.run_id or f"local-{datetime.now(UTC):%Y%m%dT%H%M%SZ}",
         lookback_minutes=args.lookback_minutes,
         backfill_chunk_days=args.backfill_chunk_days,
         max_runtime_minutes=args.max_runtime_minutes,
