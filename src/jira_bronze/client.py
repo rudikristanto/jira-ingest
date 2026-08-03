@@ -22,6 +22,7 @@ import logging
 import random
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterator
 from typing import Any
 
@@ -92,6 +93,10 @@ class JiraClient:
 
         self._timezone: str | None = None
         self.request_count = 0
+        #: how many responses were swallowed via `allow_status`, by status code.
+        #: Callers diff this around a unit of work to tell "nothing there" apart
+        #: from "we were not allowed to look".
+        self.tolerated_statuses: Counter[int] = Counter()
 
     # ------------------------------------------------------------------ core
 
@@ -127,6 +132,8 @@ class JiraClient:
                 continue
 
             if resp.status_code in allow_status:
+                if resp.status_code >= 400:
+                    self.tolerated_statuses[resp.status_code] += 1
                 return resp.status_code, self._body(resp)
 
             if resp.status_code == 410:

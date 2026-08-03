@@ -155,6 +155,32 @@ Files are staged then moved and Auto Loader only matches `*.jsonl.gz`, so you
 should never see a partial file. A non-empty `_staging/` directory means a run
 died mid-flush — safe to delete.
 
+### Refused requests
+
+Reference specs carry `tolerate` so one inaccessible project or a kanban board
+with no sprints cannot fail the run. The extractor reports what that hid, per
+entity, in the extract task log:
+
+```
+WARNING security_schemes: landed 0 rows and 1 request(s) were refused {403: 1}.
+        403 with an admin token means a permission regression, not an empty site
+INFO    sprints: 1 request(s) refused {400: 1} - rows landed anyway, so this entity is partial
+```
+
+The INFO line is routine — most fan-out specs 400/404 on kanban boards and
+team-managed projects by design. **The WARNING is not.** Zero rows does not empty
+the table: Pattern C takes a whole-table `max(_seq)`, so an entity that lands
+nothing keeps the previous run's snapshot. The table goes on looking healthy and
+quietly stops being updated, which is why this is a log line and not something
+you can spot in the data.
+
+```sql
+-- Corroborate from the raw layer: has this entity landed at all recently?
+SELECT max(_extracted_at) AS last_landed, count(DISTINCT _run_id) AS runs
+FROM   main.bronze.raw_security_schemes
+WHERE  _extracted_at > current_timestamp() - INTERVAL 7 DAYS;
+```
+
 ### Day-one sanity checks
 
 Two things about the reference tables depend on *your* Jira, not on the code, so

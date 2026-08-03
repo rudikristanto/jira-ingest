@@ -9,6 +9,7 @@ free: a component that no longer comes back simply is not in the new snapshot.
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from typing import Any
 
 from .client import JiraClient, JiraError
@@ -47,6 +48,40 @@ def _fetch_rows(
     )
 
 
+def _report_refusals(spec: FullSpec, rows: list[dict[str, Any]], refused: Counter[int]) -> None:
+    """Surface tolerated errors, which are otherwise invisible.
+
+    Landing zero rows because a site has no sprints and landing zero rows because
+    the token was refused look identical downstream, and the reference views make
+    the second one worse than it sounds: they take a whole-table max(_seq), so an
+    entity that lands nothing keeps the previous run's snapshot rather than going
+    empty. The table stays healthy-looking and quietly stops being updated.
+
+    Partial refusals are only logged at INFO - most fan-out specs tolerate 400/404
+    on every kanban board or team-managed project by design, and warning on those
+    every run would train everyone to ignore the warning.
+    """
+    if not refused:
+        return
+    hint = ""
+    if 403 in refused:
+        hint = (
+            ". 403 with an admin token means a permission regression, not an empty site"
+        )
+    total = sum(refused.values())
+    if not rows:
+        log.warning(
+            "%s: landed 0 rows and %s request(s) were refused %s%s",
+            spec.entity, total, dict(refused), hint,
+        )
+    else:
+        log.info(
+            "%s: %s request(s) refused %s - rows landed anyway, so this entity is "
+            "partial%s",
+            spec.entity, total, dict(refused), hint,
+        )
+
+
 def extract_full(client: JiraClient, writer: LandingWriter) -> dict[str, int]:
     """Run every FullSpec in order. Returns rows landed per entity."""
     ctx: dict[str, list[dict[str, Any]]] = {}
@@ -54,6 +89,10 @@ def extract_full(client: JiraClient, writer: LandingWriter) -> dict[str, int]:
 
     for spec in SPECS:
         rows_for_spec: list[dict[str, Any]] = []
+        # `tolerate` makes the client swallow these silently, which is what we
+        # want per request and not what we want per entity - a table that stops
+        # being readable would otherwise just look like a table that is empty.
+        refused_before = client.tolerated_statuses.copy()
         drivers = _fanout_items(spec, ctx)
         if spec.fanout and not drivers:
             log.warning("no driver rows for %s (fanout=%s) - skipped", spec.entity, spec.fanout)
@@ -79,6 +118,8 @@ def extract_full(client: JiraClient, writer: LandingWriter) -> dict[str, int]:
                 stamp = spec.fanout_stamp(driver)
                 rows = [{**r, **stamp} for r in rows]
             rows_for_spec.extend(rows)
+
+        _report_refusals(spec, rows_for_spec, client.tolerated_statuses - refused_before)
 
         if spec.collect:
             ctx[spec.entity] = rows_for_spec
