@@ -442,6 +442,35 @@ Two things stay out of both pairs:
 - **`jira_sync_state` and `jira_delete_quarantine`** belong to the extractor, not
   the pipeline. Renaming them would orphan a watermark.
 
+### The one place a rename leaves the pipeline
+
+`reconcile.py` reads the curated `issues` table — it is how it learns which
+issues bronze believes exist — so it has to resolve the same name the pipeline
+published. It is a job task, not a pipeline flow, so it cannot see
+`jira.bronze_table_prefix`; it takes `--bronze-table-prefix` /
+`--bronze-table-suffix` instead, and `resources/jira_bronze.job.yml` feeds both
+from the **same bundle variables** the pipeline uses:
+
+```yaml
+- --bronze-table-prefix=${var.bronze_table_prefix}
+- --bronze-table-suffix=${var.bronze_table_suffix}
+```
+
+So on a bundle deploy the two cannot drift. A hand-rolled job definition can
+still get it wrong, and that used to be a silent failure — reconcile logged a
+warning, found nothing to compare against, and reported a clean run with zero
+deletes while delete detection was simply not happening. It now refuses:
+
+```
+cannot read main.bronze.issues: [TABLE_OR_VIEW_NOT_FOUND] … The extractor has
+landed issues before, so this is not a first run and the table should exist.
+The usual cause is a naming mismatch … Reconciliation is refusing to continue
+rather than report zero deletes it never looked for.
+```
+
+The `jira_sync_state` watermark is what separates that from a genuine first run,
+where no curated table exists yet and skipping is correct.
+
 > **This is a migration, not a setting.** Changing any of the four renames a whole
 > layer at once, and §8 applies: the pipeline **drops tables it no longer
 > defines**, so the old names disappear from the schema on the next update along

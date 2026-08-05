@@ -439,6 +439,17 @@ Projects; was an issue security scheme added; was a project archived (we pass
 `status=live,archived`, so archiving alone is not the cause). Nothing was deleted
 for those projects — fix the permission and the next run proceeds normally.
 
+**Reconcile fails with "cannot read … this is not a first run"**
+It is refusing to reconcile against a table it cannot see, rather than reporting
+zero deletes it never looked for. Two causes. Either the pipeline has genuinely
+never published `issues` — check the pipeline ran at all — or the extractor and
+the pipeline disagree about the table's *name*, which happens when
+`bronze_table_prefix` / `bronze_table_suffix` are set in the pipeline but the
+reconcile task was not given the matching `--bronze-table-prefix` /
+`--bronze-table-suffix`. A bundle deploy wires both from the same variables, so
+this only bites hand-rolled job definitions. The error message quotes the name it
+resolved; compare it with what is actually in the schema.
+
 **Something is stuck in the delete quarantine**
 ```sql
 SELECT * FROM main.bronze.jira_delete_quarantine ORDER BY consecutive_misses DESC;

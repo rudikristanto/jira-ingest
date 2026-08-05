@@ -135,8 +135,24 @@ def sweep_project(client: JiraClient, project_key: str) -> set[str] | None:
 # ------------------------------------------------------------------- bronze
 
 
+class BronzeIssuesUnreadable(RuntimeError):
+    """The curated issues table could not be read.
+
+    Deliberately distinct from "it is empty". Both used to arrive here as an
+    empty dict, and the difference matters: an empty table means there is
+    genuinely nothing to reconcile, while an unreadable one means we have no idea
+    what bronze holds - and reconciliation that cannot see bronze must not report
+    success, because "found no deletes" and "could not look" are not the same
+    answer. Same principle as the per-project guards below.
+    """
+
+
 def bronze_issues_by_project(state: SyncState, table: str) -> dict[str, set[str]]:
-    """`{project_key: {issue_id, ...}}` from bronze."""
+    """`{project_key: {issue_id, ...}}` from bronze.
+
+    Raises `BronzeIssuesUnreadable` if the table cannot be read at all. An empty
+    result means the table is there and holds no issues.
+    """
     try:
         rows = (
             state.spark.table(table)
@@ -144,9 +160,11 @@ def bronze_issues_by_project(state: SyncState, table: str) -> dict[str, set[str]
             .where("issue_id IS NOT NULL")
             .collect()
         )
-    except Exception as exc:  # noqa: BLE001 - table absent on the very first run
-        log.warning("cannot read %s (%s) - skipping reconciliation", table, exc)
-        return {}
+    except Exception as exc:
+        # Absent on a genuine first run, misnamed after a rename, or unreadable
+        # for permission reasons. The caller decides which; here we only refuse
+        # to turn any of them into an empty result.
+        raise BronzeIssuesUnreadable(f"cannot read {table}: {exc}") from exc
 
     out: dict[str, set[str]] = {}
     for project_key, issue_id in rows:
@@ -237,9 +255,27 @@ def reconcile_deletes(
         "tombstoned": 0,
     }
 
-    bronze = bronze_issues_by_project(state, cfg.issues_table)
+    try:
+        bronze = bronze_issues_by_project(state, cfg.issues_table)
+    except BronzeIssuesUnreadable as exc:
+        # A first run is the one time this is expected: the extractor has never
+        # landed an issue, so the pipeline has never had anything to publish.
+        # The watermark is what tells the two apart - if it exists, issues have
+        # been landed before and the table should be there.
+        if state.watermark("issues") is None:
+            log.warning("%s. No issues watermark either, so this is a first run.", exc)
+            return stats
+        raise BronzeIssuesUnreadable(
+            f"{exc}. The extractor has landed issues before, so this is not a first "
+            f"run and the table should exist. The usual cause is a naming mismatch: "
+            f"the pipeline publishes with jira.bronze_table_prefix/_suffix, and this "
+            f"task resolves --bronze-table-prefix/--bronze-table-suffix to "
+            f"{cfg.issues_table!r}. Reconciliation is refusing to continue rather "
+            f"than report zero deletes it never looked for."
+        ) from exc
+
     if not bronze:
-        log.info("bronze.issues is empty - nothing to reconcile")
+        log.info("%s is empty - nothing to reconcile", cfg.issues_table)
         return stats
 
     stats["projects_in_bronze"] = len(bronze)

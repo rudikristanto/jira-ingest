@@ -10,11 +10,13 @@ import sys
 import glob
 import gzip
 import json
+import os
 import tempfile
 from datetime import UTC, datetime
 
 sys.path.insert(0, "src")
 
+from jira_bronze import config as config_mod
 from jira_bronze.config import Settings
 from jira_bronze.landing import LandingWriter
 from jira_bronze.reconcile import reconcile_deletes
@@ -148,12 +150,18 @@ class FakeSpark:
 
 
 class FakeState:
-    def __init__(self, spark):
+    def __init__(self, spark, watermarks=None):
         self.spark = spark
         self.advances = []
+        # {entity: datetime}. Absence means the extractor has never landed that
+        # entity, which is how a first run is told apart from a broken one.
+        self.watermarks = watermarks or {}
 
     def advance(self, entity, wm, *, run_id, rows_landed=0, notes=""):
         self.advances.append((entity, rows_landed, notes))
+
+    def watermark(self, entity, default=None):
+        return self.watermarks.get(entity, default)
 
 
 def cfg(**over):
@@ -178,9 +186,9 @@ def tombstones(root):
     return out
 
 
-def run(client, spark, conf, run_id="r1"):
+def run(client, spark, conf, run_id="r1", watermarks=None):
     root = tempfile.mkdtemp()
-    state = FakeState(spark)
+    state = FakeState(spark, watermarks)
     with LandingWriter(root, run_id) as w:
         stats = reconcile_deletes(client, w, state, conf)
     return stats, tombstones(root)
@@ -318,4 +326,90 @@ print("   PASS - failure is not read as emptiness\n")
 
 assert all(j.startswith("project = ") for j in moved.jqls), moved.jqls
 print("7. all sweep JQL bounded by project:", moved.jqls[:2])
+print("   PASS")
+
+# --------------------------------------------------------------------------
+# 8. The curated issues table follows the pipeline's naming knobs
+# --------------------------------------------------------------------------
+
+assert cfg().issues_table == "main.bronze.issues"
+assert cfg(bronze_table_prefix="bronze").issues_table == "main.bronze.bronze_issues"
+assert cfg(bronze_table_suffix="v2").issues_table == "main.bronze.issues_v2"
+assert (
+    cfg(bronze_table_prefix="bronze", bronze_table_suffix="v2").issues_table
+    == "main.bronze.bronze_issues_v2"
+)
+print("8. issues_table follows bronze_table_prefix/suffix:",
+      cfg(bronze_table_prefix="bronze", bronze_table_suffix="v2").issues_table)
+print("   PASS\n")
+
+# --------------------------------------------------------------------------
+# 9. A table it cannot read is not the same answer as "no deletes"
+#
+# The trap this closes: point reconcile at a table that is not there - a naming
+# mismatch, a permission loss - and it used to log a warning, find nothing to
+# compare against, and report a clean run with zero deletes. Delete detection
+# stops and nothing says so. The watermark distinguishes the one case where an
+# absent table is expected.
+# --------------------------------------------------------------------------
+
+# 9a. First run: extractor has landed nothing, so no table is normal.
+missing = FakeSpark(BRONZE)
+missing.table = lambda name: (_ for _ in ()).throw(KeyError(f"no such table {name}"))
+stats, tombs = run(FakeClient({}, {}), missing, cfg(), "r1", watermarks={})
+assert stats["bronze_issues"] == 0 and not tombs
+print("9a. first run, no issues watermark -> skipped quietly")
+
+# 9b. Same missing table, but the extractor has landed issues before. That is a
+#     broken deployment, not a first run.
+try:
+    run(
+        FakeClient({}, {}),
+        missing,
+        cfg(bronze_table_prefix="bronze"),
+        "r1",
+        watermarks={"issues": datetime(2026, 1, 1, tzinfo=UTC)},
+    )
+except RuntimeError as exc:
+    assert "not a first run" in str(exc), exc
+    assert "main.bronze.bronze_issues" in str(exc), "message must name the resolved table"
+    assert "bronze_table_prefix" in str(exc), "message must name the setting"
+    print("9b. watermark exists but table missing -> raises, naming the resolved table")
+else:
+    raise AssertionError("a missing issues table on a non-first run must not pass silently")
+
+print("   PASS - 'could not look' is no longer reported as 'nothing to delete'\n")
+
+# --------------------------------------------------------------------------
+# 10. The knob reaches issues_table from the command line, and the job passes it
+#
+# 8 proves the property given a Settings; this proves the wiring that produces
+# one. Without it, dropping the argparse plumbing or the job parameter would
+# leave every other test green and reconciliation pointed at the wrong table.
+# --------------------------------------------------------------------------
+
+# build_settings reads the API token from a Databricks secret scope, which does
+# not exist off-platform. Everything else about it is pure argument parsing.
+config_mod._secret = lambda scope, key: "not-a-real-token"
+ARGV = ["--site-url=https://acme.atlassian.net", "--secret-scope=s", "--catalog=main"]
+
+assert config_mod.build_settings(ARGV).issues_table == "main.bronze.issues"
+assert (
+    config_mod.build_settings(
+        [*ARGV, "--bronze-table-prefix=bronze", "--bronze-table-suffix=v2"]
+    ).issues_table
+    == "main.bronze.bronze_issues_v2"
+)
+print("10. --bronze-table-prefix/--bronze-table-suffix reach issues_table")
+
+JOB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "resources",
+                   "jira_bronze.job.yml")
+job_yml = open(JOB, encoding="utf-8").read()  # noqa: SIM115
+for flag in ("--bronze-table-prefix=${var.bronze_table_prefix}",
+             "--bronze-table-suffix=${var.bronze_table_suffix}"):
+    assert flag in job_yml, (
+        f"the reconcile task must pass {flag} - the pipeline and the extractor "
+        "have to resolve the curated issues table to the same name"
+    )
+print("    reconcile task passes both, from the same variables as the pipeline")
 print("   PASS")

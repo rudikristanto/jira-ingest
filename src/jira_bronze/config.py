@@ -11,6 +11,8 @@ import argparse
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+from .naming import compose
+
 
 def _secret(scope: str, key: str) -> str:
     """Read a Databricks secret.
@@ -49,17 +51,37 @@ class Settings:
     full_refresh_reference: bool = True
     initial_load_from: str | None = None  # ISO date, e.g. "2020-01-01"; None = all history
 
+    # --- Curated table naming ---
+    # Must match the pipeline's jira.bronze_table_{prefix,suffix}. Only reconcile
+    # reads a curated table, but it reads it to decide what to *delete*, so a
+    # mismatch here is not cosmetic. The bundle wires both from the same
+    # `bronze_table_prefix` / `bronze_table_suffix` variables, so they cannot
+    # drift on a bundle deploy - only a hand-rolled job definition can break it.
+    bronze_table_prefix: str = ""
+    bronze_table_suffix: str = ""
+
     @property
     def landing_root(self) -> str:
         return f"/Volumes/{self.catalog}/{self.schema}/{self.volume}"
 
     @property
     def state_table(self) -> str:
+        # Extractor-owned, never renamed: a pipeline full refresh must not touch
+        # it, and renaming it would orphan every watermark.
         return f"{self.catalog}.{self.schema}.jira_sync_state"
 
     @property
     def issues_table(self) -> str:
-        return f"{self.catalog}.{self.schema}.issues"
+        """The curated issues table, as the *pipeline* publishes it.
+
+        Pipeline-owned, so it moves with the naming knobs. `reconcile.py` reads
+        it to work out which issues bronze believes exist; pointed at a name that
+        does not exist, reconciliation finds nothing to compare against and
+        quietly stops detecting deletes. That failure mode is why this is a
+        parameter rather than a literal.
+        """
+        table = compose(self.bronze_table_prefix, "issues", self.bronze_table_suffix)
+        return f"{self.catalog}.{self.schema}.{table}"
 
     @property
     def lookback(self) -> timedelta:
@@ -92,6 +114,14 @@ def build_settings(argv: list[str] | None = None) -> Settings:
     p.add_argument("--requests-per-second", type=float, default=8.0)
     p.add_argument("--initial-load-from", default=None)
     p.add_argument("--full-refresh-reference", default="true")
+    p.add_argument(
+        "--bronze-table-prefix",
+        default="",
+        help="Must match the pipeline's jira.bronze_table_prefix. Only reconcile "
+        "uses it, to find the curated issues table. The bundle passes both from "
+        "the same variable, so they cannot drift on a bundle deploy.",
+    )
+    p.add_argument("--bronze-table-suffix", default="")
     p.add_argument("--max-deletes-per-run", type=int, default=5000)
     p.add_argument(
         "--delete-confirm-runs",
@@ -119,4 +149,6 @@ def build_settings(argv: list[str] | None = None) -> Settings:
         full_refresh_reference=str(args.full_refresh_reference).lower() == "true",
         max_deletes_per_run=args.max_deletes_per_run,
         delete_confirm_runs=args.delete_confirm_runs,
+        bronze_table_prefix=args.bronze_table_prefix,
+        bronze_table_suffix=args.bronze_table_suffix,
     )

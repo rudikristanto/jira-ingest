@@ -105,6 +105,14 @@ resources:
               # An issue must be missing from its project's sweep on this many
               # consecutive runs before it is tombstoned.
               - --delete-confirm-runs=${var.delete_confirm_runs}
+              # Reconcile is the one task that reads a table the *pipeline* owns,
+              # so it needs the same naming knobs. Same variables the pipeline
+              # gets, so a rename cannot move one and not the other. Get this
+              # wrong by hand and reconciliation looks at a table that is not
+              # there - which is why it now fails loudly instead of reporting
+              # zero deletes it never looked for.
+              - --bronze-table-prefix=${var.bronze_table_prefix}
+              - --bronze-table-suffix=${var.bronze_table_suffix}
           environment_key: default
 
       environments:
