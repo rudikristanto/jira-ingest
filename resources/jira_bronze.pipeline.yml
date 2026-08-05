@@ -29,9 +29,11 @@ resources:
         # all of them and drops the old names; read docs/pipeline.md 5.5 first.
         jira.bronze_table_prefix: ${var.bronze_table_prefix}
         jira.bronze_table_suffix: ${var.bronze_table_suffix}
-        # And the raw layer's own pair, deliberately separate: renaming a
+        # And the landing layer's own pair, deliberately separate: renaming a
         # streaming table resets its Auto Loader checkpoint and re-reads the
-        # whole Volume, so it should not ride along with a curated rename.
+        # whole Volume, so it should not ride along with a curated rename. The
+        # prefix defaults to `raw`; clearing it without setting a curated prefix
+        # would collide with the curated tables, and the pipeline says so.
         jira.raw_table_prefix: ${var.raw_table_prefix}
         jira.raw_table_suffix: ${var.raw_table_suffix}
         # Jira timestamps carry an offset; normalise all display/parsing to UTC

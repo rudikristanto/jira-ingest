@@ -391,24 +391,32 @@ raw_issue_worklogs → AUTO CDC SCD1 → issue_worklogs_scd → MV semi-join iss
 
 ## 5.5 Renaming tables
 
-Every table the pipeline defines is named `{prefix}_<entity>_{suffix}`, from
-**two independent pairs** of bundle variables. All four are **empty by default**,
-so out of the box the names are the bare entity names and nothing changes.
+Every table the pipeline defines is named `{prefix}_<entity>_{suffix}` by the
+same rule, from **two independent pairs** of bundle variables:
 
-| Layer | Variables | Covers |
+| Layer | Variables | Defaults | Covers |
+|---|---|---|---|
+| Curated | `bronze_table_prefix` / `bronze_table_suffix` | `` / `` | `issues`, the five per-issue children, `issue_worklogs` (+ internal `issue_worklogs_scd`), the 22 reference tables |
+| Landing | `raw_table_prefix` / `raw_table_suffix` | `raw` / `` | the 29 streaming tables |
+
+Empty parts drop out with their separator. **There is no hardcoded `raw_`
+anywhere** — the landing tables are called `raw_issues` purely because their
+prefix defaults to `raw`, and changing it changes the whole name:
+
+| curated prefix/suffix | landing prefix/suffix | Result |
 |---|---|---|
-| Curated | `bronze_table_prefix` / `bronze_table_suffix` | `issues`, the five per-issue children, `issue_worklogs` (+ internal `issue_worklogs_scd`), the 22 reference tables |
-| Raw | `raw_table_prefix` / `raw_table_suffix` | the 29 `raw_*` streaming tables |
+| `` / `` | `raw` / `` — the defaults | `issues`, `projects`, `raw_issues`, `raw_projects` |
+| `bronze` / `` | `raw` / `` | `bronze_issues`, `bronze_projects`, `raw_issues` |
+| `` / `` | `landing` / `` | `issues`, `projects`, `landing_issues` |
+| `bronze` / `v2` | `landing` / `hist` | `bronze_issues_v2`, `landing_issues_hist` |
 
-Empty parts drop out with their separator, and on the raw side the prefix goes
-*outside* the `raw_` infix:
-
-| curated prefix/suffix | raw prefix/suffix | Result |
-|---|---|---|
-| `` / `` | `` / `` | `issues`, `projects`, `raw_issues` |
-| `bronze` / `` | `` / `` | `bronze_issues`, `bronze_projects`, `raw_issues` |
-| `` / `` | `lake` / `hist` | `issues`, `projects`, `lake_raw_issues_hist` |
-| `bronze` / `v2` | `lake` / `hist` | `bronze_issues_v2`, `lake_raw_issues_hist` |
+> **One combination is refused.** The two layers share almost every entity name —
+> `issues`, the children, all 22 reference names — so if both pairs normalise to
+> the *same* prefix and suffix, every landing table collides with its curated
+> twin. Clearing `raw_table_prefix` without setting a curated prefix is the easy
+> way to reach that by accident. `naming.assert_distinct` raises at graph-build
+> time naming the setting, rather than letting the pipeline fail later on a
+> duplicate dataset.
 
 ### Why two pairs and not one
 
@@ -416,15 +424,15 @@ Because the two renames cost wildly different amounts, and you almost always wan
 only the cheap one.
 
 **Curated is cheap.** Materialized views and streaming targets that rebuild from
-`raw_*` with no Jira calls.
+the landing layer with no Jira calls.
 
-**Raw is not.** These are streaming tables. A rename **drops the old table and
-creates a new one with a fresh Auto Loader checkpoint**, so it re-reads every
-file in the Volume — and the `AUTO CDC` flows that consume `raw_issues` and
-`raw_issue_worklogs` by stream reset with it. It is correct, and it assumes the
-Volume is still the full archive rather than something that has been pruned
-(§7). One shared knob would have made "namespace the tables people query" quietly
-drag all of that along behind it.
+**Landing is not.** These are streaming tables. A rename **drops the old table
+and creates a new one with a fresh Auto Loader checkpoint**, so it re-reads every
+file in the Volume — and the `AUTO CDC` flows that consume the issues and worklog
+landing tables by stream reset with it. It is correct, and it assumes the Volume
+is still the full archive rather than something that has been pruned (§7). One
+shared knob would have made "namespace the tables people query" quietly drag all
+of that along behind it.
 
 Two things stay out of both pairs:
 
@@ -443,14 +451,15 @@ Two things stay out of both pairs:
 ### The failure mode this can cause
 
 The table *definitions* are not the hard part. The **reads between them** are:
-every curated table reads a `raw_*` table, the children semi-join `issues` for
+every curated table reads a landing table, the children semi-join `issues` for
 cascade deletes, and `issue_worklogs` reads `issue_worklogs_scd`. A rename that
 lands on the definitions but not on those reads builds perfectly cleanly and
 returns **empty tables** — a join against a name that no longer exists.
 
-With two namespaces there is a second way to get it wrong: reaching for the
-*curated* namer to build a raw name, which produces `bronze_raw_issues` when the
-table is actually called `lake_raw_issues_hist`.
+Two more ways to get it wrong, both of which the removed `raw_` infix used to
+make impossible: reaching for the *curated* namer to build a landing name
+(`bronze_raw_issues` when the table is `landing_issues_hist`), and hardcoding
+`f"raw_{entity}"` in a read so it ignores the prefix entirely.
 
 So every module takes its names from one place, and says which layer it means:
 
@@ -461,14 +470,16 @@ table_name = curated_namer(spark)    # jira.bronze_table_{prefix,suffix}
 raw_name   = raw_namer(spark)        # jira.raw_table_{prefix,suffix}
 
 ISSUES     = table_name("issues")    # -> bronze_issues_v2
-RAW_ISSUES = raw_name("issues")      # -> lake_raw_issues_hist
+RAW_ISSUES = raw_name("issues")      # -> landing_issues_hist
 ```
 
 `tests/test_table_naming.py` executes all four transformation modules against a
 stubbed `spark`, *calls every flow body* (module-level execution alone never
-reaches the reads), and across six configurations asserts that each knob moves
-only its own layer and that **no read points at a table nobody defines**. That
-last check is the one that matters — it catches both failure modes above.
+reaches the reads), and across seven configurations asserts that each knob moves
+only its own layer, that the defaults still produce today's names, that
+colliding namespaces are refused, and that **no read points at a table nobody
+defines**. That last check is the one that matters — it catches all three failure
+modes above.
 
 ---
 

@@ -20,14 +20,15 @@ from jira_bronze.specs import ALL_ENTITIES
 
 LANDING_ROOT = spark.conf.get("jira.landing_root")  # noqa: F821 - injected by the pipeline
 
-# `{prefix}_raw_<entity>_{suffix}`, from `jira.raw_table_{prefix,suffix}` - a
-# different pair from the curated layer's, deliberately. Both default to empty,
-# so the names are `raw_<entity>` until somebody sets them.
+# `{prefix}_<entity>_{suffix}`, from `jira.raw_table_{prefix,suffix}` - a
+# different pair from the curated layer's, deliberately. The prefix defaults to
+# `raw`, which is the only reason these are called `raw_issues` rather than
+# `issues`; nothing below hardcodes the infix.
 #
 # Renaming these is the expensive one: they are streaming tables, so a rename
 # drops the old table and creates a new one with a fresh Auto Loader checkpoint,
-# which re-reads every file in the Volume, and the AUTO CDC flows consuming
-# `raw_issues` / `raw_issue_worklogs` reset with it. See docs/pipeline.md 5.5.
+# which re-reads every file in the Volume, and the AUTO CDC flows consuming the
+# issues and worklog landing tables reset with it. See docs/pipeline.md 5.5.
 raw_name = raw_namer(spark)  # noqa: F821
 
 # Envelope columns written by jira_bronze.landing.LandingWriter.

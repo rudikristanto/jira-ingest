@@ -17,6 +17,7 @@ sys.path.insert(0, "src")
 from jira_bronze.naming import (
     CURATED_PREFIX_KEY,
     CURATED_SUFFIX_KEY,
+    RAW_PREFIX_DEFAULT,
     RAW_PREFIX_KEY,
     RAW_SUFFIX_KEY,
     compose,
@@ -160,8 +161,10 @@ assert compose("bronze", "issues", "v2") == "bronze_issues_v2"
 # `bronze` and `bronze_` must not produce different tables.
 assert compose("bronze_", "issues", "_v2") == "bronze_issues_v2"
 assert compose("  bronze  ", "issues", "  ") == "bronze_issues"
-# The raw prefix goes outside the `raw_` infix, not inside it.
-assert compose("lake", "raw_issues", "hist") == "lake_raw_issues_hist"
+# `raw_issues` is just the default prefix applied by the same rule as everything
+# else - there is no special-cased infix.
+assert compose(RAW_PREFIX_DEFAULT, "issues", "") == "raw_issues"
+assert compose("landing", "issues", "") == "landing_issues"
 try:
     compose("", "", "")
 except ValueError:
@@ -170,7 +173,9 @@ else:
     raise AssertionError("empty table name should raise")
 print("compose OK")
 
-# --- the default must be a no-op ------------------------------------------
+# --- the defaults must reproduce the historical names ---------------------
+# Curated empty, raw prefix `raw`: exactly the names this pipeline has always
+# published. Anything else here is a silent rename on somebody's next deploy.
 rec = load()
 raw_tables = [t for t in rec.tables if t.startswith("raw_")]
 curated = sorted(t for t in rec.tables if not t.startswith("raw_"))
@@ -186,33 +191,36 @@ print("default naming: ", len(raw_tables), "raw +", len(curated), "curated, unch
 # along with it.
 CONFIGS = [
     # (config, curated prefix/suffix, raw prefix/suffix)
-    ({CURATED_PREFIX_KEY: "bronze"}, ("bronze", ""), ("", "")),
-    ({CURATED_SUFFIX_KEY: "v2"}, ("", "v2"), ("", "")),
-    ({RAW_PREFIX_KEY: "lake"}, ("", ""), ("lake", "")),
-    ({RAW_SUFFIX_KEY: "hist"}, ("", ""), ("", "hist")),
+    ({CURATED_PREFIX_KEY: "bronze"}, ("bronze", ""), (RAW_PREFIX_DEFAULT, "")),
+    ({CURATED_SUFFIX_KEY: "v2"}, ("", "v2"), (RAW_PREFIX_DEFAULT, "")),
+    ({RAW_PREFIX_KEY: "landing"}, ("", ""), ("landing", "")),
+    ({RAW_SUFFIX_KEY: "hist"}, ("", ""), (RAW_PREFIX_DEFAULT, "hist")),
+    # Clearing the raw prefix is allowed as long as the curated pair differs -
+    # here the landing tables become bare `issues` and the curated ones move.
+    ({RAW_PREFIX_KEY: "", CURATED_PREFIX_KEY: "bronze"}, ("bronze", ""), ("", "")),
     # Both layers at once, with different values, is the case that catches a
     # module reaching for the wrong namer.
     (
         {
             CURATED_PREFIX_KEY: "bronze",
             CURATED_SUFFIX_KEY: "v2",
-            RAW_PREFIX_KEY: "lake",
+            RAW_PREFIX_KEY: "landing",
             RAW_SUFFIX_KEY: "hist",
         },
         ("bronze", "v2"),
-        ("lake", "hist"),
+        ("landing", "hist"),
     ),
     # Stray separators come from whoever edited databricks.yml.
     (
-        {CURATED_PREFIX_KEY: "bronze_", CURATED_SUFFIX_KEY: "_v2", RAW_PREFIX_KEY: "lake_"},
+        {CURATED_PREFIX_KEY: "bronze_", CURATED_SUFFIX_KEY: "_v2", RAW_PREFIX_KEY: "landing_"},
         ("bronze", "v2"),
-        ("lake", ""),
+        ("landing", ""),
     ),
 ]
 
 for conf, (cp, cs), (rp, rs) in CONFIGS:
     rec = load(**conf)
-    expected_raw = sorted(compose(rp, f"raw_{e}", rs) for e in ALL_ENTITIES)
+    expected_raw = sorted(compose(rp, e, rs) for e in ALL_ENTITIES)
     expected_curated = sorted(compose(cp, e, cs) for e in CURATED)
 
     got_raw = sorted(t for t in rec.tables if t in set(expected_raw))
@@ -244,13 +252,13 @@ print("both knobs move their own layer only, across", len(CONFIGS), "configurati
 
 # --- independence, stated directly ----------------------------------------
 curated_only = load(**{CURATED_PREFIX_KEY: "bronze"})
-assert "raw_issues" in curated_only.tables, "a curated rename moved the raw layer"
+assert "raw_issues" in curated_only.tables, "a curated rename moved the landing layer"
 assert "bronze_issues" in curated_only.tables
 
-raw_only = load(**{RAW_PREFIX_KEY: "lake"})
-assert "issues" in raw_only.tables, "a raw rename moved the curated layer"
-assert "lake_raw_issues" in raw_only.tables
-assert "lake_raw_issues" in raw_only.reads, "10_issues did not follow the raw rename"
+raw_only = load(**{RAW_PREFIX_KEY: "landing"})
+assert "issues" in raw_only.tables, "a landing rename moved the curated layer"
+assert "landing_issues" in raw_only.tables, "the raw prefix is not just a prefix"
+assert "landing_issues" in raw_only.reads, "10_issues did not follow the raw rename"
 print("curated and raw knobs are independent")
 
 # --- both at once: every read lands in the right namespace ----------------
@@ -258,13 +266,36 @@ rec = load(
     **{
         CURATED_PREFIX_KEY: "bronze",
         CURATED_SUFFIX_KEY: "v2",
-        RAW_PREFIX_KEY: "lake",
+        RAW_PREFIX_KEY: "landing",
         RAW_SUFFIX_KEY: "hist",
     }
 )
 assert "bronze_issues_v2" in rec.reads, "the cascade-delete semi-join did not follow"
 assert "bronze_issue_worklogs_scd_v2" in rec.reads, "the worklog read did not follow"
-assert "lake_raw_issues_hist" in rec.reads, "the issues stream did not follow"
-assert "lake_raw_issue_worklogs_hist" in rec.reads, "the worklog stream did not follow"
-assert "lake_raw_projects_hist" in rec.reads, "a reference read did not follow"
+assert "landing_issues_hist" in rec.reads, "the issues stream did not follow"
+assert "landing_issue_worklogs_hist" in rec.reads, "the worklog stream did not follow"
+assert "landing_projects_hist" in rec.reads, "a reference read did not follow"
 print("reads under both renames:", len(set(rec.reads)), "distinct tables, none dangling")
+
+# --- the collision the removed infix makes possible -----------------------
+# `raw_` used to guarantee the two namespaces differed. Now that it is only a
+# default, equal pairs mean every landing table shares a name with its curated
+# twin, and the pipeline must refuse that rather than emit a duplicate dataset.
+for conf in [
+    {RAW_PREFIX_KEY: ""},  # the accident: clear raw, leave curated empty
+    {RAW_PREFIX_KEY: "bronze", CURATED_PREFIX_KEY: "bronze"},
+    {RAW_PREFIX_KEY: "bronze_", CURATED_PREFIX_KEY: "bronze"},  # after trimming
+    {
+        RAW_PREFIX_KEY: "x",
+        RAW_SUFFIX_KEY: "y",
+        CURATED_PREFIX_KEY: "x",
+        CURATED_SUFFIX_KEY: "y",
+    },
+]:
+    try:
+        load(**conf)
+    except ValueError as exc:
+        assert "same names" in str(exc), f"{conf}: unhelpful message {exc}"
+    else:
+        raise AssertionError(f"{conf}: colliding namespaces should raise")
+print("colliding namespaces are refused, with the setting named")

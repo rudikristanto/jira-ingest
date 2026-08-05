@@ -9,22 +9,31 @@ The raw layer and the curated layer get **separate** prefix/suffix pairs, and
 that separation is the point rather than an accident of implementation. The two
 layers are renamed for different reasons and at very different cost:
 
-* **Curated** (`jira.bronze_table_prefix` / `_suffix`) covers `issues`, the
-  per-issue children, `issue_worklogs` and the 22 reference tables. Renaming
-  them is cheap: they are materialized views and streaming targets that rebuild
-  from `raw_*` with no Jira calls.
-* **Raw** (`jira.raw_table_prefix` / `_suffix`) covers the 29 `raw_*` streaming
-  tables. Renaming these is not cheap. A rename drops the old streaming table and
-  creates a new one with a fresh Auto Loader checkpoint, so it re-reads every
-  file in the Volume - and the AUTO CDC flows that consume `raw_issues` and
-  `raw_issue_worklogs` by stream reset with it. It is correct, and it assumes the
-  Volume is still the full archive rather than something that has been pruned.
+* **Curated** (`jira.bronze_table_prefix` / `_suffix`, both empty by default)
+  covers `issues`, the per-issue children, `issue_worklogs` and the 22 reference
+  tables. Renaming them is cheap: they are materialized views and streaming
+  targets that rebuild from the raw layer with no Jira calls.
+* **Raw** (`jira.raw_table_prefix` / `_suffix`, defaulting to `raw` and empty)
+  covers the 29 landing tables. Renaming these is not cheap. A rename drops the
+  old streaming table and creates a new one with a fresh Auto Loader checkpoint,
+  so it re-reads every file in the Volume - and the AUTO CDC flows that consume
+  the raw issues and worklog tables by stream reset with it. It is correct, and
+  it assumes the Volume is still the full archive rather than something that has
+  been pruned.
 
 Keeping them separate means you can namespace the tables people query without
 touching the replay buffer underneath, which is the common case. One shared knob
 would have made the cheap rename drag the expensive one along with it.
 
-Both pairs default to empty, so out of the box nothing is renamed.
+`raw` is a *default*, not a rule
+--------------------------------
+Nothing here hardcodes a `raw_` infix. The raw tables are named by exactly the
+same `compose` as everything else; the only difference is that their prefix
+defaults to `raw` instead of empty, which reproduces the historical
+`raw_<entity>` names. Set `raw_table_prefix` to `landing` and the tables are
+`landing_issues`. Set it to empty and they are `issues` - which collides with the
+curated table of the same name, so `assert_distinct` refuses that combination up
+front rather than letting the pipeline fail on a duplicate dataset.
 
 Not covered, both deliberately:
 
@@ -46,6 +55,15 @@ CURATED_SUFFIX_KEY = "jira.bronze_table_suffix"
 RAW_PREFIX_KEY = "jira.raw_table_prefix"
 RAW_SUFFIX_KEY = "jira.raw_table_suffix"
 
+#: Applied when the pipeline configuration does not set a raw prefix. Reproduces
+#: the historical `raw_<entity>` names; the curated pair defaults to empty.
+RAW_PREFIX_DEFAULT = "raw"
+
+
+def _clean(part: str | None) -> str:
+    """Normalise one configured part. `bronze`, `bronze_` and ` bronze ` agree."""
+    return (part or "").strip().strip("_")
+
 
 def compose(prefix: str | None, entity: str, suffix: str | None) -> str:
     """Build `{prefix}_<entity>_{suffix}`.
@@ -56,36 +74,55 @@ def compose(prefix: str | None, entity: str, suffix: str | None) -> str:
     are trimmed for the same reason: `bronze_` and `bronze` mean the same thing
     to whoever typed them into `databricks.yml`.
     """
-    parts = [(part or "").strip().strip("_") for part in (prefix, entity, suffix)]
-    kept = [part for part in parts if part]
+    kept = [part for part in (_clean(prefix), entity, _clean(suffix)) if part]
     if not kept:
         raise ValueError("table name is empty - the entity name is required")
     return "_".join(kept)
 
 
-def _namer(spark: Any, prefix_key: str, suffix_key: str) -> tuple[str, str]:
+def _pair(spark: Any, prefix_key: str, suffix_key: str, prefix_default: str = "") -> tuple[str, str]:
     """Read one prefix/suffix pair out of the pipeline configuration.
 
     Read once at import rather than per call: the values cannot change during an
     update, and every transformation module needs the same pairs, so binding them
     here keeps the config keys spelled out in exactly one place.
     """
-    return spark.conf.get(prefix_key, ""), spark.conf.get(suffix_key, "")
+    return spark.conf.get(prefix_key, prefix_default), spark.conf.get(suffix_key, "")
+
+
+def assert_distinct(raw: tuple[str, str], curated: tuple[str, str]) -> None:
+    """Refuse a configuration where the two namespaces would produce one name.
+
+    `compose` puts the entity in the middle, so two pairs collide for every
+    entity exactly when they are equal after normalisation - and the entity sets
+    overlap almost completely (`issues`, the children, all 22 reference names).
+    Clearing `raw_table_prefix` without setting a curated prefix is the way to
+    reach this by accident.
+
+    The pipeline would catch it too, as a duplicate-dataset graph error, but the
+    message would name a table rather than the setting that caused it.
+    """
+    if tuple(_clean(p) for p in raw) == tuple(_clean(p) for p in curated):
+        raise ValueError(
+            f"raw and curated tables would share the same names: both layers "
+            f"resolve to prefix={_clean(raw[0])!r} suffix={_clean(raw[1])!r}. "
+            f"Set {RAW_PREFIX_KEY} (or {CURATED_PREFIX_KEY}) so the two differ."
+        )
 
 
 def curated_namer(spark: Any) -> Callable[[str], str]:
     """`table_name(entity)` for the curated layer - `issues`, `projects`, ..."""
-    prefix, suffix = _namer(spark, CURATED_PREFIX_KEY, CURATED_SUFFIX_KEY)
+    prefix, suffix = _pair(spark, CURATED_PREFIX_KEY, CURATED_SUFFIX_KEY)
     return lambda entity: compose(prefix, entity, suffix)
 
 
 def raw_namer(spark: Any) -> Callable[[str], str]:
-    """`raw_name(entity)` for the raw layer.
+    """`raw_name(entity)` for the landing layer.
 
-    Takes the bare entity - `raw_name("issues")` - and owns the `raw_` infix, so
-    the convention lives here rather than in four call sites. The prefix goes
-    *outside* it: `raw_name("issues")` with prefix `lake` is `lake_raw_issues`,
-    not `raw_lake_issues`.
+    Takes the bare entity - `raw_name("issues")` - and applies only the
+    configured prefix and suffix. With the defaults that is `raw_issues`, but the
+    `raw` comes from `RAW_PREFIX_DEFAULT`, not from anything hardcoded here.
     """
-    prefix, suffix = _namer(spark, RAW_PREFIX_KEY, RAW_SUFFIX_KEY)
-    return lambda entity: compose(prefix, f"raw_{entity}", suffix)
+    prefix, suffix = _pair(spark, RAW_PREFIX_KEY, RAW_SUFFIX_KEY, RAW_PREFIX_DEFAULT)
+    assert_distinct((prefix, suffix), _pair(spark, CURATED_PREFIX_KEY, CURATED_SUFFIX_KEY))
+    return lambda entity: compose(prefix, entity, suffix)

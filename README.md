@@ -220,11 +220,13 @@ without calling Jira again.
 | `projects`, `boards`, `sprints`, `project_board`, `project_components`, `version`, `project_categories`, `project_roles`, `project_role_actor`, `project_permissions`, `permission_schemes`, `security_schemes`, `security_level`, `issue_fields`, `issue_types`, `status`, `status_category`, `priority`, `resolutions`, `users`, `user_group`, `application_roles` | full refresh, latest run wins | 22 tables from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
 
 Tables can be renamed — `{prefix}_<entity>_{suffix}` — via two independent pairs
-in `databricks.yml`: `bronze_table_prefix`/`_suffix` for the curated tables and
-`raw_table_prefix`/`_suffix` for `raw_*`. All four are empty by default, so the
-names above are what you get. They are separate because renaming `raw_*` resets
-the Auto Loader checkpoints and re-reads the whole Volume, and you rarely want
-that just to namespace the tables people query. Read
+in `databricks.yml`: `bronze_table_prefix`/`_suffix` for the curated tables
+(empty by default) and `raw_table_prefix`/`_suffix` for the landing tables
+(`raw` by default, which is the only reason they are called `raw_issues` — set it
+to `landing` and they are `landing_issues`). The defaults reproduce exactly the
+names above. They are two pairs and not one because renaming the landing tables
+resets the Auto Loader checkpoints and re-reads the whole Volume, and you rarely
+want that just to namespace the tables people query. Read
 [docs/pipeline.md §5.5](docs/pipeline.md) before changing any of them: the
 pipeline drops tables it no longer defines, so a rename retires the old names
 and their data.

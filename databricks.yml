@@ -39,14 +39,18 @@ variables:
     default: ""
   raw_table_prefix:
     description: >-
-      The 29 raw_* streaming tables are named {prefix}_raw_<entity>_{suffix}.
-      A separate pair from bronze_table_* on purpose: renaming raw is the
+      The 29 landing tables are named {prefix}_<entity>_{suffix}. Defaults to
+      `raw`, which is the only reason they are called raw_issues, raw_projects
+      and so on - nothing hardcodes the infix, so `landing` gives landing_issues.
+      A separate pair from bronze_table_* on purpose: renaming these is the
       expensive one. They are streaming tables, so a rename drops the old table
       and creates a new one with a fresh Auto Loader checkpoint, re-reading every
-      file in the Volume, and the AUTO CDC flows over raw_issues and
-      raw_issue_worklogs reset with it. Keeping the pairs separate lets you
-      namespace what people query without disturbing the replay buffer.
-    default: ""
+      file in the Volume, and the AUTO CDC flows over the issues and worklog
+      landing tables reset with it. Keeping the pairs separate lets you namespace
+      what people query without disturbing the replay buffer.
+      Must not end up identical to the bronze_table_* pair - the two layers share
+      almost all their entity names, so the pipeline refuses that combination.
+    default: raw
   raw_table_suffix:
     description: See raw_table_prefix. Empty by default.
     default: ""
