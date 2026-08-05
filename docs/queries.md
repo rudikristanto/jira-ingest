@@ -23,9 +23,9 @@ WHERE  project_key = 'ABC';
 **Find the custom field id first.** Nobody remembers `customfield_10014`:
 
 ```sql
-SELECT id, name, payload:schema.type::string AS field_type
+SELECT field_id, field_name, field_type, is_custom
 FROM   main.bronze.issue_fields
-WHERE  lower(name) LIKE '%story point%';
+WHERE  lower(field_name) LIKE '%story point%';
 ```
 
 **Arrays.** Explode straight out of the VARIANT:
@@ -53,30 +53,28 @@ GROUP  BY comment_id, issue_id;
 That handles one nesting level. Bullet lists and tables nest deeper — worth a
 recursive UDF in silver rather than repeating this everywhere.
 
-**People have `displayName`, not `name`.** On `users`, `user_group` and
-`project_role_actor` the flat `name` column is NULL — Jira's GDPR migration
-removed `name`/`username` from user objects. The column exists because the
-reference projection is generic; the value never does:
+**People have `display_name`, not `name`.** Jira's GDPR migration removed
+`name`/`username` from user objects, so `users`, `user_group` and
+`project_role_actor` project `display_name`. There is no `name` column on them to
+be disappointed by:
 
 ```sql
-SELECT id                              AS account_id,
-       name,                                            -- always NULL
-       payload:displayName::string     AS display_name, -- what you wanted
-       payload:active::boolean         AS is_active
-FROM   main.bronze.users;
+SELECT account_id, display_name, account_type, is_active
+FROM   main.bronze.users
+WHERE  is_active;
 ```
 
-`user_group` already exposes the *group* name as a real column (`group_name`,
-stamped from the fan-out parent); it is only the member's own name that lives in
-the payload. Full explanation and a one-line fix if you want the column
-populated: [pipeline.md §5, Pattern C](pipeline.md).
+On `user_group` the *group* name is `group_name` (stamped from the fan-out
+parent) and the member's own is `display_name`; on `project_role_actor` the actor
+is `actor_display_name`, populated for both user and group actors. Background:
+[pipeline.md §5, Pattern C](pipeline.md).
 
 **Field values, long form.** `issue_field_values` is the pivot-friendly shape:
 
 ```sql
-SELECT v.issue_id, f.name AS field_name, v.value_string, v.value_json
+SELECT v.issue_id, f.field_name, v.value_string, v.value_json
 FROM   main.bronze.issue_field_values v
-JOIN   main.bronze.issue_fields f ON f.id = v.field_id
+JOIN   main.bronze.issue_fields f ON f.field_id = v.field_id
 WHERE  v.issue_id = '10042';
 ```
 
@@ -189,32 +187,43 @@ than assuming. Both are explained in
 [pipeline.md §5, Pattern C](pipeline.md).
 
 **Is `sprints` one row per sprint, or one per (sprint, board)?** A sprint
-surfaced by two boards lands twice. Empty result means your boards do not
-overlap and you can treat `id` as unique — recheck after anyone copies a board:
+surfaced by two boards lands twice. Empty result means your boards do not overlap
+and you can treat `sprint_id` as unique — recheck after anyone copies a board:
 
 ```sql
-SELECT id, name, count(*) AS boards, collect_set(board_id) AS on_boards
+SELECT sprint_id, sprint_name, count(*) AS boards, collect_set(board_id) AS on_boards
 FROM   main.bronze.sprints
-GROUP  BY id, name
+GROUP  BY sprint_id, sprint_name
 HAVING count(*) > 1;
 ```
 
-**Which reference tables have a usable `name`?** The projection is generic, so
-person-shaped entities come back NULL. Anything at 0% is expected for `users`,
-`user_group` and `project_role_actor`; anything else at 0% is a real problem:
+**Did the projections actually find anything?** Each reference table names the
+fields its own endpoint returns, and a path that does not match your site's
+payloads comes back NULL rather than failing. Spot-check the columns that vary by
+plan and permission — `insight_*` needs a plan that reports it, the seat counts
+need an admin token, and `status_category_key` should never be NULL:
 
 ```sql
-SELECT 'users' AS tbl, count(*) AS rows,
-       round(100 * count(name) / nullif(count(*), 0), 1) AS pct_name
-FROM   main.bronze.users
-UNION ALL SELECT 'user_group', count(*),
-       round(100 * count(name) / nullif(count(*), 0), 1) FROM main.bronze.user_group
-UNION ALL SELECT 'project_role_actor', count(*),
-       round(100 * count(name) / nullif(count(*), 0), 1) FROM main.bronze.project_role_actor
-UNION ALL SELECT 'projects', count(*),
-       round(100 * count(name) / nullif(count(*), 0), 1) FROM main.bronze.projects
-UNION ALL SELECT 'sprints', count(*),
-       round(100 * count(name) / nullif(count(*), 0), 1) FROM main.bronze.sprints;
+SELECT 'projects' AS tbl, count(*) AS rows,
+       round(100 * count(project_type_key) / nullif(count(*), 0), 1) AS pct_type,
+       round(100 * count(insight_issue_count) / nullif(count(*), 0), 1) AS pct_insight
+FROM   main.bronze.projects
+UNION ALL SELECT 'status', count(*),
+       round(100 * count(status_category_key) / nullif(count(*), 0), 1),
+       round(100 * count(status_name) / nullif(count(*), 0), 1)
+FROM   main.bronze.status
+UNION ALL SELECT 'application_roles', count(*),
+       round(100 * count(number_of_seats) / nullif(count(*), 0), 1),
+       round(100 * count(user_count) / nullif(count(*), 0), 1)
+FROM   main.bronze.application_roles;
+```
+
+A column at 0% is either a payload shape this code did not anticipate or a
+permission you do not have. `payload` still holds the whole object either way, so
+settle it there:
+
+```sql
+SELECT payload FROM main.bronze.projects LIMIT 1;
 ```
 
 ### Delete audit

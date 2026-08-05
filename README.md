@@ -214,7 +214,7 @@ without calling Jira again.
 | `issue_links` | latest snapshot per issue | |
 | `issue_watchers` | latest snapshot per issue | only fetched when `watchCount > 0` |
 | `issue_worklogs` | SCD1 + cascade | real deletes from `/worklog/deleted` |
-| `projects`, `boards`, `sprints`, `project_board`, `project_components`, `version`, `project_categories`, `project_roles`, `project_role_actor`, `project_permissions`, `permission_schemes`, `security_schemes`, `security_level`, `issue_fields`, `issue_types`, `status`, `status_category`, `priority`, `resolutions`, `users`, `user_group`, `application_roles` | full refresh, latest run wins | 22 tables from the declarative registry in `specs.py` |
+| `projects`, `boards`, `sprints`, `project_board`, `project_components`, `version`, `project_categories`, `project_roles`, `project_role_actor`, `project_permissions`, `permission_schemes`, `security_schemes`, `security_level`, `issue_fields`, `issue_types`, `status`, `status_category`, `priority`, `resolutions`, `users`, `user_group`, `application_roles` | full refresh, latest run wins | 22 tables from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
 
 Plus `jira_sync_state` — the extractor's watermark table. Owned by the extractor,
 not the pipeline, so a pipeline full refresh does not silently trigger a backfill.
@@ -463,7 +463,9 @@ the pipeline's **Validate** button for graph errors, and iterate on VARIANT
 projections in a SQL editor against `raw_issues` rather than through pipeline runs.
 
 Adding a reference table is one line in `specs.py` — `00_raw.py` and
-`30_reference.py` both iterate the registry.
+`30_reference.py` both iterate the registry. The new table starts on a generic
+`id`/`name`/`description` projection; give it real columns with a `REFERENCE`
+entry in `30_reference.py`.
 
 ---
 

@@ -83,10 +83,18 @@ Get the expression right in a SQL editor, then paste it into the projection.
 ## Before you open a PR
 
 ```bash
-ruff check src tests
+ruff check src tests pipelines
 python tests/test_client.py && python tests/test_registry_and_landing.py
+python tests/test_reference_projection.py
 databricks bundle validate -t dev
 ```
+
+`test_reference_projection.py` is the exception to "pipeline code cannot run
+locally": it stubs `spark` and `pyspark.pipelines` and executes `30_reference.py`
+for real. It catches an entity added to `specs.py` and forgotten, a duplicated
+column alias, an unbalanced paren, and — the bug the old generic projection had
+on eighteen tables — a fan-out stamp read on an entity whose `FullSpec` never
+writes one. It cannot check that the VARIANT paths match Jira's payloads.
 
 `bundle validate` catches YAML and variable-interpolation mistakes, which are the
 other half of what breaks. It does not validate the pipeline graph — that is what
@@ -102,7 +110,10 @@ FullSpec(entity="labels", path="/rest/api/3/label", page_size=100),
 ```
 
 `00_raw.py` and `30_reference.py` both iterate the registry, so the raw streaming
-table and the curated materialized view appear on the next deploy.
+table and the curated materialized view appear on the next deploy. The curated
+one starts on the generic `id`/`name`/`description` projection and says so in its
+table comment; promote the fields you actually use by adding a `REFERENCE` entry
+in `30_reference.py`, using the edit loop above to get the paths right first.
 
 A new per-issue child needs two edits: emit it in
 `extract_incremental._emit_issue`, then add a `CHILDREN` entry in

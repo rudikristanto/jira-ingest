@@ -241,66 +241,73 @@ values and changelog with it, with no cleanup job anywhere.
 ```python
 raw    = spark.read.table(f"raw_{e}")
 newest = raw.groupBy().agg(sql_max("_seq").alias("_seq"))   # whole-table max
-return raw.join(newest, ["_seq"], "inner").selectExpr(*REFERENCE_COLS)
+return raw.join(newest, ["_seq"], "inner").selectExpr(*REFERENCE[e])
 ```
 
 Reference entities are re-read in full every run, so "current" means "the newest
 run's rows". A project, component, sprint or group that stops coming back is
 absent from the newest snapshot — deletes handled, again for free.
 
-The projection is deliberately generic (`id`, `name`, `description`, the fan-out
-foreign keys, `payload`). Twenty-two bespoke column lists would be a lot of
-maintenance for lookup tables nobody joins on more than a column or two. Reach into
-`payload` for the rest:
+#### One projection per entity
+
+`REFERENCE` in `30_reference.py` is a dict of entity → column list, same shape as
+`CHILDREN` in `20_issue_children.py`. Each entity names the fields that endpoint
+actually returns: `projects` gets `project_type_key` and `is_archived`,
+`issue_fields` gets `field_type` and `custom_field_number`, `application_roles`
+gets the licence seat counts.
+
+`payload` is still on every table and is still the answer for anything not
+projected:
 
 ```sql
-SELECT id, payload:lead.displayName::string AS project_lead FROM bronze.projects;
+SELECT project_key, payload:insight.totalIssueCount::bigint FROM bronze.projects;
 ```
 
-Being generic has two consequences worth knowing before you build anything on
-these tables. Neither loses data — `payload` always has the full object — but
-both will mislead you if you assume the flat columns tell the whole story.
+This file used to emit *one* generic list for all 22 tables — `id`, `name`,
+`description`, the five fan-out foreign keys, `payload`. That was cheap to
+maintain and wrong in three ways, all of which are worth understanding because
+they explain what the columns are now:
 
-#### Caveat 1 — `name` is NULL on the three person-shaped tables
+**The fan-out keys only mean something on four tables.** `_projectId`,
+`_boardId`, `_roleId`, `_groupId` and `_schemeId` are *stamps* — the extractor
+writes them onto rows fetched from a per-parent endpoint (`fanout_stamp` in
+`specs.py`), because the response body frequently does not say which parent it
+came from:
 
-`REFERENCE_COLS` reads `$.name`. Jira's GDPR migration removed `name` and
-`username` from user objects and replaced them with `accountId` + `displayName`,
-so any entity whose rows are *people* has no `name` field at all and the column
-comes back NULL for every row:
+| Entity | Endpoint | Without the stamp |
+|---|---|---|
+| `user_group` | `/group/member?groupId=X` | rows are plain user objects with **no group field at all** — the membership is unrecoverable |
+| `project_role_actor` | `/project/{id}/role/{roleId}` | rows are bare actor objects — no project, no role |
+| `sprints` | `/board/{boardId}/sprint` | payload has `originBoardId`, which is the board the sprint was *created* on, not the one that returned it |
+| `project_board` | `/board/{boardId}/configuration` | the `{projectId}:{boardId}` key is built entirely from stamps |
+| `project_components`, `version`, `security_level` | `/project/{id}/component`, … | payload usually carries `projectId` / `issueSecuritySchemeId` too, so the stamp corroborates rather than being the only route |
 
-| Table | Endpoint | Why `name` is NULL | Use instead |
-|---|---|---|---|
-| `users` | `/rest/api/3/users/search` | user object: `accountId`, `displayName`, `active` | `payload:displayName::string` |
-| `user_group` | `/rest/api/3/group/member` | same user object, per group member | `payload:displayName::string` — and `group_name` is already a real column, stamped from the parent |
-| `project_role_actor` | `/rest/api/3/project/{id}/role/{roleId}` | `RoleActor` has a deprecated `name`, GDPR-stripped for user actors | `payload:displayName::string` |
+On the other eighteen tables all five were NULL forever.
+`tests/test_reference_projection.py` now enforces both directions: a projection
+may only read a stamp its `FullSpec` actually writes, and a stamp the extractor
+bothers to write must be surfaced.
 
-`project_role_actor` is the softest of the three: the `RoleActor` schema does
-still carry `name`, so *group* actors may populate it while *user* actors do not.
-Treat it as unreliable rather than reliably empty, and read `displayName`.
+**`name` was NULL on the person-shaped tables.** Jira's GDPR migration removed
+`name` and `username` from user objects, replacing them with `accountId` +
+`displayName`, so `users`, `user_group` and `project_role_actor` had a
+silently-empty column where the answer was `displayName` all along. They now
+project `display_name` directly. (`project_role_actor` is the softest case:
+`RoleActor` does still carry a deprecated `name`, so *group* actors may populate
+it while *user* actors never do — `actor_display_name` is populated for both.)
 
-Everything else is unaffected — `projects`, `boards`, `sprints`,
-`project_roles`, `status`, `priority` and the rest all have a genuine `name`.
+**Everything else was stringly-typed or hidden.** Booleans, timestamps, dates
+and counts are typed properly now.
 
-The gap is cosmetic, but the flat column is what people reach for first, and a
-silently-NULL column is worse than an absent one. Two ways out:
+Two conventions in the new lists:
 
-```sql
--- Per-query: read the VARIANT directly.
-SELECT id, payload:displayName::string AS display_name, active
-FROM   bronze.users;
-```
+- **Ids stay STRING.** `bronze.issues` carries `project_id`, `status_id` and the
+  rest as strings, and a bronze layer where half the keys are BIGINT and half
+  STRING means a cast on every join. It is only the *keys* that are left alone.
+  Cast in silver, once, where the fact tables can be cast to match.
+- **The grain is unchanged** — in particular `sprints` is still one row per
+  *(sprint, board)*. See below.
 
-```python
-# Or fix it once for all 22 tables, in REFERENCE_COLS (30_reference.py):
-"coalesce(try_variant_get(payload, '$.name', 'string'),"
-"         try_variant_get(payload, '$.displayName', 'string')) AS name",
-```
-
-The `coalesce` is safe for every entity: nothing that has a real `name` also has
-a conflicting `displayName` at the top level, so the fallback only ever fires
-where the column is NULL today.
-
-#### Caveat 2 — `sprints` is one row per *(sprint, board)*, not per sprint
+#### Caveat — `sprints` is one row per *(sprint, board)*, not per sprint
 
 `sprints` fans out over `boards`, calling `/rest/agile/1.0/board/{boardId}/sprint`
 once per board, and keys each row on the sprint id alone. That is fine as long as
@@ -322,38 +329,36 @@ only in `board_id`.
 
 This is a grain question, not corruption: the table is genuinely
 `(sprint × board that surfaced it)`. Nothing is lost, but
-`SELECT count(*) FROM bronze.sprints` over-counts, and any join on `id` alone
-fans out.
+`SELECT count(*) FROM bronze.sprints` over-counts, and any join on `sprint_id`
+alone fans out.
 
-`originBoardId` is the discriminator — it holds the board the sprint was actually
-created on:
+`origin_board_id` is the discriminator — it holds the board the sprint was
+actually created on, and is now a real column alongside `board_id`:
 
 ```sql
 -- One row per sprint, attributed to its origin board.
-SELECT *
-FROM   bronze.sprints
-WHERE  board_id = payload:originBoardId::string;
+SELECT * FROM bronze.sprints WHERE board_id = origin_board_id;
 
 -- Or, robust to an origin board the token cannot see:
 SELECT * FROM bronze.sprints
-QUALIFY row_number() OVER (PARTITION BY id ORDER BY board_id) = 1;
+QUALIFY row_number() OVER (PARTITION BY sprint_id ORDER BY board_id) = 1;
 ```
 
 Prefer the `QUALIFY` form for anything load-bearing. Filtering on
-`originBoardId` looks cleaner but silently drops sprints whose origin board has
+`origin_board_id` looks cleaner but silently drops sprints whose origin board has
 been deleted or is invisible to the ingestion token, and those sprints are
 exactly the ones you are least likely to notice missing.
 
 Check which situation you are in before assuming:
 
 ```sql
-SELECT id, name, count(*) AS boards, collect_set(board_id) AS on_boards
+SELECT sprint_id, sprint_name, count(*) AS boards, collect_set(board_id) AS on_boards
 FROM   bronze.sprints
-GROUP  BY id, name
+GROUP  BY sprint_id, sprint_name
 HAVING count(*) > 1;
 ```
 
-An empty result means your boards do not overlap and you can treat `id` as
+An empty result means your boards do not overlap and you can treat `sprint_id` as
 unique — but re-check it after anyone copies a board.
 
 ### `issue_worklogs`: A and B together
@@ -462,7 +467,10 @@ They are not the same thing.
 ## 8. The loop pattern, and its one sharp edge
 
 `00_raw.py` and `30_reference.py` define tables in a `for` loop, driven by
-`jira_bronze.specs`. That is why adding a reference entity is one dict entry.
+`jira_bronze.specs`. That is why adding a reference entity is still one dict
+entry: an entity with no `REFERENCE` projection yet falls back to the old generic
+`id`/`name`/`description` shape and says so in its table comment, so it is never
+silently missing while you write the real column list.
 
 The factory function is not stylistic:
 
