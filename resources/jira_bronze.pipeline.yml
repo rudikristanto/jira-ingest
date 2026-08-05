@@ -24,12 +24,16 @@ resources:
 
       configuration:
         jira.landing_root: /Volumes/${var.catalog}/${var.bronze_schema}/${var.landing_volume}
-        # Naming knobs for the whole curated layer - issues, the per-issue
-        # children, the 22 reference tables - both empty by default. Setting
-        # either renames all of them and drops the old names; read the docstring
-        # in 30_reference.py before you touch them. raw_* is exempt.
+        # Naming knobs for the curated layer - issues, the per-issue children,
+        # the 22 reference tables - both empty by default. Setting either renames
+        # all of them and drops the old names; read docs/pipeline.md 5.5 first.
         jira.bronze_table_prefix: ${var.bronze_table_prefix}
         jira.bronze_table_suffix: ${var.bronze_table_suffix}
+        # And the raw layer's own pair, deliberately separate: renaming a
+        # streaming table resets its Auto Loader checkpoint and re-reads the
+        # whole Volume, so it should not ride along with a curated rename.
+        jira.raw_table_prefix: ${var.raw_table_prefix}
+        jira.raw_table_suffix: ${var.raw_table_suffix}
         # Jira timestamps carry an offset; normalise all display/parsing to UTC
         # so nobody has to wonder which timezone a bronze timestamp is in.
         spark.sql.session.timeZone: UTC

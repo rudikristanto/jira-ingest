@@ -22,14 +22,16 @@ from pyspark import pipelines as dp
 from pyspark.sql.functions import col, expr, struct
 from pyspark.sql.functions import max as sql_max
 
-from jira_bronze.naming import namer
+from jira_bronze.naming import curated_namer, raw_namer
 
-# Curated tables are named `{prefix}_<entity>_{suffix}`, both empty by default.
-# Every cross-table read below goes through this, so the cascade-delete semi-join
-# keeps pointing at the issues table whatever it is called. `raw_*` is exempt.
-table_name = namer(spark)  # noqa: F821
+# Two independent prefix/suffix pairs - curated and raw - all four empty by
+# default. Every read below goes through one of them, so the cascade-delete
+# semi-join keeps pointing at the issues table whatever it is called.
+table_name = curated_namer(spark)  # noqa: F821
+raw_name = raw_namer(spark)  # noqa: F821
 ISSUES = table_name("issues")
 WORKLOGS_SCD = table_name("issue_worklogs_scd")
+RAW_WORKLOGS = raw_name("issue_worklogs")
 
 JIRA_TS = "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
 
@@ -143,7 +145,7 @@ def define_child(entity: str, spec: dict) -> None:
         cluster_by=spec["cluster_by"],
     )
     def _child(e: str = entity, cols: list[str] = spec["cols"]):
-        raw = spark.read.table(f"raw_{e}")  # noqa: F821
+        raw = spark.read.table(raw_name(e))  # noqa: F821
         # Latest snapshot per parent issue.
         latest = raw.groupBy("_parent_key").agg(sql_max("_seq").alias("_seq"))
         # Cascade: drop children of issues that no longer exist.
@@ -192,7 +194,7 @@ WORKLOG_COLS = [
 # `temporary_view` is the current name; older runtimes exposed it as `dp.view`.
 @dp.temporary_view(name="worklog_changes")
 def worklog_changes():
-    return spark.readStream.table("raw_issue_worklogs").selectExpr(*WORKLOG_COLS)  # noqa: F821
+    return spark.readStream.table(RAW_WORKLOGS).selectExpr(*WORKLOG_COLS)  # noqa: F821
 
 
 dp.create_streaming_table(

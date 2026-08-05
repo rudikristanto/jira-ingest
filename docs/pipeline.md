@@ -389,59 +389,86 @@ raw_issue_worklogs → AUTO CDC SCD1 → issue_worklogs_scd → MV semi-join iss
 
 ---
 
-## 5.5 Renaming the curated layer
+## 5.5 Renaming tables
 
-Every curated table — `issues`, the five per-issue children, `issue_worklogs`
-(and its internal `issue_worklogs_scd`), and the 22 reference tables — is named
-`{prefix}_<entity>_{suffix}`, set by the `bronze_table_prefix` /
-`bronze_table_suffix` bundle variables. Both are **empty by default**, so out of
-the box the names are the bare entity names and nothing changes. Empty parts drop
-out with their separator:
+Every table the pipeline defines is named `{prefix}_<entity>_{suffix}`, from
+**two independent pairs** of bundle variables. All four are **empty by default**,
+so out of the box the names are the bare entity names and nothing changes.
 
-| prefix | suffix | Tables |
+| Layer | Variables | Covers |
 |---|---|---|
-| `` (default) | `` (default) | `issues`, `projects`, … |
-| `bronze` | `` | `bronze_issues`, `bronze_projects`, … |
-| `` | `v2` | `issues_v2`, `projects_v2`, … |
-| `bronze` | `v2` | `bronze_issues_v2`, `bronze_projects_v2`, … |
+| Curated | `bronze_table_prefix` / `bronze_table_suffix` | `issues`, the five per-issue children, `issue_worklogs` (+ internal `issue_worklogs_scd`), the 22 reference tables |
+| Raw | `raw_table_prefix` / `raw_table_suffix` | the 29 `raw_*` streaming tables |
 
-Two things are deliberately **exempt**:
+Empty parts drop out with their separator, and on the raw side the prefix goes
+*outside* the `raw_` infix:
 
-- **`raw_*`.** It already carries a namespace in its name, it is the replay
-  buffer that every runbook, pruning query and debugging step in this document
-  names directly, and nothing outside the pipeline should be reading it.
-- **The temporary views** `issue_changes` and `worklog_changes`. They are not
-  tables in the schema, so there is nothing to rename — and they stay the
-  `source` of their `AUTO CDC` flows while the `target` follows the rename.
+| curated prefix/suffix | raw prefix/suffix | Result |
+|---|---|---|
+| `` / `` | `` / `` | `issues`, `projects`, `raw_issues` |
+| `bronze` / `` | `` / `` | `bronze_issues`, `bronze_projects`, `raw_issues` |
+| `` / `` | `lake` / `hist` | `issues`, `projects`, `lake_raw_issues_hist` |
+| `bronze` / `v2` | `lake` / `hist` | `bronze_issues_v2`, `lake_raw_issues_hist` |
 
-> **This is a migration, not a setting.** Changing either knob renames the whole
-> curated layer at once, and §8 applies: the pipeline **drops tables it no longer
+### Why two pairs and not one
+
+Because the two renames cost wildly different amounts, and you almost always want
+only the cheap one.
+
+**Curated is cheap.** Materialized views and streaming targets that rebuild from
+`raw_*` with no Jira calls.
+
+**Raw is not.** These are streaming tables. A rename **drops the old table and
+creates a new one with a fresh Auto Loader checkpoint**, so it re-reads every
+file in the Volume — and the `AUTO CDC` flows that consume `raw_issues` and
+`raw_issue_worklogs` by stream reset with it. It is correct, and it assumes the
+Volume is still the full archive rather than something that has been pruned
+(§7). One shared knob would have made "namespace the tables people query" quietly
+drag all of that along behind it.
+
+Two things stay out of both pairs:
+
+- **The temporary views** `issue_changes` and `worklog_changes` are not tables in
+  the schema, so there is nothing to rename — and they stay the `source` of their
+  `AUTO CDC` flows while the `target` follows.
+- **`jira_sync_state` and `jira_delete_quarantine`** belong to the extractor, not
+  the pipeline. Renaming them would orphan a watermark.
+
+> **This is a migration, not a setting.** Changing any of the four renames a whole
+> layer at once, and §8 applies: the pipeline **drops tables it no longer
 > defines**, so the old names disappear from the schema on the next update along
-> with their data, and anything pointing at them breaks. Everything rebuilds from
-> `raw_*` with no Jira calls, so nothing is unrecoverable — but schedule it,
-> don't flip it.
+> with their data, and anything pointing at them breaks. Schedule it, don't flip
+> it.
 
 ### The failure mode this can cause
 
-The tables are not the hard part. The *cross-table reads* are: the children
-semi-join `issues` for cascade deletes, and `issue_worklogs` reads
-`issue_worklogs_scd`. A rename that lands on the definitions but not on those
-reads builds perfectly cleanly and returns **empty child tables** — a semi-join
-against a table that no longer exists under that name.
+The table *definitions* are not the hard part. The **reads between them** are:
+every curated table reads a `raw_*` table, the children semi-join `issues` for
+cascade deletes, and `issue_worklogs` reads `issue_worklogs_scd`. A rename that
+lands on the definitions but not on those reads builds perfectly cleanly and
+returns **empty tables** — a join against a name that no longer exists.
 
-So every module takes its names from one place:
+With two namespaces there is a second way to get it wrong: reaching for the
+*curated* namer to build a raw name, which produces `bronze_raw_issues` when the
+table is actually called `lake_raw_issues_hist`.
+
+So every module takes its names from one place, and says which layer it means:
 
 ```python
-from jira_bronze.naming import namer
+from jira_bronze.naming import curated_namer, raw_namer
 
-table_name = namer(spark)      # reads jira.bronze_table_{prefix,suffix}
-ISSUES     = table_name("issues")
+table_name = curated_namer(spark)    # jira.bronze_table_{prefix,suffix}
+raw_name   = raw_namer(spark)        # jira.raw_table_{prefix,suffix}
+
+ISSUES     = table_name("issues")    # -> bronze_issues_v2
+RAW_ISSUES = raw_name("issues")      # -> lake_raw_issues_hist
 ```
 
-and `tests/test_table_naming.py` executes all four transformation modules against
-a stubbed `spark`, *calls every flow body*, and asserts that no read points at a
-table nobody defines. That last check is the one that matters; it fails on
-exactly the bug above.
+`tests/test_table_naming.py` executes all four transformation modules against a
+stubbed `spark`, *calls every flow body* (module-level execution alone never
+reaches the reads), and across six configurations asserts that each knob moves
+only its own layer and that **no read points at a table nobody defines**. That
+last check is the one that matters — it catches both failure modes above.
 
 ---
 

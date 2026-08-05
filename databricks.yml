@@ -37,6 +37,19 @@ variables:
   bronze_table_suffix:
     description: See bronze_table_prefix. Empty by default.
     default: ""
+  raw_table_prefix:
+    description: >-
+      The 29 raw_* streaming tables are named {prefix}_raw_<entity>_{suffix}.
+      A separate pair from bronze_table_* on purpose: renaming raw is the
+      expensive one. They are streaming tables, so a rename drops the old table
+      and creates a new one with a fresh Auto Loader checkpoint, re-reading every
+      file in the Volume, and the AUTO CDC flows over raw_issues and
+      raw_issue_worklogs reset with it. Keeping the pairs separate lets you
+      namespace what people query without disturbing the replay buffer.
+    default: ""
+  raw_table_suffix:
+    description: See raw_table_prefix. Empty by default.
+    default: ""
   landing_volume:
     description: UC managed volume used as the raw landing zone.
     default: jira_raw

@@ -15,9 +15,20 @@ query.
 from pyspark import pipelines as dp
 from pyspark.sql.functions import expr
 
+from jira_bronze.naming import raw_namer
 from jira_bronze.specs import ALL_ENTITIES
 
 LANDING_ROOT = spark.conf.get("jira.landing_root")  # noqa: F821 - injected by the pipeline
+
+# `{prefix}_raw_<entity>_{suffix}`, from `jira.raw_table_{prefix,suffix}` - a
+# different pair from the curated layer's, deliberately. Both default to empty,
+# so the names are `raw_<entity>` until somebody sets them.
+#
+# Renaming these is the expensive one: they are streaming tables, so a rename
+# drops the old table and creates a new one with a fresh Auto Loader checkpoint,
+# which re-reads every file in the Volume, and the AUTO CDC flows consuming
+# `raw_issues` / `raw_issue_worklogs` reset with it. See docs/pipeline.md 5.5.
+raw_name = raw_namer(spark)  # noqa: F821
 
 # Envelope columns written by jira_bronze.landing.LandingWriter.
 ENVELOPE = [
@@ -38,7 +49,7 @@ def define_raw_table(entity: str) -> None:
     """Factory so each closure captures its own entity (see LDP for-loop caveat)."""
 
     @dp.table(
-        name=f"raw_{entity}",
+        name=raw_name(entity),
         comment=f"Append-only raw Jira `{entity}` payloads landed from the REST API.",
         cluster_by=["_parent_key", "_key"],
     )

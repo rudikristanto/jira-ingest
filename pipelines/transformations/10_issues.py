@@ -16,13 +16,15 @@ table then gains `__START_AT` / `__END_AT`.
 from pyspark import pipelines as dp
 from pyspark.sql.functions import col, expr, struct
 
-from jira_bronze.naming import namer
+from jira_bronze.naming import curated_namer, raw_namer
 
-# Curated tables are named `{prefix}_<entity>_{suffix}`, both empty by default.
-# `raw_*` is exempt, so the reader below is unqualified either way. See the
-# docstring in 30_reference.py for why changing this is a migration.
-table_name = namer(spark)  # noqa: F821
+# Two independent prefix/suffix pairs - curated and raw - all four empty by
+# default. Both are read here because this module spans the boundary: it reads a
+# raw table and writes a curated one. See docs/pipeline.md 5.5.
+table_name = curated_namer(spark)  # noqa: F821
+raw_name = raw_namer(spark)  # noqa: F821
 ISSUES = table_name("issues")
+RAW_ISSUES = raw_name("issues")
 
 # Jira renders timestamps in the API user's timezone with a +HHMM offset,
 # e.g. 2026-07-30T09:15:22.123+0800. Parse the offset instead of dropping it,
@@ -87,7 +89,7 @@ ISSUE_COLS = [
 # `temporary_view` is the current name; older runtimes exposed it as `dp.view`.
 @dp.temporary_view(name="issue_changes")
 def issue_changes():
-    return spark.readStream.table("raw_issues").selectExpr(*ISSUE_COLS)  # noqa: F821
+    return spark.readStream.table(RAW_ISSUES).selectExpr(*ISSUE_COLS)  # noqa: F821
 
 
 dp.create_streaming_table(

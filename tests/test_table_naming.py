@@ -14,7 +14,13 @@ import types
 
 sys.path.insert(0, "src")
 
-from jira_bronze.naming import PREFIX_KEY, SUFFIX_KEY, compose
+from jira_bronze.naming import (
+    CURATED_PREFIX_KEY,
+    CURATED_SUFFIX_KEY,
+    RAW_PREFIX_KEY,
+    RAW_SUFFIX_KEY,
+    compose,
+)
 from jira_bronze.specs import ALL_ENTITIES, FULL_REFRESH_ENTITIES
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -154,6 +160,8 @@ assert compose("bronze", "issues", "v2") == "bronze_issues_v2"
 # `bronze` and `bronze_` must not produce different tables.
 assert compose("bronze_", "issues", "_v2") == "bronze_issues_v2"
 assert compose("  bronze  ", "issues", "  ") == "bronze_issues"
+# The raw prefix goes outside the `raw_` infix, not inside it.
+assert compose("lake", "raw_issues", "hist") == "lake_raw_issues_hist"
 try:
     compose("", "", "")
 except ValueError:
@@ -172,52 +180,91 @@ assert curated == sorted(CURATED), f"unexpected curated set: {curated}"
 assert sorted(rec.views) == sorted(TEMP_VIEWS)
 print("default naming: ", len(raw_tables), "raw +", len(curated), "curated, unchanged")
 
-# --- prefix and suffix rename the curated layer, and only it --------------
-for conf, prefix, suffix in [
-    ({PREFIX_KEY: "bronze"}, "bronze", ""),
-    ({SUFFIX_KEY: "v2"}, "", "v2"),
-    ({PREFIX_KEY: "bronze", SUFFIX_KEY: "v2"}, "bronze", "v2"),
+# --- the two knobs move their own layer, and only their own ---------------
+# This is the property the separate pairs exist for: namespacing what people
+# query must not drag the streaming layer - and its Auto Loader checkpoints -
+# along with it.
+CONFIGS = [
+    # (config, curated prefix/suffix, raw prefix/suffix)
+    ({CURATED_PREFIX_KEY: "bronze"}, ("bronze", ""), ("", "")),
+    ({CURATED_SUFFIX_KEY: "v2"}, ("", "v2"), ("", "")),
+    ({RAW_PREFIX_KEY: "lake"}, ("", ""), ("lake", "")),
+    ({RAW_SUFFIX_KEY: "hist"}, ("", ""), ("", "hist")),
+    # Both layers at once, with different values, is the case that catches a
+    # module reaching for the wrong namer.
+    (
+        {
+            CURATED_PREFIX_KEY: "bronze",
+            CURATED_SUFFIX_KEY: "v2",
+            RAW_PREFIX_KEY: "lake",
+            RAW_SUFFIX_KEY: "hist",
+        },
+        ("bronze", "v2"),
+        ("lake", "hist"),
+    ),
     # Stray separators come from whoever edited databricks.yml.
-    ({PREFIX_KEY: "bronze_", SUFFIX_KEY: "_v2"}, "bronze", "v2"),
-]:
-    rec = load(**conf)
-    expected = sorted(compose(prefix, e, suffix) for e in CURATED)
-    got = sorted(t for t in rec.tables if not t.startswith("raw_"))
-    assert got == expected, f"{conf}: {got[:3]} != {expected[:3]}"
+    (
+        {CURATED_PREFIX_KEY: "bronze_", CURATED_SUFFIX_KEY: "_v2", RAW_PREFIX_KEY: "lake_"},
+        ("bronze", "v2"),
+        ("lake", ""),
+    ),
+]
 
-    # raw_* is exempt: it is the replay buffer every runbook names directly.
-    assert sorted(t for t in rec.tables if t.startswith("raw_")) == sorted(
-        f"raw_{e}" for e in ALL_ENTITIES
-    ), f"{conf}: raw tables were renamed"
+for conf, (cp, cs), (rp, rs) in CONFIGS:
+    rec = load(**conf)
+    expected_raw = sorted(compose(rp, f"raw_{e}", rs) for e in ALL_ENTITIES)
+    expected_curated = sorted(compose(cp, e, cs) for e in CURATED)
+
+    got_raw = sorted(t for t in rec.tables if t in set(expected_raw))
+    got_curated = sorted(t for t in rec.tables if t in set(expected_curated))
+    assert got_raw == expected_raw, f"{conf}: raw names wrong, e.g. {got_raw[:2]}"
+    assert got_curated == expected_curated, f"{conf}: curated names wrong"
+    assert len(rec.tables) == len(expected_raw) + len(expected_curated), (
+        f"{conf}: {len(rec.tables)} tables, expected "
+        f"{len(expected_raw)} raw + {len(expected_curated)} curated - a name "
+        "landed in neither namespace"
+    )
 
     # Temporary views are not tables in the schema.
     assert sorted(rec.views) == sorted(TEMP_VIEWS), f"{conf}: a temp view was renamed"
 
-print("prefix/suffix rename the curated layer only; raw_* and temp views exempt")
+    # And every read resolves to something this pipeline defines. This is the
+    # check that matters: a rename applied to the definitions but not to the
+    # reads builds perfectly cleanly and returns empty tables.
+    published = set(rec.tables)
+    dangling = sorted({r for r in rec.reads if r not in published})
+    assert not dangling, f"{conf}: reads a table nobody defines: {dangling}"
 
-# --- the part that actually breaks: cross-table reads must follow ---------
-# 20_issue_children semi-joins `issues` for cascade deletes and reads
-# `issue_worklogs_scd`. If a rename lands on the definitions but not on these
-# reads, the tables build clean and come back empty.
-rec = load(**{PREFIX_KEY: "bronze", SUFFIX_KEY: "v2"})
-published = set(rec.tables)
-cross_reads = [r for r in rec.reads if not r.startswith("raw_")]
+    # AUTO CDC: the target follows the rename, the source is a view and must not.
+    for target, source in rec.flows:
+        assert target in published, f"{conf}: AUTO CDC target {target} is undefined"
+        assert source in TEMP_VIEWS, f"{conf}: AUTO CDC source {source} was renamed"
 
-assert cross_reads, "expected the children to read issues / issue_worklogs_scd"
-dangling = sorted({r for r in cross_reads if r not in published})
-assert not dangling, f"reads a table nobody defines: {dangling}"
+print("both knobs move their own layer only, across", len(CONFIGS), "configurations")
 
-assert "bronze_issues_v2" in cross_reads, "the cascade-delete semi-join did not follow"
-assert "bronze_issue_worklogs_scd_v2" in cross_reads, "the worklog read did not follow"
-print("cross-table reads follow the rename:", sorted(set(cross_reads)))
+# --- independence, stated directly ----------------------------------------
+curated_only = load(**{CURATED_PREFIX_KEY: "bronze"})
+assert "raw_issues" in curated_only.tables, "a curated rename moved the raw layer"
+assert "bronze_issues" in curated_only.tables
 
-# --- AUTO CDC: target follows, source is a view and must not ---------------
-for target, source in rec.flows:
-    assert target in published, f"AUTO CDC target {target} is not a defined table"
-    assert source in TEMP_VIEWS, f"AUTO CDC source {source} should be an unprefixed view"
-print("AUTO CDC flows:", rec.flows)
+raw_only = load(**{RAW_PREFIX_KEY: "lake"})
+assert "issues" in raw_only.tables, "a raw rename moved the curated layer"
+assert "lake_raw_issues" in raw_only.tables
+assert "lake_raw_issues" in raw_only.reads, "10_issues did not follow the raw rename"
+print("curated and raw knobs are independent")
 
-# --- raw_* reads are untouched in every configuration ---------------------
-raw_reads = {r for r in rec.reads if r.startswith("raw_")}
-assert raw_reads <= {f"raw_{e}" for e in ALL_ENTITIES}, f"unknown raw read: {raw_reads}"
-print("raw_* reads unchanged under a rename:", len(raw_reads), "tables")
+# --- both at once: every read lands in the right namespace ----------------
+rec = load(
+    **{
+        CURATED_PREFIX_KEY: "bronze",
+        CURATED_SUFFIX_KEY: "v2",
+        RAW_PREFIX_KEY: "lake",
+        RAW_SUFFIX_KEY: "hist",
+    }
+)
+assert "bronze_issues_v2" in rec.reads, "the cascade-delete semi-join did not follow"
+assert "bronze_issue_worklogs_scd_v2" in rec.reads, "the worklog read did not follow"
+assert "lake_raw_issues_hist" in rec.reads, "the issues stream did not follow"
+assert "lake_raw_issue_worklogs_hist" in rec.reads, "the worklog stream did not follow"
+assert "lake_raw_projects_hist" in rec.reads, "a reference read did not follow"
+print("reads under both renames:", len(set(rec.reads)), "distinct tables, none dangling")

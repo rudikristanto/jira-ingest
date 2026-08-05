@@ -219,11 +219,15 @@ without calling Jira again.
 | `issue_worklogs` | SCD1 + cascade | real deletes from `/worklog/deleted` |
 | `projects`, `boards`, `sprints`, `project_board`, `project_components`, `version`, `project_categories`, `project_roles`, `project_role_actor`, `project_permissions`, `permission_schemes`, `security_schemes`, `security_level`, `issue_fields`, `issue_types`, `status`, `status_category`, `priority`, `resolutions`, `users`, `user_group`, `application_roles` | full refresh, latest run wins | 22 tables from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
 
-Every curated table above can be renamed as a group — `{prefix}_<entity>_{suffix}`,
-via `bronze_table_prefix` / `bronze_table_suffix` in `databricks.yml`. Both are
-empty by default, so the names above are what you get; `raw_*` is exempt. Read
-[docs/pipeline.md §5.5](docs/pipeline.md) before changing them: the pipeline drops
-tables it no longer defines, so a rename retires the old names and their data.
+Tables can be renamed — `{prefix}_<entity>_{suffix}` — via two independent pairs
+in `databricks.yml`: `bronze_table_prefix`/`_suffix` for the curated tables and
+`raw_table_prefix`/`_suffix` for `raw_*`. All four are empty by default, so the
+names above are what you get. They are separate because renaming `raw_*` resets
+the Auto Loader checkpoints and re-reads the whole Volume, and you rarely want
+that just to namespace the tables people query. Read
+[docs/pipeline.md §5.5](docs/pipeline.md) before changing any of them: the
+pipeline drops tables it no longer defines, so a rename retires the old names
+and their data.
 
 Plus `jira_sync_state` — the extractor's watermark table. Owned by the extractor,
 not the pipeline, so a pipeline full refresh does not silently trigger a backfill.
