@@ -24,6 +24,11 @@ resources:
 
       configuration:
         jira.landing_root: /Volumes/${var.catalog}/${var.bronze_schema}/${var.landing_volume}
+        # Naming knobs for the 22 curated reference tables, both empty by
+        # default. Setting either renames all 22 and drops the old names - see
+        # the docstring in 30_reference.py before you touch them.
+        jira.reference_table_prefix: ${var.reference_table_prefix}
+        jira.reference_table_suffix: ${var.reference_table_suffix}
         # Jira timestamps carry an offset; normalise all display/parsing to UTC
         # so nobody has to wonder which timezone a bronze timestamp is in.
         spark.sql.session.timeZone: UTC

@@ -35,21 +35,115 @@ is still the answer for anything not projected:
 
 Two conventions worth knowing before you read the lists:
 
-* **Ids stay STRING.** `bronze.issues` carries `project_id`, `status_id` and the
-  rest as strings, and a bronze layer where half the keys are BIGINT and half are
-  STRING means a cast on every join. Booleans, timestamps, dates and counts are
-  typed properly - it is only the keys that are deliberately left alone. Cast in
-  silver, once, where the fact tables can be cast to match.
+* **Ids stay STRING; everything else is typed.** Booleans, timestamps, dates and
+  counts are cast properly. It is only the keys that are deliberately left alone.
+  Three reasons, below.
 * **The grain is unchanged.** In particular `sprints` is still one row per
   *(sprint, board)*; see the caveat in docs/pipeline.md. `board_id` and
   `origin_board_id` are now real columns, which is what the de-duplication query
   there needs.
+
+Why the keys are not BIGINT
+---------------------------
+**1. It is what the source says.** Jira returns most ids as JSON *strings*
+(`"id": "10000"`), and `_key` is the extractor's `str(...)` of that. STRING is
+the faithful representation; BIGINT is a conversion, and bronze is the layer that
+does not convert.
+
+**2. A uniform BIGINT rule is impossible here anyway.** Seven of the 22 keys are
+not numbers and never will be. Four are natural string ids::
+
+    issue_fields.field_id               'customfield_10014', 'summary'
+    application_roles.application_role_key   'jira-software'
+    project_permissions.permission_key  'BROWSE_PROJECTS'
+    users.account_id                    '5b10a2844c20165700ede21g'
+
+and three are composites the specs build out of the fan-out stamps, because the
+row has no single natural key::
+
+    project_board_key       '{projectId}:{boardId}'
+    project_role_actor_key  '{projectId}:{roleId}:{actorId}'
+    user_group_key          '{groupId}:{accountId}'
+
+So "ids are BIGINT" would really mean "ids are BIGINT except the seven that are
+not", which is worse than one rule that holds everywhere.
+
+**3. `bronze.issues` is already STRING, and it is what you join to.** Every
+foreign key on the spine comes out of `10_issues.py` as a string, because `v()`
+defaults to `'string'`::
+
+    try_variant_get(payload, '$.fields.project.id', 'string')  AS project_id
+    try_variant_get(payload, '$.fields.status.id',  'string')  AS status_id
+
+Same for `issue_type_id`, `priority_id`, `resolution_id`, `security_level_id`,
+and `issue_id` itself (off `_key`). Matching that keeps the joins plain::
+
+    -- as it is today
+    SELECT i.issue_key, p.project_name, s.status_category_key, r.resolution_name
+    FROM   bronze.issues      i
+    JOIN   bronze.projects    p ON i.project_id    = p.project_id
+    JOIN   bronze.status      s ON i.status_id     = s.status_id
+    LEFT   JOIN bronze.resolutions r ON i.resolution_id = r.resolution_id;
+
+    -- if the reference keys were BIGINT and issues stayed STRING
+    SELECT i.issue_key, p.project_name, s.status_category_key, r.resolution_name
+    FROM   bronze.issues      i
+    JOIN   bronze.projects    p ON CAST(i.project_id    AS BIGINT) = p.project_id
+    JOIN   bronze.status      s ON CAST(i.status_id     AS BIGINT) = s.status_id
+    LEFT   JOIN bronze.resolutions r ON CAST(i.resolution_id AS BIGINT) = r.resolution_id;
+
+The second form is not just uglier. A cast on the left of a join predicate is
+easy to get wrong in the direction that silently returns nothing: `CAST` on a
+non-numeric id yields NULL, and NULL never matches, so a typo'd or genuinely
+non-numeric key drops rows instead of erroring. Casting the *other* way -
+`p.project_id = CAST(i.project_id AS BIGINT)` inverted to
+`CAST(p.project_id AS STRING) = i.project_id` - has the same problem in reverse,
+because `'0010' <> '10'` even though `0010 = 10`.
+
+The cost, and it is real: string ids sort lexicographically, so
+`ORDER BY project_id` puts `'10000'` before `'9'`. Sort on a name, or cast in the
+`ORDER BY` where you actually need numeric order::
+
+    SELECT project_id, project_name FROM bronze.projects
+    ORDER BY CAST(project_id AS BIGINT);
+
+Do the conversion once, in silver, where the fact tables can be cast to match and
+the whole layer is internally consistent - not here, where it would put a cast in
+every downstream query against the spine.
+
+Table naming
+------------
+Names are `{prefix}_<entity>_{suffix}`, both set by bundle variables and both
+**empty by default**, so the published names are the bare entity names until
+somebody changes that. Empty parts drop out along with their separator, so
+`prefix=ref` gives `ref_projects`, not `ref_projects_`.
+
+The default is empty rather than something tidier like `ref` for one reason:
+**changing either knob renames all 22 tables, and LDP drops tables it no longer
+defines.** The old names disappear from the schema on the next update along with
+their data, and every dashboard and downstream query pointing at them breaks. The
+tables themselves rebuild from `raw_*` with no Jira calls, so nothing is
+unrecoverable, but treat it as a migration you schedule rather than a setting you
+flip. `raw_*` is unaffected either way - only the curated views are renamed.
 """
 
 from pyspark import pipelines as dp
 from pyspark.sql.functions import max as sql_max
 
+from jira_bronze.naming import compose
 from jira_bronze.specs import SPECS
+
+# Published table names are `{prefix}_<entity>_{suffix}`. Both default to empty,
+# so out of the box the names are exactly the entity names and nothing changes.
+# See the module docstring for what setting them costs.
+PREFIX = spark.conf.get("jira.reference_table_prefix", "")  # noqa: F821
+SUFFIX = spark.conf.get("jira.reference_table_suffix", "")  # noqa: F821
+
+
+def table_name(entity: str) -> str:
+    """`{prefix}_<entity>_{suffix}`; see jira_bronze.naming.compose."""
+    return compose(PREFIX, entity, SUFFIX)
+
 
 JIRA_TS = "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
 
@@ -441,7 +535,9 @@ def define_reference(entity: str, cols: list[str], note: str) -> None:
     """Factory so each closure captures its own entity (see LDP for-loop caveat)."""
 
     @dp.materialized_view(
-        name=entity,
+        # The table may be renamed by the prefix/suffix; the comment always names
+        # the Jira entity, which is the thing that does not move.
+        name=table_name(entity),
         comment=f"Jira `{entity}` as of the latest extractor run. {note}".strip(),
     )
     def _ref(e: str = entity, c: list[str] = cols):

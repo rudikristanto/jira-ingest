@@ -16,6 +16,7 @@ import types
 
 sys.path.insert(0, "src")
 
+from jira_bronze.naming import compose
 from jira_bronze.specs import SPECS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -73,19 +74,68 @@ def _install_stubs() -> None:
     )
 
 
-_install_stubs()
-namespace = {"__name__": "reference", "__file__": MODULE, "spark": object()}
-with open(MODULE, encoding="utf-8") as fh:
-    exec(compile(fh.read(), MODULE, "exec"), namespace)  # noqa: S102
+class _Conf:
+    def __init__(self, values):
+        self.values = values
 
+    def get(self, key, default=None):
+        if key in self.values:
+            return self.values[key]
+        if default is None:
+            raise KeyError(f"pipeline configuration {key!r} is not set")
+        return default
+
+
+def load(**conf):
+    """Execute 30_reference.py with a given pipeline configuration."""
+    DEFINED.clear()
+    namespace = {
+        "__name__": "reference",
+        "__file__": MODULE,
+        "spark": types.SimpleNamespace(conf=_Conf(conf)),
+    }
+    with open(MODULE, encoding="utf-8") as fh:
+        exec(compile(fh.read(), MODULE, "exec"), namespace)  # noqa: S102
+    return namespace, list(DEFINED)
+
+
+_install_stubs()
+namespace, defined = load()
 registry = namespace["REFERENCE"]
 
 # --- one table per published entity, all with a real projection -----------
-assert len(DEFINED) == len(PUBLISHED), f"{len(DEFINED)} views for {len(PUBLISHED)} entities"
-assert sorted(d["name"] for d in DEFINED) == sorted(PUBLISHED)
+assert len(defined) == len(PUBLISHED), f"{len(defined)} views for {len(PUBLISHED)} entities"
 generic = [e for e in PUBLISHED if e not in registry]
-print("reference tables:", len(DEFINED), "| still on the generic shape:", generic or "none")
+print("reference tables:", len(defined), "| still on the generic shape:", generic or "none")
 assert not generic, f"no entity-specific projection for {generic}"
+
+# --- table naming ----------------------------------------------------------
+assert compose("", "projects", "") == "projects"
+assert compose(None, "projects", None) == "projects"
+assert compose("ref", "projects", "") == "ref_projects"
+assert compose("", "projects", "v2") == "projects_v2"
+assert compose("ref", "projects", "v2") == "ref_projects_v2"
+# Stray separators and whitespace come from whoever edited databricks.yml;
+# `ref` and `ref_` must not produce different tables.
+assert compose("ref_", "projects", "_v2") == "ref_projects_v2"
+assert compose("  ref  ", "projects", "  ") == "ref_projects"
+try:
+    compose("", "", "")
+except ValueError:
+    pass
+else:
+    raise AssertionError("empty table name should raise")
+
+# The defaults must be a no-op: anything else silently renames all 22 tables on
+# the next deploy, and LDP drops the names it no longer defines.
+assert sorted(d["name"] for d in defined) == sorted(PUBLISHED), "default naming is not a no-op"
+_, prefixed = load(**{"jira.reference_table_prefix": "ref"})
+assert sorted(d["name"] for d in prefixed) == sorted(f"ref_{e}" for e in PUBLISHED)
+_, both = load(
+    **{"jira.reference_table_prefix": "ref", "jira.reference_table_suffix": "v2"}
+)
+assert "ref_projects_v2" in {d["name"] for d in both}
+print("table naming: default is a no-op, prefix/suffix apply to all", len(PUBLISHED))
 
 # --- every projection is well-formed --------------------------------------
 
@@ -128,6 +178,31 @@ for entity, cols in registry.items():
     assert len(aliases) >= 3, f"{entity}: suspiciously thin projection"
 
 print("all", len(registry), "projections: keyed, balanced, aliased, unique")
+
+# --- keys stay STRING ------------------------------------------------------
+# bronze.issues carries every foreign key as a string (v() defaults to
+# 'string'), and seven of the 22 reference keys are not numbers at all -
+# 'customfield_10014', 'BROWSE_PROJECTS', an accountId, and three composites
+# built from fan-out stamps. Typing any key as BIGINT here puts a cast in every
+# downstream join, and a cast that silently yields NULL on the non-numeric ones.
+for entity, cols in registry.items():
+    for col in cols[:-4]:
+        _, _, alias = col.rpartition(" AS ")
+        alias = alias.strip()
+        if not alias.endswith(("_id", "_key")):
+            continue
+        numeric = ("'bigint'", "'int'", "AS BIGINT", "AS INT")
+        offender = next((n for n in numeric if n in col), None)
+        assert offender is None, (
+            f"{entity}.{alias} is typed {offender} - reference keys stay STRING to "
+            f"match bronze.issues; cast in silver instead. See the docstring."
+        )
+
+# The same rule, from the other end: the natural key is always _key, uncast.
+for entity, cols in registry.items():
+    assert cols[0].startswith("_key "), f"{entity}: key column is not a bare _key"
+
+print("all key columns are uncast STRING")
 
 # --- fan-out stamps are only read where the extractor writes them ---------
 # Reading payload:_projectId on an entity with no fanout_stamp is the bug the

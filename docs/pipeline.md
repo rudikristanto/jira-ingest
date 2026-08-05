@@ -307,6 +307,31 @@ Two conventions in the new lists:
 - **The grain is unchanged** — in particular `sprints` is still one row per
   *(sprint, board)*. See below.
 
+#### Renaming the reference tables
+
+The published names are `{prefix}_<entity>_{suffix}`, set by the
+`reference_table_prefix` / `reference_table_suffix` bundle variables. Both are
+**empty by default**, so out of the box the names are the bare entity names and
+nothing changes. Empty parts drop out with their separator:
+
+| prefix | suffix | Table |
+|---|---|---|
+| `` (default) | `` (default) | `projects` |
+| `ref` | `` | `ref_projects` |
+| `` | `v2` | `projects_v2` |
+| `ref` | `v2` | `ref_projects_v2` |
+
+> **This is a migration, not a setting.** Changing either knob renames all 22
+> tables at once, and §8 applies: the pipeline **drops tables it no longer
+> defines**, so the old names disappear from the schema on the next update along
+> with their data, and anything pointing at them breaks. The tables rebuild from
+> `raw_*` with no Jira calls, so nothing is unrecoverable — but schedule it,
+> don't flip it. `raw_*` is unaffected; only the curated views are renamed.
+
+The rule lives in `jira_bronze.naming.compose` so it is unit-tested rather than
+inlined, and `tests/test_reference_projection.py` asserts that the *defaults* are
+a no-op — which is the property that actually protects you.
+
 #### Caveat — `sprints` is one row per *(sprint, board)*, not per sprint
 
 `sprints` fans out over `boards`, calling `/rest/agile/1.0/board/{boardId}/sprint`
