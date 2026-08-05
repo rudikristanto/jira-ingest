@@ -16,7 +16,7 @@ table then gains `__START_AT` / `__END_AT`.
 from pyspark import pipelines as dp
 from pyspark.sql.functions import col, expr, struct
 
-from jira_bronze.naming import curated_namer, raw_namer
+from jira_lakehouse.naming import curated_namer, raw_namer
 
 # Two independent prefix/suffix pairs - curated and raw - all four empty by
 # default. Both are read here because this module spans the boundary: it reads a

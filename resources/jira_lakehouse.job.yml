@@ -31,7 +31,7 @@ resources:
       tasks:
         - task_key: extract
           python_wheel_task:
-            package_name: jira_bronze
+            package_name: jira_lakehouse
             entry_point: jira-extract
             parameters:
               - --site-url=${var.jira_site_url}
@@ -91,7 +91,7 @@ resources:
       tasks:
         - task_key: reconcile
           python_wheel_task:
-            package_name: jira_bronze
+            package_name: jira_lakehouse
             entry_point: jira-reconcile
             parameters:
               - --site-url=${var.jira_site_url}

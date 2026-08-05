@@ -113,7 +113,7 @@ every downstream query against the spine.
 
 Table naming
 ------------
-Names are `{prefix}_<entity>_{suffix}` via `jira_bronze.naming.curated_namer`,
+Names are `{prefix}_<entity>_{suffix}` via `jira_lakehouse.naming.curated_namer`,
 shared with `10_issues.py` and `20_issue_children.py` so the whole curated layer
 renames together. The raw layer has its own, separate pair - see `naming.py` for
 why they are not the same knob. All four parts are bundle variables and all four
@@ -133,8 +133,8 @@ you flip.
 from pyspark import pipelines as dp
 from pyspark.sql.functions import max as sql_max
 
-from jira_bronze.naming import curated_namer, raw_namer
-from jira_bronze.specs import SPECS
+from jira_lakehouse.naming import curated_namer, raw_namer
+from jira_lakehouse.specs import SPECS
 
 # Two independent prefix/suffix pairs - curated and raw - all four empty by
 # default, so out of the box the names are exactly the entity names. See the
@@ -562,6 +562,6 @@ _published = {s.entity for s in SPECS if not s.entity.startswith("_")}
 _orphans = sorted(set(REFERENCE) - _published)
 if _orphans:
     raise ValueError(
-        f"REFERENCE projects {_orphans}, which jira_bronze.specs no longer extracts. "
+        f"REFERENCE projects {_orphans}, which jira_lakehouse.specs no longer extracts. "
         "Remove the entries, or restore the FullSpec."
     )

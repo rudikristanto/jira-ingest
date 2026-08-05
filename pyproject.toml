@@ -1,5 +1,5 @@
 [project]
-name = "jira_bronze"
+name = "jira_lakehouse"
 version = "1.0.0"
 description = "Jira Cloud -> Databricks bronze ingestion over the REST API"
 requires-python = ">=3.12"
@@ -19,10 +19,10 @@ dev = [
 [project.scripts]
 # Both spellings are registered so python_wheel_task.entry_point works whichever
 # convention you reach for.
-jira-extract = "jira_bronze.main:extract"
-jira-reconcile = "jira_bronze.main:reconcile"
-jira_extract = "jira_bronze.main:extract"
-jira_reconcile = "jira_bronze.main:reconcile"
+jira-extract = "jira_lakehouse.main:extract"
+jira-reconcile = "jira_lakehouse.main:reconcile"
+jira_extract = "jira_lakehouse.main:extract"
+jira_reconcile = "jira_lakehouse.main:reconcile"
 
 [build-system]
 requires = ["setuptools>=70", "wheel"]

@@ -13,10 +13,10 @@ resources:
       root_path: ../pipelines
       libraries:
         - glob:
-            include: ../pipelines/transformations/**
+            include: ../pipelines/bronze/**
 
       # The extractor wheel is installed into the pipeline too - the
-      # transformations import jira_bronze.specs so the entity list is defined
+      # transformations import jira_lakehouse.specs so the entity list is defined
       # in exactly one place.
       environment:
         dependencies:

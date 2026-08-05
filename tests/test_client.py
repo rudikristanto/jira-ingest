@@ -1,7 +1,7 @@
 import sys, json, threading, base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.path.insert(0, "src")
-from jira_bronze.client import JiraClient, JiraError
+from jira_lakehouse.client import JiraClient, JiraError
 
 STATE = {"429s": 0, "hits": []}
 

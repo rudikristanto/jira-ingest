@@ -1,6 +1,6 @@
 # How the transformation pipeline works
 
-Everything under `pipelines/transformations/`. This is the half of the system that
+Everything under `pipelines/bronze/`. This is the half of the system that
 turns files in a Volume into the tables people query. It never talks to Jira.
 
 If you only read one thing: there are **three curated table patterns**, and which
@@ -11,7 +11,7 @@ deleted*. That single question explains every other design choice here.
 
 ## 1. What the pipeline is and is not responsible for
 
-| | Extractor (`src/jira_bronze/`) | Pipeline (`pipelines/transformations/`) |
+| | Extractor (`src/jira_lakehouse/`) | Pipeline (`pipelines/bronze/`) |
 |---|---|---|
 | Talks to Jira | yes | never |
 | Holds a watermark | yes (`jira_sync_state`) | no |
@@ -448,7 +448,7 @@ Two things stay out of both pairs:
 issues bronze believes exist — so it has to resolve the same name the pipeline
 published. It is a job task, not a pipeline flow, so it cannot see
 `jira.bronze_table_prefix`; it takes `--bronze-table-prefix` /
-`--bronze-table-suffix` instead, and `resources/jira_bronze.job.yml` feeds both
+`--bronze-table-suffix` instead, and `resources/jira_lakehouse.job.yml` feeds both
 from the **same bundle variables** the pipeline uses:
 
 ```yaml
@@ -493,7 +493,7 @@ make impossible: reaching for the *curated* namer to build a landing name
 So every module takes its names from one place, and says which layer it means:
 
 ```python
-from jira_bronze.naming import curated_namer, raw_namer
+from jira_lakehouse.naming import curated_namer, raw_namer
 
 table_name = curated_namer(spark)    # jira.bronze_table_{prefix,suffix}
 raw_name   = raw_namer(spark)        # jira.raw_table_{prefix,suffix}
@@ -594,7 +594,7 @@ They are not the same thing.
 ## 8. The loop pattern, and its one sharp edge
 
 `00_raw.py` and `30_reference.py` define tables in a `for` loop, driven by
-`jira_bronze.specs`. That is why adding a reference entity is still one dict
+`jira_lakehouse.specs`. That is why adding a reference entity is still one dict
 entry: an entity with no `REFERENCE` projection yet falls back to the old generic
 `id`/`name`/`description` shape and says so in its table comment, so it is never
 silently missing while you write the real column list.
@@ -638,7 +638,7 @@ every timestamp in bronze is silently wrong by the token owner's UTC offset — 
 because it is *consistently* wrong, nothing looks broken.
 
 The pipeline also pins `spark.sql.session.timeZone = UTC` (in
-`resources/jira_bronze.pipeline.yml`) so nobody has to wonder what a bronze
+`resources/jira_lakehouse.pipeline.yml`) so nobody has to wonder what a bronze
 timestamp is expressed in. The original string is always still in `payload`.
 
 ---

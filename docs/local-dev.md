@@ -10,6 +10,9 @@ except `SyncState`, so most of the extractor runs on your laptop.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
+# The distribution was renamed jira_bronze -> jira_lakehouse; uninstall the old
+# one first or both stay importable and a missed reference looks like it works.
+pip uninstall -y jira_bronze 2>/dev/null
 pip install -e ".[dev]"
 python tests/test_client.py                  # mock Jira, no network
 python tests/test_registry_and_landing.py    # registry + envelope
@@ -20,9 +23,9 @@ drive the pieces directly rather than going through `main.extract` (which expect
 Databricks secrets and a Spark session):
 
 ```python
-from jira_bronze.client import JiraClient
-from jira_bronze.landing import LandingWriter
-from jira_bronze.extract_full import extract_full
+from jira_lakehouse.client import JiraClient
+from jira_lakehouse.landing import LandingWriter
+from jira_lakehouse.extract_full import extract_full
 
 client = JiraClient("https://acme.atlassian.net", "svc@example.com", "ATATT...",
                     requests_per_second=2)          # be gentle against prod Jira
@@ -83,11 +86,20 @@ Get the expression right in a SQL editor, then paste it into the projection.
 ## Before you open a PR
 
 ```bash
+rm -rf build dist src/*.egg-info          # see below before you skip this
 ruff check src tests pipelines
 python tests/test_client.py && python tests/test_registry_and_landing.py
 python tests/test_reference_projection.py && python tests/test_table_naming.py
 databricks bundle validate -t dev
 ```
+
+`build/` is setuptools' staging directory and **it is never cleaned between
+builds**, so anything you rename or delete stays there and gets zipped into the
+next wheel. The `jira_bronze` -> `jira_lakehouse` rename made that concrete: the
+first wheel built afterwards contained *both* packages. `dist/` is worse, because
+the job and the pipeline install `../dist/*.whl` as a **glob** — a stale wheel
+next to the new one means the deploy installs two distributions that both claim
+the `jira-extract` console script. Clear both whenever a name changes.
 
 Those two are the exception to "pipeline code cannot run locally": they stub
 `spark` and `pyspark.pipelines` and execute the transformation modules for real.
@@ -113,7 +125,7 @@ the pipeline's own **Validate** button is for.
 Reference/lookup entity — one entry, no other changes:
 
 ```python
-# src/jira_bronze/specs.py
+# src/jira_lakehouse/specs.py
 FullSpec(entity="labels", path="/rest/api/3/label", page_size=100),
 ```
 

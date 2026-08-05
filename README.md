@@ -98,10 +98,10 @@ setup.sql                            one-time schema + volume + grants
 pyproject.toml                       wheel definition, console scripts
 
 resources/
-  jira_bronze.job.yml                hourly ingest job + daily reconcile job
-  jira_bronze.pipeline.yml           serverless declarative pipeline
+  jira_lakehouse.job.yml             hourly ingest job + daily reconcile job
+  jira_lakehouse.pipeline.yml        serverless declarative pipeline
 
-src/jira_bronze/                     ← the wheel, used by jobs AND the pipeline
+src/jira_lakehouse/                  ← the wheel, used by jobs AND the pipeline
   config.py                          job params + secret resolution
   client.py                          HTTP: auth, throttle, retry, both paginations
   landing.py                         NDJSON envelope + staged writes to the Volume
@@ -113,7 +113,7 @@ src/jira_bronze/                     ← the wheel, used by jobs AND the pipelin
   reconcile.py                       delete detection
   main.py                            jira-extract / jira-reconcile entrypoints
 
-pipelines/transformations/           ← the declarative pipeline
+pipelines/bronze/                    ← the declarative pipeline
   00_raw.py                          Auto Loader → raw_* streaming tables
   10_issues.py                       AUTO CDC SCD1 → bronze.issues
   20_issue_children.py               comments, links, watchers, field values,
@@ -133,6 +133,17 @@ tests/                               pure-Python, no Databricks or Jira needed
   test_reference_projection.py       reference projections, stamps, key types
   test_table_naming.py               prefix/suffix across all four modules
 ```
+
+> **Files renamed, resource identifiers not.** The paths above are all
+> `jira_lakehouse` / `bronze`, but inside the YAML the bundle resource *keys* are
+> still `jira_bronze_ingest`, `jira_bronze_reconcile` and `jira_bronze`, and the
+> deployed names are still `jira-bronze-*`. That asymmetry is deliberate, not a
+> half-finished rename. File names are local — `databricks.yml` includes
+> `resources/*.yml` by glob, so moving a file changes nothing. A resource *key*
+> is the deployed identity: change it and the next `bundle deploy` **destroys and
+> recreates** that resource, which for the pipeline means losing its Auto Loader
+> checkpoints and rebuilding every table. Rename those only as a deliberate
+> migration.
 
 ---
 

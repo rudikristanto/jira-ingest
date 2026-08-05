@@ -16,10 +16,10 @@ from datetime import UTC, datetime
 
 sys.path.insert(0, "src")
 
-from jira_bronze import config as config_mod
-from jira_bronze.config import Settings
-from jira_bronze.landing import LandingWriter
-from jira_bronze.reconcile import reconcile_deletes
+from jira_lakehouse import config as config_mod
+from jira_lakehouse.config import Settings
+from jira_lakehouse.landing import LandingWriter
+from jira_lakehouse.reconcile import reconcile_deletes
 
 # --------------------------------------------------------------------------
 # Fakes
@@ -48,7 +48,7 @@ class FakeClient:
         key = jql.split('"')[1]
         self.sweeps.append(key)
         if key in self.fail_sweep_for:
-            from jira_bronze.client import JiraError
+            from jira_lakehouse.client import JiraError
 
             raise JiraError(500, path, "boom")
         for iid in sorted(self.issues.get(key, set())):
@@ -403,7 +403,7 @@ assert (
 print("10. --bronze-table-prefix/--bronze-table-suffix reach issues_table")
 
 JOB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "resources",
-                   "jira_bronze.job.yml")
+                   "jira_lakehouse.job.yml")
 job_yml = open(JOB, encoding="utf-8").read()  # noqa: SIM115
 for flag in ("--bronze-table-prefix=${var.bronze_table_prefix}",
              "--bronze-table-suffix=${var.bronze_table_suffix}"):

@@ -27,7 +27,7 @@ def _setup_logging() -> None:
 def extract(argv: list[str] | None = None) -> None:
     """Hourly task: incremental issue family + full refresh of reference data."""
     _setup_logging()
-    log = logging.getLogger("jira_bronze.extract")
+    log = logging.getLogger("jira_lakehouse.extract")
 
     cfg = build_settings(argv)
     client = JiraClient(
@@ -51,7 +51,7 @@ def extract(argv: list[str] | None = None) -> None:
 def reconcile(argv: list[str] | None = None) -> None:
     """Daily task: find and tombstone deleted issues."""
     _setup_logging()
-    log = logging.getLogger("jira_bronze.reconcile")
+    log = logging.getLogger("jira_lakehouse.reconcile")
 
     cfg = build_settings(argv)
     client = JiraClient(

@@ -22,7 +22,7 @@ from pyspark import pipelines as dp
 from pyspark.sql.functions import col, expr, struct
 from pyspark.sql.functions import max as sql_max
 
-from jira_bronze.naming import curated_namer, raw_namer
+from jira_lakehouse.naming import curated_namer, raw_namer
 
 # Two independent prefix/suffix pairs - curated and raw - all four empty by
 # default. Every read below goes through one of them, so the cascade-delete

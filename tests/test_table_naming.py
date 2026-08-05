@@ -14,7 +14,7 @@ import types
 
 sys.path.insert(0, "src")
 
-from jira_bronze.naming import (
+from jira_lakehouse.naming import (
     CURATED_PREFIX_KEY,
     CURATED_SUFFIX_KEY,
     RAW_PREFIX_DEFAULT,
@@ -22,10 +22,10 @@ from jira_bronze.naming import (
     RAW_SUFFIX_KEY,
     compose,
 )
-from jira_bronze.specs import ALL_ENTITIES, FULL_REFRESH_ENTITIES
+from jira_lakehouse.specs import ALL_ENTITIES, FULL_REFRESH_ENTITIES
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TRANSFORMATIONS = os.path.join(HERE, "..", "pipelines", "transformations")
+BRONZE = os.path.join(HERE, "..", "pipelines", "bronze")
 
 CHILDREN = [
     "issue_field_values",
@@ -138,10 +138,10 @@ def load(**conf):
     spark.read = _reader(rec)
     spark.readStream = _reader(rec)
 
-    for name in sorted(os.listdir(TRANSFORMATIONS)):
+    for name in sorted(os.listdir(BRONZE)):
         if not name.endswith(".py"):
             continue
-        path = os.path.join(TRANSFORMATIONS, name)
+        path = os.path.join(BRONZE, name)
         namespace = {"__name__": name[:-3], "__file__": path, "spark": spark}
         with open(path, encoding="utf-8") as fh:
             exec(compile(fh.read(), path, "exec"), namespace)  # noqa: S102

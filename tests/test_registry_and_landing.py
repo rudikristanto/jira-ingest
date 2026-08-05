@@ -3,7 +3,7 @@ from datetime import datetime, UTC, timedelta
 sys.path.insert(0, "src")
 
 # --- specs registry sanity -------------------------------------------------
-from jira_bronze.specs import SPECS, ALL_ENTITIES, FULL_REFRESH_ENTITIES, INCREMENTAL_ENTITIES
+from jira_lakehouse.specs import SPECS, ALL_ENTITIES, FULL_REFRESH_ENTITIES, INCREMENTAL_ENTITIES
 names = [s.entity for s in SPECS]
 assert len(names) == len(set(names)), "duplicate entity in SPECS"
 print("SPECS:", len(SPECS), "| full-refresh published:", len(FULL_REFRESH_ENTITIES),
@@ -38,7 +38,7 @@ print("extra (on top of reference):", extra)
 assert not missing
 
 # --- timezone / JQL rendering ---------------------------------------------
-from jira_bronze.state import jql_timestamp, floor_to_minute, window_start
+from jira_lakehouse.state import jql_timestamp, floor_to_minute, window_start
 t = datetime(2026, 7, 30, 2, 0, 45, 123456, tzinfo=UTC)
 print("UTC              ->", jql_timestamp(t, "UTC"))
 print("Asia/Singapore   ->", jql_timestamp(t, "Asia/Singapore"))
@@ -50,7 +50,7 @@ assert window_start(None, timedelta(minutes=90), datetime(1990,1,1,tzinfo=UTC)).
 print("timezone/window OK")
 
 # --- landing writer round-trip -------------------------------------------
-from jira_bronze.landing import LandingWriter
+from jira_lakehouse.landing import LandingWriter
 root = tempfile.mkdtemp()
 with LandingWriter(root, "run42") as w:
     w.write("issues", 10042, {"id": "10042", "key": "ABC-1",

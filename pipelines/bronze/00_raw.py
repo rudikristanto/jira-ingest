@@ -15,8 +15,8 @@ query.
 from pyspark import pipelines as dp
 from pyspark.sql.functions import expr
 
-from jira_bronze.naming import raw_namer
-from jira_bronze.specs import ALL_ENTITIES
+from jira_lakehouse.naming import raw_namer
+from jira_lakehouse.specs import ALL_ENTITIES
 
 LANDING_ROOT = spark.conf.get("jira.landing_root")  # noqa: F821 - injected by the pipeline
 
@@ -31,7 +31,7 @@ LANDING_ROOT = spark.conf.get("jira.landing_root")  # noqa: F821 - injected by t
 # issues and worklog landing tables reset with it. See docs/pipeline.md 5.5.
 raw_name = raw_namer(spark)  # noqa: F821
 
-# Envelope columns written by jira_bronze.landing.LandingWriter.
+# Envelope columns written by jira_lakehouse.landing.LandingWriter.
 ENVELOPE = [
     "try_variant_get(rec, '$._entity', 'string')           AS _entity",
     "try_variant_get(rec, '$._op', 'string')               AS _op",
