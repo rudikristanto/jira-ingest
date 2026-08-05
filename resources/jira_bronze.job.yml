@@ -60,6 +60,15 @@ resources:
           pipeline_task:
             pipeline_id: ${resources.pipelines.jira_bronze.id}
 
+        # Silver is a separate pipeline, so the dependency edge that is implicit
+        # inside a pipeline graph has to be an explicit task edge here: the
+        # dimensions read bronze.raw_*, which `publish` has just committed.
+        - task_key: publish_silver
+          depends_on:
+            - task_key: publish
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.jira_silver.id}
+
       environments:
         - environment_key: default
           spec:

@@ -13,7 +13,15 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 python tests/test_client.py                  # mock Jira, no network
 python tests/test_registry_and_landing.py    # registry + envelope
+python tests/test_silver_dimensions.py       # silver registry + table naming
 ```
+
+`test_silver_dimensions.py` is the exception to "pipeline code cannot run
+locally": it stubs `spark` and `pyspark.pipelines` and executes
+`pipelines/silver/10_dimensions.py` for real, which catches an entity added to
+`specs.py` and forgotten in silver, a duplicated column alias, or an unbalanced
+paren in a hand-written SQL string. It cannot check that the VARIANT paths match
+Jira's payloads — only a query against `raw_*` can.
 
 To hit your real Jira site but write to a local directory instead of a Volume,
 drive the pieces directly rather than going through `main.extract` (which expects
@@ -83,8 +91,9 @@ Get the expression right in a SQL editor, then paste it into the projection.
 ## Before you open a PR
 
 ```bash
-ruff check src tests
+ruff check src tests pipelines/silver
 python tests/test_client.py && python tests/test_registry_and_landing.py
+python tests/test_silver_dimensions.py
 databricks bundle validate -t dev
 ```
 
@@ -101,8 +110,11 @@ Reference/lookup entity — one entry, no other changes:
 FullSpec(entity="labels", path="/rest/api/3/label", page_size=100),
 ```
 
-`00_raw.py` and `30_reference.py` both iterate the registry, so the raw streaming
-table and the curated materialized view appear on the next deploy.
+`00_raw.py`, `30_reference.py` and `pipelines/silver/10_dimensions.py` all iterate
+the registry, so the raw streaming table, the curated materialized view and a
+silver dimension all appear on the next deploy. The silver one starts out with a
+generic `id`/`name`/`description` projection and a comment saying so — give it
+real columns by adding a `DIMENSIONS` entry. See [silver.md](silver.md).
 
 A new per-issue child needs two edits: emit it in
 `extract_incremental._emit_issue`, then add a `CHILDREN` entry in

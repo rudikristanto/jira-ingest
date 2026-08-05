@@ -25,6 +25,17 @@ variables:
   bronze_schema:
     description: Target schema. Everything lands here.
     default: bronze
+  silver_schema:
+    description: Target schema for the curated silver dimensions.
+    default: silver
+  silver_table_prefix:
+    description: >-
+      Silver table names are composed as {prefix}_<entity>_{suffix}. Empty drops
+      the part and its separator, so an empty prefix and suffix give `projects`.
+    default: dim
+  silver_table_suffix:
+    description: See silver_table_prefix. Empty by default.
+    default: ""
   landing_volume:
     description: UC managed volume used as the raw landing zone.
     default: jira_raw

@@ -13,6 +13,7 @@ as [the managed connector's reference](https://docs.databricks.com/aws/en/ingest
 | Transform | Lakeflow Declarative Pipelines, Python 3.12 |
 | Deploy | Declarative Automation Bundle via the VS Code extension |
 | Target | `<catalog>.bronze.*` — 29 tables (28 from the reference + `issue_changelog`) |
+| Plus | `<catalog>.silver.dim_*` — 22 typed dimensions, projected from `bronze.raw_*` |
 
 ---
 
@@ -67,6 +68,12 @@ semantics, and what is safe to prune.
                         │        ├─ AUTO CDC SCD1 ─► bronze.issues │
                         │        ├─ latest-snapshot MVs ─► children│
                         │        └─ latest-run MVs ─► reference     │
+                        └────────────┬─────────────────────────────┘
+                                     │  bronze.raw_* (not the
+                                     ▼  generic reference views)
+                        ┌──────────────────────────────────────────┐
+                        │  Lakeflow Declarative Pipeline: silver   │
+                        │  typed dimensions ─► silver.dim_<entity> │
                         └──────────────────────────────────────────┘
 
   ┌──────────────────────────────────────────────────────────────┐
@@ -99,7 +106,8 @@ pyproject.toml                       wheel definition, console scripts
 
 resources/
   jira_bronze.job.yml                hourly ingest job + daily reconcile job
-  jira_bronze.pipeline.yml           serverless declarative pipeline
+  jira_bronze.pipeline.yml           serverless declarative pipeline (bronze)
+  jira_silver.pipeline.yml           serverless declarative pipeline (silver)
 
 src/jira_bronze/                     ← the wheel, used by jobs AND the pipeline
   config.py                          job params + secret resolution
@@ -107,20 +115,25 @@ src/jira_bronze/                     ← the wheel, used by jobs AND the pipelin
   landing.py                         NDJSON envelope + staged writes to the Volume
   state.py                           watermark table, JQL timestamp rendering
   specs.py                           declarative registry of the 22 reference tables
+  naming.py                          {prefix}_<entity>_{suffix} for silver tables
   extract_full.py                    walks that registry
   extract_incremental.py             issues, children, changelog, worklogs
   reconcile.py                       delete detection
   main.py                            jira-extract / jira-reconcile entrypoints
 
-pipelines/transformations/           ← the declarative pipeline
+pipelines/transformations/           ← the bronze declarative pipeline
   00_raw.py                          Auto Loader → raw_* streaming tables
   10_issues.py                       AUTO CDC SCD1 → bronze.issues
   20_issue_children.py               comments, links, watchers, field values,
                                      changelog, worklogs
   30_reference.py                    the 22 lookup tables
 
+pipelines/silver/                    ← the silver declarative pipeline
+  10_dimensions.py                   22 typed dimensions, straight off raw_*
+
 docs/
   pipeline.md                        how the declarative pipeline works, in depth
+  silver.md                          the dimension layer: snapshots, grain, naming
   jira-api-pitfalls.md               rate limits, consistency, timezones, gotchas
   queries.md                         how to query VARIANT + monitoring SQL
   local-dev.md                       edit loop, adding a table, before-PR checks
@@ -129,6 +142,7 @@ docs/
 tests/                               pure-Python, no Databricks or Jira needed
   test_client.py                     mock Jira: auth, 429 retry, 410, pagination
   test_registry_and_landing.py       reference coverage, timezones, envelope
+  test_silver_dimensions.py          silver registry, aliases, table naming
 ```
 
 ---
@@ -218,6 +232,24 @@ without calling Jira again.
 
 Plus `jira_sync_state` — the extractor's watermark table. Owned by the extractor,
 not the pipeline, so a pipeline full refresh does not silently trigger a backfill.
+
+### And what lands in `silver`
+
+**`dim_<entity>` (22 materialized views)** — the same 22 full-refresh entities,
+but typed: `BIGINT` ids, real `TIMESTAMP`s and `BOOLEAN`s, and every field an
+analyst filters on rather than just `id`/`name`/`description`. Projected
+**straight from `bronze.raw_*`**, not from the bronze reference views, so the two
+layers cannot drift into each other; the reasoning is in
+[docs/silver.md](docs/silver.md).
+
+Table names are `{prefix}_<entity>_{suffix}`, both configurable — the defaults
+give `dim_projects`, and clearing both gives `projects`.
+
+Three things there that are more than a rename: `dim_sprints` is one row per
+sprint (bronze is one row per *sprint × board*), `dim_status.status_category_key`
+is normalised so it actually joins to `dim_status_category`, and every dimension
+carries `snapshot_date` / `snapshot_run_id` so you can see which one has quietly
+stopped updating.
 
 Want SCD2 history on issues? One character: `stored_as_scd_type = 2` in
 `10_issues.py`. The target gains `__START_AT` / `__END_AT`.

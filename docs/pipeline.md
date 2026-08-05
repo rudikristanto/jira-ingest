@@ -3,6 +3,10 @@
 Everything under `pipelines/transformations/`. This is the half of the system that
 turns files in a Volume into the tables people query. It never talks to Jira.
 
+The silver dimension layer (`pipelines/silver/`) is a second pipeline with its own
+document — [silver.md](silver.md). It reads `bronze.raw_*` directly rather than
+the curated tables described here, and §5 explains why that is the right edge.
+
 If you only read one thing: there are **three curated table patterns**, and which
 one an entity uses is decided entirely by *how Jira tells us that something was
 deleted*. That single question explains every other design choice here.
@@ -356,6 +360,15 @@ HAVING count(*) > 1;
 An empty result means your boards do not overlap and you can treat `id` as
 unique — but re-check it after anyone copies a board.
 
+#### Both caveats are fixed in silver, not here
+
+`silver.dim_users`, `dim_user_group` and `dim_project_role_actor` project
+`displayName` as a real column, and `silver.dim_sprints` is one row per sprint
+with the discarded board associations kept in `board_count` / `board_ids`. That
+is the division of labour: bronze stays generic and lossless, silver is where the
+projections get opinionated. Fixing them in `REFERENCE_COLS` instead would change
+22 tables to serve two of them. See [silver.md](silver.md).
+
 ### `issue_worklogs`: A and B together
 
 Worklogs are the one entity that needs both. Jira reports worklog deletions
@@ -484,7 +497,8 @@ fails silently — 29 tables, all containing the same data.
 > **The sharp edge:** the pipeline drops tables it no longer defines. Remove an
 > entity from `ALL_ENTITIES` and its table disappears from the schema on the next
 > update, along with its data. Retire tables deliberately, and check that nothing
-> in silver depends on them first.
+> in silver depends on them first — `pipelines/silver/10_dimensions.py` raises on
+> a projection whose `raw_*` table no longer exists, which is the check firing.
 
 ---
 

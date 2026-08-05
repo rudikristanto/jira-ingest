@@ -1,0 +1,50 @@
+# Silver dimensions. A separate pipeline from jira-bronze, not another file in
+# it, for two reasons:
+#
+#   * the two layers publish to different schemas, and a pipeline has one
+#     default schema;
+#   * silver can be full-refreshed, redeployed or paused without touching the
+#     Auto Loader checkpoints in bronze, which are the expensive thing to rebuild.
+#
+# The cost is that the dependency edge is not automatic - it is the
+# `publish_silver` task in resources/jira_bronze.job.yml, which runs after
+# `publish`.
+resources:
+  pipelines:
+    jira_silver:
+      name: jira-silver
+      catalog: ${var.catalog}
+      schema: ${var.silver_schema}
+      serverless: true
+      channel: CURRENT
+      continuous: false
+
+      root_path: ../pipelines
+      libraries:
+        - glob:
+            include: ../pipelines/silver/**
+
+      # Same wheel as bronze: the silver module imports jira_bronze.specs so the
+      # entity list stays defined in exactly one place, and jira_bronze.naming
+      # for the table-name rule.
+      environment:
+        dependencies:
+          - ../dist/*.whl
+
+      configuration:
+        # Bronze is in another schema, so silver has to name it explicitly -
+        # unqualified reads resolve against the silver schema.
+        jira.catalog: ${var.catalog}
+        jira.bronze_schema: ${var.bronze_schema}
+        jira.silver_table_prefix: ${var.silver_table_prefix}
+        jira.silver_table_suffix: ${var.silver_table_suffix}
+        # Bronze pins this too; the two layers must agree or a timestamp changes
+        # meaning as it crosses the boundary.
+        spark.sql.session.timeZone: UTC
+
+      notifications:
+        - email_recipients:
+            - ${var.alert_email}
+          alerts:
+            - on-update-failure
+            - on-flow-failure
