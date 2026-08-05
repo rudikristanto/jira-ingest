@@ -16,7 +16,6 @@ import types
 
 sys.path.insert(0, "src")
 
-from jira_bronze.naming import compose
 from jira_bronze.specs import SPECS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -109,33 +108,9 @@ generic = [e for e in PUBLISHED if e not in registry]
 print("reference tables:", len(defined), "| still on the generic shape:", generic or "none")
 assert not generic, f"no entity-specific projection for {generic}"
 
-# --- table naming ----------------------------------------------------------
-assert compose("", "projects", "") == "projects"
-assert compose(None, "projects", None) == "projects"
-assert compose("ref", "projects", "") == "ref_projects"
-assert compose("", "projects", "v2") == "projects_v2"
-assert compose("ref", "projects", "v2") == "ref_projects_v2"
-# Stray separators and whitespace come from whoever edited databricks.yml;
-# `ref` and `ref_` must not produce different tables.
-assert compose("ref_", "projects", "_v2") == "ref_projects_v2"
-assert compose("  ref  ", "projects", "  ") == "ref_projects"
-try:
-    compose("", "", "")
-except ValueError:
-    pass
-else:
-    raise AssertionError("empty table name should raise")
-
-# The defaults must be a no-op: anything else silently renames all 22 tables on
-# the next deploy, and LDP drops the names it no longer defines.
+# Default naming must be a no-op here too; the prefix/suffix behaviour itself,
+# across all four modules, is test_table_naming.py's job.
 assert sorted(d["name"] for d in defined) == sorted(PUBLISHED), "default naming is not a no-op"
-_, prefixed = load(**{"jira.reference_table_prefix": "ref"})
-assert sorted(d["name"] for d in prefixed) == sorted(f"ref_{e}" for e in PUBLISHED)
-_, both = load(
-    **{"jira.reference_table_prefix": "ref", "jira.reference_table_suffix": "v2"}
-)
-assert "ref_projects_v2" in {d["name"] for d in both}
-print("table naming: default is a no-op, prefix/suffix apply to all", len(PUBLISHED))
 
 # --- every projection is well-formed --------------------------------------
 

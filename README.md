@@ -130,7 +130,8 @@ docs/
 tests/                               pure-Python, no Databricks or Jira needed
   test_client.py                     mock Jira: auth, 429 retry, 410, pagination
   test_registry_and_landing.py       reference coverage, timezones, envelope
-  test_reference_projection.py       reference projections, stamps, table naming
+  test_reference_projection.py       reference projections, stamps, key types
+  test_table_naming.py               prefix/suffix across all four modules
 ```
 
 ---
@@ -218,10 +219,10 @@ without calling Jira again.
 | `issue_worklogs` | SCD1 + cascade | real deletes from `/worklog/deleted` |
 | `projects`, `boards`, `sprints`, `project_board`, `project_components`, `version`, `project_categories`, `project_roles`, `project_role_actor`, `project_permissions`, `permission_schemes`, `security_schemes`, `security_level`, `issue_fields`, `issue_types`, `status`, `status_category`, `priority`, `resolutions`, `users`, `user_group`, `application_roles` | full refresh, latest run wins | 22 tables from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
 
-These 22 can be renamed as a group — `{prefix}_<entity>_{suffix}`, via
-`reference_table_prefix` / `reference_table_suffix` in `databricks.yml`. Both are
-empty by default, so the names above are what you get. Read
-[docs/pipeline.md §5](docs/pipeline.md) before changing them: the pipeline drops
+Every curated table above can be renamed as a group — `{prefix}_<entity>_{suffix}`,
+via `bronze_table_prefix` / `bronze_table_suffix` in `databricks.yml`. Both are
+empty by default, so the names above are what you get; `raw_*` is exempt. Read
+[docs/pipeline.md §5.5](docs/pipeline.md) before changing them: the pipeline drops
 tables it no longer defines, so a rename retires the old names and their data.
 
 Plus `jira_sync_state` — the extractor's watermark table. Owned by the extractor,

@@ -25,15 +25,17 @@ variables:
   bronze_schema:
     description: Target schema. Everything lands here.
     default: bronze
-  reference_table_prefix:
+  bronze_table_prefix:
     description: >-
-      The 22 curated reference tables are named {prefix}_<entity>_{suffix}. Empty
-      drops the part and its separator, so the default gives bare `projects`.
-      Changing either knob renames all 22 and drops the old names on the next
-      pipeline update - a migration, not a setting. raw_* is unaffected.
+      Every curated bronze table - issues, the per-issue children and the 22
+      reference tables - is named {prefix}_<entity>_{suffix}. Empty drops the
+      part and its separator, so the default gives bare `issues` and `projects`.
+      Changing either knob renames the whole curated layer at once and drops the
+      old names on the next pipeline update - a migration, not a setting. raw_*
+      is deliberately exempt.
     default: ""
-  reference_table_suffix:
-    description: See reference_table_prefix. Empty by default.
+  bronze_table_suffix:
+    description: See bronze_table_prefix. Empty by default.
     default: ""
   landing_volume:
     description: UC managed volume used as the raw landing zone.

@@ -113,37 +113,32 @@ every downstream query against the spine.
 
 Table naming
 ------------
-Names are `{prefix}_<entity>_{suffix}`, both set by bundle variables and both
-**empty by default**, so the published names are the bare entity names until
-somebody changes that. Empty parts drop out along with their separator, so
-`prefix=ref` gives `ref_projects`, not `ref_projects_`.
+Names are `{prefix}_<entity>_{suffix}` via `jira_bronze.naming.namer`, shared
+with `10_issues.py` and `20_issue_children.py` so the whole curated layer renames
+together. Both parts are set by bundle variables and both are **empty by
+default**, so the published names are the bare entity names until somebody
+changes that. Empty parts drop out along with their separator, so `prefix=bronze`
+gives `bronze_projects`, not `bronze_projects_`.
 
-The default is empty rather than something tidier like `ref` for one reason:
-**changing either knob renames all 22 tables, and LDP drops tables it no longer
-defines.** The old names disappear from the schema on the next update along with
-their data, and every dashboard and downstream query pointing at them breaks. The
-tables themselves rebuild from `raw_*` with no Jira calls, so nothing is
-unrecoverable, but treat it as a migration you schedule rather than a setting you
-flip. `raw_*` is unaffected either way - only the curated views are renamed.
+The default is empty rather than something tidier for one reason: **changing
+either knob renames every curated table at once, and LDP drops tables it no
+longer defines.** The old names disappear from the schema on the next update
+along with their data, and every dashboard and downstream query pointing at them
+breaks. The tables themselves rebuild from `raw_*` with no Jira calls, so nothing
+is unrecoverable, but treat it as a migration you schedule rather than a setting
+you flip. `raw_*` is deliberately exempt - see the note in `naming.py`.
 """
 
 from pyspark import pipelines as dp
 from pyspark.sql.functions import max as sql_max
 
-from jira_bronze.naming import compose
+from jira_bronze.naming import namer
 from jira_bronze.specs import SPECS
 
-# Published table names are `{prefix}_<entity>_{suffix}`. Both default to empty,
-# so out of the box the names are exactly the entity names and nothing changes.
-# See the module docstring for what setting them costs.
-PREFIX = spark.conf.get("jira.reference_table_prefix", "")  # noqa: F821
-SUFFIX = spark.conf.get("jira.reference_table_suffix", "")  # noqa: F821
-
-
-def table_name(entity: str) -> str:
-    """`{prefix}_<entity>_{suffix}`; see jira_bronze.naming.compose."""
-    return compose(PREFIX, entity, SUFFIX)
-
+# Published table names are `{prefix}_<entity>_{suffix}`, shared by every curated
+# module. Both parts default to empty, so out of the box the names are exactly
+# the entity names. See the module docstring for what setting them costs.
+table_name = namer(spark)  # noqa: F821
 
 JIRA_TS = "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
 

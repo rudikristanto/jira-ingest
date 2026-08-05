@@ -16,6 +16,14 @@ table then gains `__START_AT` / `__END_AT`.
 from pyspark import pipelines as dp
 from pyspark.sql.functions import col, expr, struct
 
+from jira_bronze.naming import namer
+
+# Curated tables are named `{prefix}_<entity>_{suffix}`, both empty by default.
+# `raw_*` is exempt, so the reader below is unqualified either way. See the
+# docstring in 30_reference.py for why changing this is a migration.
+table_name = namer(spark)  # noqa: F821
+ISSUES = table_name("issues")
+
 # Jira renders timestamps in the API user's timezone with a +HHMM offset,
 # e.g. 2026-07-30T09:15:22.123+0800. Parse the offset instead of dropping it,
 # otherwise every timestamp in bronze is silently shifted.
@@ -83,7 +91,7 @@ def issue_changes():
 
 
 dp.create_streaming_table(
-    name="issues",
+    name=ISSUES,
     comment=(
         "Current state of every Jira issue visible to the ingestion token. "
         "SCD1; keyed on the immutable numeric issue id. Deleted issues are removed."
@@ -92,7 +100,9 @@ dp.create_streaming_table(
 )
 
 dp.create_auto_cdc_flow(
-    target="issues",
+    # The target follows the rename; `source` is the temporary view above, which
+    # is not a table in the schema and so is never prefixed.
+    target=ISSUES,
     source="issue_changes",
     keys=["issue_id"],
     # _seq is constant per extractor run; _row_seq breaks ties inside a run.

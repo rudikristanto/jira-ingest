@@ -19,7 +19,17 @@ was designed for (hundreds of thousands of issues). If `issue_field_values` or
 """
 
 from pyspark import pipelines as dp
-from pyspark.sql.functions import col, expr, max as sql_max, struct
+from pyspark.sql.functions import col, expr, struct
+from pyspark.sql.functions import max as sql_max
+
+from jira_bronze.naming import namer
+
+# Curated tables are named `{prefix}_<entity>_{suffix}`, both empty by default.
+# Every cross-table read below goes through this, so the cascade-delete semi-join
+# keeps pointing at the issues table whatever it is called. `raw_*` is exempt.
+table_name = namer(spark)  # noqa: F821
+ISSUES = table_name("issues")
+WORKLOGS_SCD = table_name("issue_worklogs_scd")
 
 JIRA_TS = "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
 
@@ -128,7 +138,7 @@ CHILDREN: dict[str, dict] = {
 
 def define_child(entity: str, spec: dict) -> None:
     @dp.materialized_view(
-        name=entity,
+        name=table_name(entity),
         comment=spec["comment"],
         cluster_by=spec["cluster_by"],
     )
@@ -137,7 +147,7 @@ def define_child(entity: str, spec: dict) -> None:
         # Latest snapshot per parent issue.
         latest = raw.groupBy("_parent_key").agg(sql_max("_seq").alias("_seq"))
         # Cascade: drop children of issues that no longer exist.
-        live_issues = spark.read.table("issues").select(  # noqa: F821
+        live_issues = spark.read.table(ISSUES).select(  # noqa: F821
             col("issue_id").alias("_parent_key")
         )
         return (
@@ -186,13 +196,18 @@ def worklog_changes():
 
 
 dp.create_streaming_table(
-    name="issue_worklogs_scd",
-    comment="Internal: worklogs after AUTO CDC. Query bronze.issue_worklogs instead.",
+    name=WORKLOGS_SCD,
+    comment=(
+        f"Internal: worklogs after AUTO CDC. Query `{table_name('issue_worklogs')}` "
+        "instead - this one has not had issue deletes cascaded into it."
+    ),
     cluster_by=["issue_id"],
 )
 
 dp.create_auto_cdc_flow(
-    target="issue_worklogs_scd",
+    # `source` is the temporary view above: not a table in the schema, so never
+    # prefixed. Only the target follows the rename.
+    target=WORKLOGS_SCD,
     source="worklog_changes",
     keys=["worklog_id"],
     sequence_by=struct(col("_seq"), col("_row_seq")),
@@ -203,11 +218,11 @@ dp.create_auto_cdc_flow(
 
 
 @dp.materialized_view(
-    name="issue_worklogs",
+    name=table_name("issue_worklogs"),
     comment="Worklogs for issues that still exist. Deletes come from /worklog/deleted.",
     cluster_by=["issue_id"],
 )
 def issue_worklogs():
-    worklogs = spark.read.table("issue_worklogs_scd")  # noqa: F821
-    live_issues = spark.read.table("issues").select(col("issue_id"))  # noqa: F821
+    worklogs = spark.read.table(WORKLOGS_SCD)  # noqa: F821
+    live_issues = spark.read.table(ISSUES).select(col("issue_id"))  # noqa: F821
     return worklogs.join(live_issues, ["issue_id"], "leftsemi")

@@ -85,16 +85,24 @@ Get the expression right in a SQL editor, then paste it into the projection.
 ```bash
 ruff check src tests pipelines
 python tests/test_client.py && python tests/test_registry_and_landing.py
-python tests/test_reference_projection.py
+python tests/test_reference_projection.py && python tests/test_table_naming.py
 databricks bundle validate -t dev
 ```
 
-`test_reference_projection.py` is the exception to "pipeline code cannot run
-locally": it stubs `spark` and `pyspark.pipelines` and executes `30_reference.py`
-for real. It catches an entity added to `specs.py` and forgotten, a duplicated
-column alias, an unbalanced paren, and — the bug the old generic projection had
-on eighteen tables — a fan-out stamp read on an entity whose `FullSpec` never
-writes one. It cannot check that the VARIANT paths match Jira's payloads.
+Those two are the exception to "pipeline code cannot run locally": they stub
+`spark` and `pyspark.pipelines` and execute the transformation modules for real.
+
+`test_reference_projection.py` catches an entity added to `specs.py` and
+forgotten, a duplicated column alias, an unbalanced paren, a key column typed
+BIGINT, and — the bug the old generic projection had on eighteen tables — a
+fan-out stamp read on an entity whose `FullSpec` never writes one.
+
+`test_table_naming.py` executes all four modules, *calls every flow body*, and
+asserts no read points at a table nobody defines. That is the check that catches
+a prefix/suffix rename landing on the table definitions but not on the
+cross-table reads — which builds cleanly and silently empties the child tables.
+
+Neither can check that the VARIANT paths match Jira's payloads.
 
 `bundle validate` catches YAML and variable-interpolation mistakes, which are the
 other half of what breaks. It does not validate the pipeline graph — that is what

@@ -307,30 +307,9 @@ Two conventions in the new lists:
 - **The grain is unchanged** — in particular `sprints` is still one row per
   *(sprint, board)*. See below.
 
-#### Renaming the reference tables
+#### Renaming the curated tables
 
-The published names are `{prefix}_<entity>_{suffix}`, set by the
-`reference_table_prefix` / `reference_table_suffix` bundle variables. Both are
-**empty by default**, so out of the box the names are the bare entity names and
-nothing changes. Empty parts drop out with their separator:
-
-| prefix | suffix | Table |
-|---|---|---|
-| `` (default) | `` (default) | `projects` |
-| `ref` | `` | `ref_projects` |
-| `` | `v2` | `projects_v2` |
-| `ref` | `v2` | `ref_projects_v2` |
-
-> **This is a migration, not a setting.** Changing either knob renames all 22
-> tables at once, and §8 applies: the pipeline **drops tables it no longer
-> defines**, so the old names disappear from the schema on the next update along
-> with their data, and anything pointing at them breaks. The tables rebuild from
-> `raw_*` with no Jira calls, so nothing is unrecoverable — but schedule it,
-> don't flip it. `raw_*` is unaffected; only the curated views are renamed.
-
-The rule lives in `jira_bronze.naming.compose` so it is unit-tested rather than
-inlined, and `tests/test_reference_projection.py` asserts that the *defaults* are
-a no-op — which is the property that actually protects you.
+Covered in §5.5 — it applies to the whole curated layer, not just these 22.
 
 #### Caveat — `sprints` is one row per *(sprint, board)*, not per sprint
 
@@ -407,6 +386,62 @@ raw_issue_worklogs → AUTO CDC SCD1 → issue_worklogs_scd → MV semi-join iss
 | A + B | `issue_worklogs` | `/worklog/deleted` + cascade |
 | B — snapshot per parent | `issue_comments`, `issue_links`, `issue_watchers`, `issue_field_values`, `issue_changelog` | absence from newest parent snapshot + cascade |
 | C — latest run | the other 22 | absence from newest full refresh |
+
+---
+
+## 5.5 Renaming the curated layer
+
+Every curated table — `issues`, the five per-issue children, `issue_worklogs`
+(and its internal `issue_worklogs_scd`), and the 22 reference tables — is named
+`{prefix}_<entity>_{suffix}`, set by the `bronze_table_prefix` /
+`bronze_table_suffix` bundle variables. Both are **empty by default**, so out of
+the box the names are the bare entity names and nothing changes. Empty parts drop
+out with their separator:
+
+| prefix | suffix | Tables |
+|---|---|---|
+| `` (default) | `` (default) | `issues`, `projects`, … |
+| `bronze` | `` | `bronze_issues`, `bronze_projects`, … |
+| `` | `v2` | `issues_v2`, `projects_v2`, … |
+| `bronze` | `v2` | `bronze_issues_v2`, `bronze_projects_v2`, … |
+
+Two things are deliberately **exempt**:
+
+- **`raw_*`.** It already carries a namespace in its name, it is the replay
+  buffer that every runbook, pruning query and debugging step in this document
+  names directly, and nothing outside the pipeline should be reading it.
+- **The temporary views** `issue_changes` and `worklog_changes`. They are not
+  tables in the schema, so there is nothing to rename — and they stay the
+  `source` of their `AUTO CDC` flows while the `target` follows the rename.
+
+> **This is a migration, not a setting.** Changing either knob renames the whole
+> curated layer at once, and §8 applies: the pipeline **drops tables it no longer
+> defines**, so the old names disappear from the schema on the next update along
+> with their data, and anything pointing at them breaks. Everything rebuilds from
+> `raw_*` with no Jira calls, so nothing is unrecoverable — but schedule it,
+> don't flip it.
+
+### The failure mode this can cause
+
+The tables are not the hard part. The *cross-table reads* are: the children
+semi-join `issues` for cascade deletes, and `issue_worklogs` reads
+`issue_worklogs_scd`. A rename that lands on the definitions but not on those
+reads builds perfectly cleanly and returns **empty child tables** — a semi-join
+against a table that no longer exists under that name.
+
+So every module takes its names from one place:
+
+```python
+from jira_bronze.naming import namer
+
+table_name = namer(spark)      # reads jira.bronze_table_{prefix,suffix}
+ISSUES     = table_name("issues")
+```
+
+and `tests/test_table_naming.py` executes all four transformation modules against
+a stubbed `spark`, *calls every flow body*, and asserts that no read points at a
+table nobody defines. That last check is the one that matters; it fails on
+exactly the bug above.
 
 ---
 
