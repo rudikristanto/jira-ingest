@@ -1,9 +1,11 @@
-# Jira Cloud → Databricks bronze (REST API)
+# Jira Cloud → Databricks bronze + silver (REST API)
 
 Ingests Jira Cloud into a Unity Catalog `bronze` schema using the Jira REST API
 directly, instead of the Lakeflow Connect managed Jira connector. Same table set
 as [the managed connector's reference](https://docs.databricks.com/aws/en/ingestion/lakeflow-connect/jira-reference),
-**plus `issue_changelog`**, which the managed connector does not give you.
+**plus `issue_changelog`**, which the managed connector does not give you — then a
+silver layer on top that standardises the custom fields and reshapes the issue
+family into something a delivery model can group.
 
 | | |
 |---|---|
@@ -12,7 +14,7 @@ as [the managed connector's reference](https://docs.databricks.com/aws/en/ingest
 | Auth | Basic auth with an unscoped API token (`email:token`) |
 | Transform | Lakeflow Declarative Pipelines, Python 3.12 |
 | Deploy | Declarative Automation Bundle via the VS Code extension |
-| Target | `<catalog>.bronze.*` — 29 tables (28 from the reference + `issue_changelog`) |
+| Target | `<catalog>.bronze.*` — 29 raw + 30 curated + 33 `silver_*` |
 
 ---
 
@@ -66,7 +68,13 @@ semantics, and what is safe to prune.
                         │        │                                 │
                         │        ├─ AUTO CDC SCD1 ─► bronze.issues │
                         │        ├─ latest-snapshot MVs ─► children│
-                        │        └─ latest-run MVs ─► reference     │
+                        │        └─ latest-run MVs ─► reference    │
+                        │                  │                       │
+                        │  conf/<env>.yml  ▼   pipelines/silver/   │
+                        │   custom field ─► silver_issue_current   │
+                        │   mapping        silver_issue_scd2       │
+                        │                  silver_issue_delivery   │
+                        │                  + facts and dimensions  │
                         └──────────────────────────────────────────┘
 
   ┌──────────────────────────────────────────────────────────────┐
@@ -74,6 +82,11 @@ semantics, and what is safe to prune.
   │  full id sweep → verify each suspect → write tombstones       │
   └──────────────────────────────────────────────────────────────┘
 ```
+
+Silver lives in the **same pipeline**, second folder. It reads bronze tables, so
+the reads create the dependency edges and the engine refreshes `issues` before
+`silver_issue_current` before `silver_issue_delivery` — ordering for free, no
+second job to keep in step. Full detail in [docs/silver.md](docs/silver.md).
 
 ### Why VARIANT everywhere
 
@@ -97,6 +110,9 @@ databricks.yml                       bundle root: variables, wheel artifact, tar
 setup.sql                            one-time schema + volume + grants
 pyproject.toml                       wheel definition, console scripts
 
+conf/                                ← the per-environment custom field mapping
+  dev.yml  uat.yml  prd.yml          canonical names → customfield_NNNNN, per project
+
 resources/
   jira_lakehouse.job.yml             hourly ingest job + daily reconcile job
   jira_lakehouse.pipeline.yml        serverless declarative pipeline
@@ -108,20 +124,31 @@ src/jira_lakehouse/                  ← the wheel, used by jobs AND the pipelin
   state.py                           watermark table, JQL timestamp rendering
   specs.py                           declarative registry of the 22 reference tables
   naming.py                          {prefix}_<entity>_{suffix} table names
+  fieldmap.py                        conf/<env>.yml: loading, precedence, SQL grammar
+  silver.py                          the silver column vocabulary and change hash
   extract_full.py                    walks that registry
   extract_incremental.py             issues, children, changelog, worklogs
   reconcile.py                       delete detection
   main.py                            jira-extract / jira-reconcile entrypoints
 
-pipelines/bronze/                    ← the declarative pipeline
+pipelines/bronze/                    ← the declarative pipeline, layer 1
   00_raw.py                          Auto Loader → raw_* streaming tables
   10_issues.py                       AUTO CDC SCD1 → bronze.issues
   20_issue_children.py               comments, links, watchers, field values,
                                      changelog, worklogs
   30_reference.py                    the 22 lookup tables
 
+pipelines/silver/                    ← the same pipeline, layer 2
+  00_field_map.py                    resolved mapping + mapping-error tables
+  10_issue_tables.py                 issue_current (snapshot) + issue_scd2 (history)
+  20_issue_facts.py                  changes, status history, sprints, links,
+                                     worklogs, hierarchy
+  30_issue_delivery.py               one wide fact per issue: the table gold groups
+  40_dimensions.py                   22 dimension views + a de-fanned sprint view
+
 docs/
   pipeline.md                        how the declarative pipeline works, in depth
+  silver.md                          the mapping file, the two issue tables, the facts
   jira-api-pitfalls.md               rate limits, consistency, timezones, gotchas
   queries.md                         how to query VARIANT + monitoring SQL
   local-dev.md                       edit loop, adding a table, before-PR checks
@@ -131,7 +158,8 @@ tests/                               pure-Python, no Databricks or Jira needed
   test_client.py                     mock Jira: auth, 429 retry, 410, pagination
   test_registry_and_landing.py       reference coverage, timezones, envelope
   test_reference_projection.py       reference projections, stamps, key types
-  test_table_naming.py               prefix/suffix across all four modules
+  test_fieldmap.py                   mapping precedence, extract grammar, conf files
+  test_table_naming.py               prefix/suffix across all nine pipeline modules
 ```
 
 > **Files renamed, resource identifiers not.** The paths above are all
@@ -197,7 +225,13 @@ pip install build databricks-sdk
    ```
 
 `dev` mode prefixes resource names with your username and force-pauses schedules,
-so a dev deploy cannot collide with prod. Promote with `-t prod`.
+so a dev deploy cannot collide with prod. Promote with `-t uat`, then `-t prod`.
+
+Each target also picks the custom field mapping the silver layer standardises
+with — `field_map_env` selects `conf/dev.yml`, `conf/uat.yml` or `conf/prd.yml`.
+Deploying `prod` against a UAT site would standardise every canonical column
+against the wrong field numbers, so the file declares its own environment and the
+pipeline cross-checks it.
 
 > The first run starts the backfill and may well not finish it. Work is chunked
 > into check-pointed windows, so if the job's `timeout_seconds` cuts the run
@@ -210,7 +244,7 @@ so a dev deploy cannot collide with prod. Promote with `-t prod`.
 
 ## 5. What lands in `bronze`
 
-Two tiers, both in `bronze` as required.
+Three tiers, all in `bronze` as required, told apart by name.
 
 **`raw_<entity>` (29 streaming tables)** — append-only, every payload ever
 landed, `VARIANT` + envelope. This is your replay buffer and your audit trail.
@@ -230,23 +264,48 @@ without calling Jira again.
 | `issue_worklogs` | SCD1 + cascade | real deletes from `/worklog/deleted` |
 | `projects`, `boards`, `sprints`, `project_board`, `project_components`, `version`, `project_categories`, `project_roles`, `project_role_actor`, `project_permissions`, `permission_schemes`, `security_schemes`, `security_level`, `issue_fields`, `issue_types`, `status`, `status_category`, `priority`, `resolutions`, `users`, `user_group`, `application_roles` | full refresh, latest run wins | 22 tables from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
 
-Tables can be renamed — `{prefix}_<entity>_{suffix}` — via two independent pairs
+**`silver_*` (33 tables)** — standardised and reshaped for delivery analytics.
+Custom field numbers are resolved out of the way by `conf/<env>.yml`, so a query
+written against UAT still works in production.
+
+| Table | Grain | |
+|---|---|---|
+| `silver_issue_current` | one row per issue | system fields + canonical custom fields + `payload_fields` |
+| `silver_issue_scd2` | one row per distinct tracked state | which columns count as a change is configurable, `*` for all |
+| `silver_issue_delivery` | one row per issue | every delivery measure: lead/cycle time, drift, slippage, throughput buckets |
+| `silver_issue_change` | one changelog item | classified, with dates and numbers parsed |
+| `silver_issue_status_history` | one status per issue | dwell time, including the opening status |
+| `silver_issue_sprint` | one (issue, sprint) | commitment vs injection |
+| `silver_issue_link`, `silver_issue_worklog`, `silver_issue_hierarchy` | | traceability, effort, epic rollup |
+| `silver_field_mapping`, `silver_field_mapping_error` | | what the mapping resolved to, and what is wrong with it |
+| `silver_projects`, `silver_status`, … | | 22 dimension views over the reference tables |
+
+Tables can be renamed — `{prefix}_<entity>_{suffix}` — via three independent pairs
 in `databricks.yml`: `bronze_table_prefix`/`_suffix` for the curated tables
-(empty by default) and `raw_table_prefix`/`_suffix` for the landing tables
+(empty by default), `raw_table_prefix`/`_suffix` for the landing tables
 (`raw` by default, which is the only reason they are called `raw_issues` — set it
-to `landing` and they are `landing_issues`). The defaults reproduce exactly the
-names above. They are two pairs and not one because renaming the landing tables
-resets the Auto Loader checkpoints and re-reads the whole Volume, and you rarely
-want that just to namespace the tables people query. Read
-[docs/pipeline.md §5.5](docs/pipeline.md) before changing any of them: the
+to `landing` and they are `landing_issues`), and `silver_table_prefix`/`_suffix`
+(`silver` by default). The defaults reproduce exactly the names above. They are
+three pairs and not one because the renames cost wildly different amounts:
+renaming the landing tables resets the Auto Loader checkpoints and re-reads the
+whole Volume, and you rarely want that just to namespace the tables people query.
+Read [docs/pipeline.md §5.5](docs/pipeline.md) before changing any of them: the
 pipeline drops tables it no longer defines, so a rename retires the old names
 and their data.
+
+One combination is refused up front. All three layers share a schema and overlap
+on entity names — silver's dimension views reuse the 22 reference names verbatim —
+so clearing `silver_table_prefix`, or `raw_table_prefix` without setting a curated
+prefix, would publish two datasets under one name. The pipeline says so, naming
+the setting.
 
 Plus `jira_sync_state` — the extractor's watermark table. Owned by the extractor,
 not the pipeline, so a pipeline full refresh does not silently trigger a backfill.
 
-Want SCD2 history on issues? One character: `stored_as_scd_type = 2` in
-`10_issues.py`. The target gains `__START_AT` / `__END_AT`.
+SCD2 history on issues is `silver_issue_scd2`, with a configurable tracked-column
+set — see [docs/silver.md §4](docs/silver.md). Bronze deliberately stays SCD1:
+one current row per issue is what every child table semi-joins for cascade
+deletes, and what `reconcile.py` compares against.
 
 ---
 
@@ -437,9 +496,31 @@ to finish before the job timeout kills the run: drop `backfill_chunk_days` to 7
 or 1.
 
 **Rebuild curated tables without touching Jira**
-Full refresh the pipeline. Curated tables rebuild from `raw_*`; a full refresh of
-`raw_*` itself re-reads every file in the Volume. No pipeline action ever calls
-Jira. Details and the pruning trap: [docs/pipeline.md §7](docs/pipeline.md).
+Full refresh the pipeline. Curated and silver tables rebuild from `raw_*`; a full
+refresh of `raw_*` itself re-reads every file in the Volume. No pipeline action
+ever calls Jira. Details and the pruning trap:
+[docs/pipeline.md §7](docs/pipeline.md).
+
+**A silver canonical column is NULL**
+
+```sql
+SELECT severity, check_name, canonical_name, project_key, field_id, message
+FROM   main.bronze.silver_field_mapping_error WHERE severity = 'error';
+```
+Empty is the healthy state. `unknown_field_id` means the mapping names a field
+this Jira site does not have — almost always an id carried over from another
+environment when a conf file was copied. NULL in *one* project is usually rule 2
+doing its job; `silver_field_mapping` says so, with `resolution = 'shadowed'` and
+the name of the canonical field that claimed the id. Full triage in
+[docs/silver.md §10](docs/silver.md).
+
+**Adding a custom field to silver**
+One entry in **all three** `conf/*.yml`, each with that environment's own field
+id. Then `python tests/test_fieldmap.py`, deploy, and full-refresh
+`silver_issue_current` and `silver_issue_scd2` — they rebuild from bronze with no
+Jira calls. The names must match across the three files, and the test enforces
+that: a canonical name in one and not another is a column that appears and
+disappears with the deploy target.
 
 **Reconcile skipped projects**
 Expected and protective — check `notes` in `jira_sync_state` for
@@ -499,10 +580,15 @@ knowing up front: the extractor runs on your laptop, the pipeline does not. Use
 the pipeline's **Validate** button for graph errors, and iterate on VARIANT
 projections in a SQL editor against `raw_issues` rather than through pipeline runs.
 
-Adding a reference table is one line in `specs.py` — `00_raw.py` and
-`30_reference.py` both iterate the registry. The new table starts on a generic
-`id`/`name`/`description` projection; give it real columns with a `REFERENCE`
-entry in `30_reference.py`.
+Adding a reference table is one line in `specs.py` — `00_raw.py`,
+`30_reference.py` and silver's `40_dimensions.py` all iterate the registry. The
+new table starts on a generic `id`/`name`/`description` projection; give it real
+columns with a `REFERENCE` entry in `30_reference.py`.
+
+The silver half is the exception to "pipeline code cannot run locally": the
+mapping file, its precedence rules and the whole `extract` grammar are ordinary
+Python in the wheel, so `python tests/test_fieldmap.py` exercises them in a
+second without a workspace.
 
 ---
 
@@ -521,3 +607,10 @@ entry in `30_reference.py`.
   more comments than the search response returned (typically >20).
 - **Sub-minute freshness is not achievable** — JQL has minute resolution and the
   search index is eventually consistent. Hourly is the honest target.
+- **`silver_issue_scd2` is *observed* state history**, at extraction granularity.
+  Two changes to a tracked column between hourly runs produce one version, not
+  two. Use `silver_issue_change` and `silver_issue_status_history` — built from
+  Jira's own changelog — when you need exact transition times.
+- **No gold layer yet.** Silver stops at issue and sprint grain, which is where
+  the facts are unambiguous. The aggregation and the business rules that go on
+  top are sketched in [docs/silver.md §11](docs/silver.md).

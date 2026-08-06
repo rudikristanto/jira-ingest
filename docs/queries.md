@@ -3,6 +3,13 @@
 Two halves: how to get data out of the `VARIANT` columns, and the handful of
 queries you actually want when something looks wrong.
 
+> Most of Part 1 is only needed against bronze. The silver layer already resolves
+> the custom field numbers into named columns — `story_points`, `sprint_ids`,
+> `due_date` — and puts everything it did not claim into a
+> `payload_fields['Display Name']` map, so `silver_issue_current` needs no VARIANT
+> paths at all. Reach for bronze when you need something silver does not publish,
+> or when you are checking what Jira actually sent. See [silver.md](silver.md).
+
 ---
 
 ## Part 1 — Querying `VARIANT`

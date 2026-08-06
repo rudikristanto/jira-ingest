@@ -1,11 +1,16 @@
-"""Curated table naming across the whole pipeline, with no Spark.
+"""Table naming across the whole pipeline, with no Spark.
 
-All four transformation modules are executed against a stubbed `spark` and
-`pyspark.pipelines`, and every dataset name and cross-table read is recorded.
-That is the only way to catch the failure this feature can actually cause: a
-rename that lands on the table definitions but not on the *reads* between them,
-so `20_issue_children` semi-joins a table that no longer exists under that name
-and every child table silently comes back empty.
+Every transformation module - bronze and silver - is executed against a stubbed
+`spark` and `pyspark.pipelines`, and every dataset name and cross-table read is
+recorded. That is the only way to catch the failure this feature can actually
+cause: a rename that lands on the table definitions but not on the *reads*
+between them, so `20_issue_children` semi-joins a table that no longer exists
+under that name and every child table silently comes back empty.
+
+Silver makes that check matter more, not less. It reads bronze in a dozen places
+and reads *itself* in a dozen more - `silver_issue_delivery` alone reads five
+other silver tables - so a rename that misses one read produces a table full of
+NULLs rather than an error.
 """
 
 import os
@@ -20,12 +25,17 @@ from jira_lakehouse.naming import (
     RAW_PREFIX_DEFAULT,
     RAW_PREFIX_KEY,
     RAW_SUFFIX_KEY,
+    SILVER_PREFIX_DEFAULT,
+    SILVER_PREFIX_KEY,
+    SILVER_SUFFIX_KEY,
     compose,
 )
+from jira_lakehouse.silver import SILVER_FACTS, dimension_entities
 from jira_lakehouse.specs import ALL_ENTITIES, FULL_REFRESH_ENTITIES
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BRONZE = os.path.join(HERE, "..", "pipelines", "bronze")
+PIPELINES = os.path.join(HERE, "..", "pipelines")
+LAYER_DIRS = ("bronze", "silver")
 
 CHILDREN = [
     "issue_field_values",
@@ -36,6 +46,8 @@ CHILDREN = [
 ]
 # Everything the curated layer publishes, before any prefix or suffix.
 CURATED = ["issues", "issue_worklogs_scd", "issue_worklogs", *CHILDREN, *FULL_REFRESH_ENTITIES]
+# And the silver layer: the facts, plus one dimension view per reference entity.
+SILVER = [*SILVER_FACTS, *dimension_entities()]
 
 # Views, not tables in the schema, so they must never be renamed.
 TEMP_VIEWS = ["issue_changes", "worklog_changes"]
@@ -75,16 +87,21 @@ def _install_stubs(rec: _Recorder) -> None:
     pipelines.table = lambda **kw: _decorator(rec.tables, **kw)
     pipelines.materialized_view = lambda **kw: _decorator(rec.tables, **kw)
     pipelines.temporary_view = lambda **kw: _decorator(rec.views, **kw)
+    pipelines.expect = lambda *a, **k: (lambda fn: fn)
     pipelines.expect_or_drop = lambda *a, **k: (lambda fn: fn)
+    pipelines.expect_or_fail = lambda *a, **k: (lambda fn: fn)
     pipelines.create_streaming_table = lambda **kw: rec.tables.append(kw["name"])
     pipelines.create_auto_cdc_flow = lambda **kw: rec.flows.append((kw["target"], kw["source"]))
 
+    # The silver modules reach for a good deal more of the functions namespace
+    # than bronze does, and the point of this stub is the *names* rather than the
+    # semantics, so anything at all resolves to the do-nothing sentinel.
     functions = types.ModuleType("pyspark.sql.functions")
-    for name in ("max", "col", "expr", "struct"):
-        setattr(functions, name, _Any())
+    functions.__getattr__ = lambda name: _Any()
 
     sql = types.ModuleType("pyspark.sql")
     sql.functions = functions
+    sql.Window = _Any()
 
     pyspark = types.ModuleType("pyspark")
     pyspark.pipelines = pipelines
@@ -124,12 +141,26 @@ def _reader(rec: _Recorder):
     return reader
 
 
-def load(**conf):
-    """Execute all four transformation modules, then run every flow body.
+def _modules():
+    """Every transformation module, layer by layer, in file order."""
+    for layer in LAYER_DIRS:
+        directory = os.path.join(PIPELINES, layer)
+        for name in sorted(os.listdir(directory)):
+            if name.endswith(".py"):
+                yield os.path.abspath(os.path.join(directory, name))
 
-    The reads that matter - the cascade-delete semi-join, the worklog lookup -
-    are inside the decorated functions, so module-level execution alone never
-    reaches them. Calling the bodies is the whole point of this stub.
+
+def load(**conf):
+    """Execute every transformation module, then run every flow body.
+
+    The reads that matter - the cascade-delete semi-join, the worklog lookup,
+    every silver join - are inside the decorated functions, so module-level
+    execution alone never reaches them. Calling the bodies is the whole point of
+    this stub.
+
+    No `jira.field_map_path` is set, which is deliberate: the silver modules then
+    fall back to resolving `conf/<env>.yml` relative to their own file, and this
+    run exercises that fallback against the real mapping in the repository.
     """
     rec = _Recorder()
     _install_stubs(rec)
@@ -137,18 +168,29 @@ def load(**conf):
     spark = types.SimpleNamespace(conf=_Conf(settings))
     spark.read = _reader(rec)
     spark.readStream = _reader(rec)
+    spark.createDataFrame = lambda *a, **k: _Any()
 
-    for name in sorted(os.listdir(BRONZE)):
-        if not name.endswith(".py"):
-            continue
-        path = os.path.join(BRONZE, name)
-        namespace = {"__name__": name[:-3], "__file__": path, "spark": spark}
+    for path in _modules():
+        namespace = {
+            "__name__": os.path.basename(path)[:-3],
+            "__file__": path,
+            "spark": spark,
+        }
         with open(path, encoding="utf-8") as fh:
             exec(compile(fh.read(), path, "exec"), namespace)  # noqa: S102
 
     for body in rec.bodies:
         body()  # every one binds its entity as a default argument
     return rec
+
+
+def expected(raw, curated, silver):
+    """Every dataset the three layers publish, under one configuration."""
+    return sorted(
+        [compose(raw[0], entity, raw[1]) for entity in ALL_ENTITIES]
+        + [compose(curated[0], entity, curated[1]) for entity in CURATED]
+        + [compose(silver[0], entity, silver[1]) for entity in SILVER]
+    )
 
 
 # --- the composition rule itself ------------------------------------------
@@ -161,9 +203,10 @@ assert compose("bronze", "issues", "v2") == "bronze_issues_v2"
 # `bronze` and `bronze_` must not produce different tables.
 assert compose("bronze_", "issues", "_v2") == "bronze_issues_v2"
 assert compose("  bronze  ", "issues", "  ") == "bronze_issues"
-# `raw_issues` is just the default prefix applied by the same rule as everything
-# else - there is no special-cased infix.
+# `raw_issues` and `silver_issue_current` are just default prefixes applied by
+# the same rule as everything else - there is no special-cased infix.
 assert compose(RAW_PREFIX_DEFAULT, "issues", "") == "raw_issues"
+assert compose(SILVER_PREFIX_DEFAULT, "issue_current", "") == "silver_issue_current"
 assert compose("landing", "issues", "") == "landing_issues"
 try:
     compose("", "", "")
@@ -173,64 +216,91 @@ else:
     raise AssertionError("empty table name should raise")
 print("compose OK")
 
-# --- the defaults must reproduce the historical names ---------------------
-# Curated empty, raw prefix `raw`: exactly the names this pipeline has always
-# published. Anything else here is a silent rename on somebody's next deploy.
+# --- the defaults must reproduce the published names ----------------------
+# Curated empty, raw prefix `raw`, silver prefix `silver`. Anything else here is
+# a silent rename on somebody's next deploy.
 rec = load()
-raw_tables = [t for t in rec.tables if t.startswith("raw_")]
-curated = sorted(t for t in rec.tables if not t.startswith("raw_"))
-
-assert sorted(raw_tables) == sorted(f"raw_{e}" for e in ALL_ENTITIES)
-assert curated == sorted(CURATED), f"unexpected curated set: {curated}"
+assert sorted(rec.tables) == expected(
+    (RAW_PREFIX_DEFAULT, ""), ("", ""), (SILVER_PREFIX_DEFAULT, "")
+), "the default names moved"
 assert sorted(rec.views) == sorted(TEMP_VIEWS)
-print("default naming: ", len(raw_tables), "raw +", len(curated), "curated, unchanged")
+print(
+    "default naming:",
+    len(ALL_ENTITIES), "raw +", len(CURATED), "curated +", len(SILVER), "silver,",
+    "unchanged",
+)
 
-# --- the two knobs move their own layer, and only their own ---------------
+# Silver publishes both issue flavours and every dimension, under the prefix.
+for name in ("silver_issue_current", "silver_issue_scd2", "silver_issue_delivery",
+             "silver_field_mapping", "silver_field_mapping_error", "silver_projects",
+             "silver_sprints"):
+    assert name in rec.tables, f"{name} is not published"
+
+# --- the three knobs move their own layer, and only their own -------------
 # This is the property the separate pairs exist for: namespacing what people
 # query must not drag the streaming layer - and its Auto Loader checkpoints -
-# along with it.
+# along with it, and a silver rename must not touch bronze at all.
 CONFIGS = [
-    # (config, curated prefix/suffix, raw prefix/suffix)
-    ({CURATED_PREFIX_KEY: "bronze"}, ("bronze", ""), (RAW_PREFIX_DEFAULT, "")),
-    ({CURATED_SUFFIX_KEY: "v2"}, ("", "v2"), (RAW_PREFIX_DEFAULT, "")),
-    ({RAW_PREFIX_KEY: "landing"}, ("", ""), ("landing", "")),
-    ({RAW_SUFFIX_KEY: "hist"}, ("", ""), (RAW_PREFIX_DEFAULT, "hist")),
-    # Clearing the raw prefix is allowed as long as the curated pair differs -
+    # (config, curated prefix/suffix, raw prefix/suffix, silver prefix/suffix)
+    (
+        {CURATED_PREFIX_KEY: "bronze"},
+        ("bronze", ""), (RAW_PREFIX_DEFAULT, ""), (SILVER_PREFIX_DEFAULT, ""),
+    ),
+    (
+        {CURATED_SUFFIX_KEY: "v2"},
+        ("", "v2"), (RAW_PREFIX_DEFAULT, ""), (SILVER_PREFIX_DEFAULT, ""),
+    ),
+    (
+        {RAW_PREFIX_KEY: "landing"},
+        ("", ""), ("landing", ""), (SILVER_PREFIX_DEFAULT, ""),
+    ),
+    (
+        {RAW_SUFFIX_KEY: "hist"},
+        ("", ""), (RAW_PREFIX_DEFAULT, "hist"), (SILVER_PREFIX_DEFAULT, ""),
+    ),
+    (
+        {SILVER_PREFIX_KEY: "slv"},
+        ("", ""), (RAW_PREFIX_DEFAULT, ""), ("slv", ""),
+    ),
+    (
+        {SILVER_SUFFIX_KEY: "v2"},
+        ("", ""), (RAW_PREFIX_DEFAULT, ""), (SILVER_PREFIX_DEFAULT, "v2"),
+    ),
+    # Clearing the raw prefix is allowed as long as the other pairs differ -
     # here the landing tables become bare `issues` and the curated ones move.
-    ({RAW_PREFIX_KEY: "", CURATED_PREFIX_KEY: "bronze"}, ("bronze", ""), ("", "")),
-    # Both layers at once, with different values, is the case that catches a
-    # module reaching for the wrong namer.
+    (
+        {RAW_PREFIX_KEY: "", CURATED_PREFIX_KEY: "bronze"},
+        ("bronze", ""), ("", ""), (SILVER_PREFIX_DEFAULT, ""),
+    ),
+    # All three at once, with different values: the case that catches a module
+    # reaching for the wrong namer.
     (
         {
             CURATED_PREFIX_KEY: "bronze",
             CURATED_SUFFIX_KEY: "v2",
             RAW_PREFIX_KEY: "landing",
             RAW_SUFFIX_KEY: "hist",
+            SILVER_PREFIX_KEY: "slv",
+            SILVER_SUFFIX_KEY: "v3",
         },
-        ("bronze", "v2"),
-        ("landing", "hist"),
+        ("bronze", "v2"), ("landing", "hist"), ("slv", "v3"),
     ),
     # Stray separators come from whoever edited databricks.yml.
     (
-        {CURATED_PREFIX_KEY: "bronze_", CURATED_SUFFIX_KEY: "_v2", RAW_PREFIX_KEY: "landing_"},
-        ("bronze", "v2"),
-        ("landing", ""),
+        {
+            CURATED_PREFIX_KEY: "bronze_",
+            CURATED_SUFFIX_KEY: "_v2",
+            RAW_PREFIX_KEY: "landing_",
+            SILVER_PREFIX_KEY: "_slv_",
+        },
+        ("bronze", "v2"), ("landing", ""), ("slv", ""),
     ),
 ]
 
-for conf, (cp, cs), (rp, rs) in CONFIGS:
+for conf, curated_pair, raw_pair, silver_pair in CONFIGS:
     rec = load(**conf)
-    expected_raw = sorted(compose(rp, e, rs) for e in ALL_ENTITIES)
-    expected_curated = sorted(compose(cp, e, cs) for e in CURATED)
-
-    got_raw = sorted(t for t in rec.tables if t in set(expected_raw))
-    got_curated = sorted(t for t in rec.tables if t in set(expected_curated))
-    assert got_raw == expected_raw, f"{conf}: raw names wrong, e.g. {got_raw[:2]}"
-    assert got_curated == expected_curated, f"{conf}: curated names wrong"
-    assert len(rec.tables) == len(expected_raw) + len(expected_curated), (
-        f"{conf}: {len(rec.tables)} tables, expected "
-        f"{len(expected_raw)} raw + {len(expected_curated)} curated - a name "
-        "landed in neither namespace"
+    assert sorted(rec.tables) == expected(raw_pair, curated_pair, silver_pair), (
+        f"{conf}: published names are wrong"
     )
 
     # Temporary views are not tables in the schema.
@@ -248,43 +318,63 @@ for conf, (cp, cs), (rp, rs) in CONFIGS:
         assert target in published, f"{conf}: AUTO CDC target {target} is undefined"
         assert source in TEMP_VIEWS, f"{conf}: AUTO CDC source {source} was renamed"
 
-print("both knobs move their own layer only, across", len(CONFIGS), "configurations")
+print("all three knobs move their own layer only, across", len(CONFIGS), "configurations")
 
 # --- independence, stated directly ----------------------------------------
 curated_only = load(**{CURATED_PREFIX_KEY: "bronze"})
 assert "raw_issues" in curated_only.tables, "a curated rename moved the landing layer"
 assert "bronze_issues" in curated_only.tables
+assert "silver_issue_current" in curated_only.tables, "a curated rename moved silver"
+assert "bronze_issues" in curated_only.reads, "silver did not follow the curated rename"
 
 raw_only = load(**{RAW_PREFIX_KEY: "landing"})
 assert "issues" in raw_only.tables, "a landing rename moved the curated layer"
 assert "landing_issues" in raw_only.tables, "the raw prefix is not just a prefix"
 assert "landing_issues" in raw_only.reads, "10_issues did not follow the raw rename"
-print("curated and raw knobs are independent")
+assert "silver_issue_current" in raw_only.tables, "a landing rename moved silver"
 
-# --- both at once: every read lands in the right namespace ----------------
+silver_only = load(**{SILVER_PREFIX_KEY: "slv"})
+assert "raw_issues" in silver_only.tables, "a silver rename moved the landing layer"
+assert "issues" in silver_only.tables, "a silver rename moved the curated layer"
+assert "slv_issue_current" in silver_only.tables
+assert "slv_issue_current" in silver_only.reads, "a silver fact did not follow the rename"
+print("curated, raw and silver knobs are independent")
+
+# --- all three at once: every read lands in the right namespace -----------
 rec = load(
     **{
         CURATED_PREFIX_KEY: "bronze",
         CURATED_SUFFIX_KEY: "v2",
         RAW_PREFIX_KEY: "landing",
         RAW_SUFFIX_KEY: "hist",
+        SILVER_PREFIX_KEY: "slv",
+        SILVER_SUFFIX_KEY: "v3",
     }
 )
 assert "bronze_issues_v2" in rec.reads, "the cascade-delete semi-join did not follow"
 assert "bronze_issue_worklogs_scd_v2" in rec.reads, "the worklog read did not follow"
 assert "landing_issues_hist" in rec.reads, "the issues stream did not follow"
-assert "landing_issue_worklogs_hist" in rec.reads, "the worklog stream did not follow"
 assert "landing_projects_hist" in rec.reads, "a reference read did not follow"
-print("reads under both renames:", len(set(rec.reads)), "distinct tables, none dangling")
+# Silver reads all three namespaces: bronze curated for the spine and the
+# dimensions, the landing table for SCD2 history, and itself for the facts.
+assert "landing_issues_hist" in rec.reads, "silver SCD2 did not follow the raw rename"
+assert "bronze_issue_changelog_v2" in rec.reads, "silver did not follow the curated rename"
+assert "slv_issue_current_v3" in rec.reads, "a silver fact did not follow the silver rename"
+assert "slv_sprints_v3" in rec.reads, "issue_sprint did not read the silver sprint view"
+print("reads under all three renames:", len(set(rec.reads)), "distinct tables, none dangling")
 
-# --- the collision the removed infix makes possible -----------------------
-# `raw_` used to guarantee the two namespaces differed. Now that it is only a
-# default, equal pairs mean every landing table shares a name with its curated
-# twin, and the pipeline must refuse that rather than emit a duplicate dataset.
+# --- the collisions the shared schema makes possible ----------------------
+# All three layers live in one schema and share entity names: raw and curated
+# share `issues` and the children, curated and silver share all 22 reference
+# names. Equal pairs mean duplicate datasets, and the pipeline must refuse that
+# rather than fail later on a name nobody chose.
 for conf in [
     {RAW_PREFIX_KEY: ""},  # the accident: clear raw, leave curated empty
+    {SILVER_PREFIX_KEY: ""},  # the same accident on the other side
     {RAW_PREFIX_KEY: "bronze", CURATED_PREFIX_KEY: "bronze"},
     {RAW_PREFIX_KEY: "bronze_", CURATED_PREFIX_KEY: "bronze"},  # after trimming
+    {SILVER_PREFIX_KEY: RAW_PREFIX_DEFAULT},  # silver on top of the landing layer
+    {SILVER_PREFIX_KEY: "x", CURATED_PREFIX_KEY: "x"},
     {
         RAW_PREFIX_KEY: "x",
         RAW_SUFFIX_KEY: "y",

@@ -1,0 +1,114 @@
+# Canonical custom-field mapping -- DEV
+#
+# Jira custom field numbers are a per-site auto-increment. "Story Points" is
+# customfield_11016 here, customfield_10234 in UAT and customfield_10554 in
+# production, and nothing in the payload says the three are the same thing. So
+# the mapping is configuration, one file per environment, and silver publishes
+# the canonical names -- a query written once survives the promotion.
+#
+# The bundle picks the file: `field_map_env` in databricks.yml, wired to
+# `jira.field_map_env` in the pipeline configuration. Each target sets it.
+#
+# Precedence, in full (see src/jira_lakehouse/fieldmap.py):
+#
+#   1. A named project beats "*".
+#   2. A named project also beats *another* canonical field's "*" -- see
+#      tshirt_size at the bottom of this file, which is the case that rule
+#      exists for.
+#   3. Two canonical names may share a field id if they read different parts of
+#      it: sprint_ids and sprint_names below are complementary, not a conflict.
+#
+# Nothing here fails the pipeline. A rule that does not resolve produces a NULL
+# column and a row in the silver mapping-error table, because "six dashboards
+# went blank after the prod deploy" needs a list of what broke, not a stack
+# trace. Check it after every change:
+#
+#   SELECT * FROM main.bronze.silver_field_mapping_error
+#   WHERE severity = 'error' ORDER BY check_name;
+
+mapping_version: 1
+environment: dev
+
+# Which columns make a new row in silver_issue_scd2. "*" -- every standardised
+# column, system and canonical -- is the default and the answer that cannot
+# silently lose history. Narrow it once you know what you care about; a mapping
+# error row appears if a name here is not a real silver column.
+scd2:
+  tracked_columns: ["*"]
+
+canonical_fields:
+  - name: story_points
+    type: double
+    description: "Estimate in story points."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11016
+      # Mobile teams migrated to a separate field and never backfilled the old
+      # one, so a global rule would return NULL for every mobile issue.
+      - projects: ["IOS", "AND"]
+        field_id: customfield_11230
+
+  - name: sprint_ids
+    type: array<bigint>
+    description: "Sprints this issue has belonged to, oldest first."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11020
+        extract: "$[*].id"
+
+  - name: sprint_names
+    type: array<string>
+    description: "The same sprints by name. Shares a field id with sprint_ids on
+      purpose: a different `extract` means a different sub-path, so both resolve."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11020
+        extract: "$[*].name"
+
+  - name: epic_key
+    type: string
+    description: "Epic Link. Team-managed projects use `parent` instead, so this
+      is NULL there and issue_hierarchy falls back to parent_issue_key."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11014
+
+  - name: team_name
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11101
+        extract: "$.value"
+
+  - name: severity
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11500
+        extract: "$.value"
+
+  - name: start_date
+    type: date
+    description: "Date-only. Never widened to a timestamp."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11015
+
+  - name: target_end_date
+    type: date
+    description: "The planned finish. Paired with due_date in the delivery fact:
+      the drift between the first and last value is the schedule signal."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11018
+
+  # NOTE: customfield_11016 holds a T-shirt size in OPS, not story points.
+  # It is claimed here for OPS only, which keeps it out of payload_fields and
+  # prevents it being coerced to double under the story_points rule. Rule 2
+  # above: story_points is explicitly NULL in OPS, and says so in the mapping
+  # table (`resolution = 'shadowed'`, `shadowed_by = 'tshirt_size'`).
+  - name: tshirt_size
+    type: string
+    sources:
+      - projects: ["OPS"]
+        field_id: customfield_11016

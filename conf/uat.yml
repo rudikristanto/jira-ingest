@@ -1,0 +1,83 @@
+# Canonical custom-field mapping -- UAT
+#
+# Same canonical names as conf/dev.yml, different field ids. That is the entire
+# reason this file exists: UAT was built by a separate site provisioning, so its
+# auto-increment ran in a different order. `story_points` is customfield_11016
+# in dev and customfield_10234 here.
+#
+# Keep the canonical *names* identical across the three files. Silver publishes
+# the names, so a name that exists in one environment and not another is a
+# column that appears and disappears with the deploy target -- which is the
+# problem this file was supposed to solve. `check_name = 'unknown_field_id'` in
+# silver_field_mapping_error is the check that catches an id copied over from
+# another environment by mistake.
+
+mapping_version: 1
+environment: uat
+
+scd2:
+  tracked_columns: ["*"]
+
+canonical_fields:
+  - name: story_points
+    type: double
+    description: "Estimate in story points."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10234
+      - projects: ["IOS", "AND"]
+        field_id: customfield_10298
+
+  - name: sprint_ids
+    type: array<bigint>
+    description: "Sprints this issue has belonged to, oldest first."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10240
+        extract: "$[*].id"
+
+  - name: sprint_names
+    type: array<string>
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10240
+        extract: "$[*].name"
+
+  - name: epic_key
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10236
+
+  - name: team_name
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10311
+        extract: "$.value"
+
+  - name: severity
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10402
+        extract: "$.value"
+
+  - name: start_date
+    type: date
+    description: "Date-only. Never widened to a timestamp."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10235
+
+  - name: target_end_date
+    type: date
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10238
+
+  - name: tshirt_size
+    type: string
+    sources:
+      - projects: ["OPS"]
+        field_id: customfield_10234

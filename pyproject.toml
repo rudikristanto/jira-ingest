@@ -5,6 +5,10 @@ description = "Jira Cloud -> Databricks bronze ingestion over the REST API"
 requires-python = ">=3.12"
 dependencies = [
     "requests>=2.32",
+    # Read by the silver pipeline to load conf/<env>.yml. Declared here rather
+    # than assumed present: the wheel is installed into the pipeline environment,
+    # so the mapping loader must bring its own parser.
+    "pyyaml>=6",
     # databricks-sdk and pyspark are provided by serverless compute; listed as
     # dev extras only so local type-checking works.
 ]

@@ -89,7 +89,8 @@ Get the expression right in a SQL editor, then paste it into the projection.
 rm -rf build dist src/*.egg-info          # see below before you skip this
 ruff check src tests pipelines
 python tests/test_client.py && python tests/test_registry_and_landing.py
-python tests/test_reference_projection.py && python tests/test_table_naming.py
+python tests/test_reference_projection.py && python tests/test_fieldmap.py
+python tests/test_table_naming.py
 databricks bundle validate -t dev
 ```
 
@@ -109,12 +110,21 @@ forgotten, a duplicated column alias, an unbalanced paren, a key column typed
 BIGINT, and — the bug the old generic projection had on eighteen tables — a
 fan-out stamp read on an entity whose `FullSpec` never writes one.
 
-`test_table_naming.py` executes all four modules, *calls every flow body*, and
-asserts no read points at a table nobody defines. That is the check that catches
-a prefix/suffix rename landing on the table definitions but not on the
-cross-table reads — which builds cleanly and silently empties the child tables.
+`test_table_naming.py` executes all nine modules — bronze and silver — *calls
+every flow body*, and asserts no read points at a table nobody defines. That is
+the check that catches a prefix/suffix rename landing on the table definitions
+but not on the cross-table reads, which builds cleanly and silently empties the
+child tables. It also runs the real `conf/dev.yml` through the silver modules, so
+a mapping file that cannot be loaded fails here rather than on deploy.
 
-Neither can check that the VARIANT paths match Jira's payloads.
+`test_fieldmap.py` covers the custom field mapping without Spark: the three
+precedence rules, the whole `extract` grammar, `scd2.tracked_columns` validation,
+and the invariant the design rests on — that `dev.yml`, `uat.yml` and `prd.yml`
+declare the *same canonical names with the same types and different field ids*.
+A canonical name in one file and not another is a silver column that appears and
+disappears with the deploy target.
+
+None of them can check that the VARIANT paths match Jira's payloads.
 
 `bundle validate` catches YAML and variable-interpolation mistakes, which are the
 other half of what breaks. It does not validate the pipeline graph — that is what
@@ -138,7 +148,42 @@ in `30_reference.py`, using the edit loop above to get the paths right first.
 A new per-issue child needs two edits: emit it in
 `extract_incremental._emit_issue`, then add a `CHILDREN` entry in
 `20_issue_children.py`. It inherits snapshot-based child deletes and cascade
-deletes automatically.
+deletes automatically. Silver's `40_dimensions.py` also iterates `specs.py`, so a
+new reference entity gains its dimension view on the same deploy.
+
+## Adding a custom field to silver
+
+No pipeline code changes — it is configuration. One entry in **each** of
+`conf/dev.yml`, `conf/uat.yml` and `conf/prd.yml`, each naming that
+environment's own `customfield_NNNNN`:
+
+```yaml
+  - name: acceptance_criteria
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11402
+```
+
+Find the id per environment with:
+
+```sql
+SELECT field_id, field_name, field_type
+FROM   main.bronze.issue_fields
+WHERE  is_custom AND field_name ILIKE '%acceptance%';
+```
+
+Then `python tests/test_fieldmap.py`, deploy, and full-refresh
+`silver_issue_current` and `silver_issue_scd2`. Until you do, the field is
+already reachable — every unclaimed custom field lands in `payload_fields` keyed
+on its display name, and `check_name = 'unmapped_common_field'` in
+`silver_field_mapping_error` is the list of candidates worth promoting.
+
+The precedence rules and the supported `extract` forms are in
+[silver.md §2](silver.md). The one to know before you scope a rule to a project:
+a named project beats another canonical field's `*` for the same field id, which
+is how one `customfield_11016` can be story points everywhere and a T-shirt size
+in OPS.
 
 > One caveat from the LDP docs: the list you loop over must only ever grow. Remove
 > an entity from `ALL_ENTITIES` and the pipeline **drops** the corresponding table

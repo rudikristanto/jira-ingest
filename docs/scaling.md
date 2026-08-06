@@ -167,6 +167,43 @@ values is not (clearing a field would leave the old value behind).
 A reasonable end state is: `issue_changelog` streaming (append-only anyway),
 everything else left as snapshots.
 
+## When silver gets expensive
+
+Two datasets dominate, and both recompute rather than update incrementally.
+
+**`payload_fields`.** Exploding every issue's field map, joining the field
+catalogue and regrouping is a shuffle proportional to `issues ×
+populated_custom_fields` — the same order as `issue_field_values`, which is not a
+coincidence: it is the same data reached a different way. It runs on
+`silver_issue_current`, and again on `silver_issue_scd2` where the row count is
+distinct *states* rather than issues.
+
+The cheap fix is to claim more fields in `conf/<env>.yml`. A canonical column is
+a projection over the payload with no shuffle at all, so every field you promote
+out of `payload_fields` is work the explode no longer does — and
+`check_name = 'unmapped_common_field'` in `silver_field_mapping_error` is already
+a list of the best candidates, ranked by being present in every project.
+
+**`silver_issue_scd2`.** A window over the whole of `raw_issues` — every payload
+ever landed, not just the current ones — so it grows with ingestion history
+rather than with the issue count. Three levers, in order:
+
+1. **Narrow `scd2.tracked_columns`.** With the default `"*"` an aggregate rollup
+   like `aggregate_time_spent_seconds` ticking on a busy parent creates a version
+   nobody wanted. Naming the ten columns you actually reason about cuts the output
+   rows, though not the scan.
+2. **Accept the SCD1 table alone.** If nobody asks point-in-time questions,
+   deleting the `issue_scd2` flow from `10_issue_tables.py` removes the expensive
+   half of the layer. The changelog-derived facts — `silver_issue_change`,
+   `silver_issue_status_history` — keep answering "when did this change", which is
+   the more common question anyway.
+3. **Prune `raw_issues`.** Do not. It is read with `spark.readStream`, so deleting
+   from it breaks the stream, per the section above.
+
+Everything else in silver is small: the facts are proportional to the changelog
+you already pay for, and the 22 dimension views are thin projections over tables
+that are themselves the newest run's rows.
+
 ## Beyond ~2M issues or sub-hourly freshness
 
 At that point the honest answer is that polling stops being the right shape:

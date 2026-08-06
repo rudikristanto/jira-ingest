@@ -1,0 +1,86 @@
+# Canonical custom-field mapping -- PRODUCTION
+#
+# Same canonical names as conf/dev.yml and conf/uat.yml, different field ids
+# again. `story_points` is customfield_11016 in dev, customfield_10234 in UAT
+# and customfield_10554 here.
+#
+# Before promoting a change to this file:
+#
+#   1. deploy to UAT and read silver_field_mapping_error -- `unknown_field_id`
+#      means a rule names a field this site does not have, which is exactly what
+#      copying a rule between environments produces;
+#   2. check silver_field_mapping for the projects you care about: `resolution`
+#      says whether a canonical field came from a named rule, the '*' rule, or
+#      was shadowed by another canonical field;
+#   3. bump `mapping_version`, so a silver table can be traced to the revision
+#      of the mapping that built it.
+
+mapping_version: 1
+environment: prd
+
+scd2:
+  tracked_columns: ["*"]
+
+canonical_fields:
+  - name: story_points
+    type: double
+    description: "Estimate in story points."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10554
+      - projects: ["IOS", "AND"]
+        field_id: customfield_10731
+
+  - name: sprint_ids
+    type: array<bigint>
+    description: "Sprints this issue has belonged to, oldest first."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10560
+        extract: "$[*].id"
+
+  - name: sprint_names
+    type: array<string>
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10560
+        extract: "$[*].name"
+
+  - name: epic_key
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10556
+
+  - name: team_name
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10611
+        extract: "$.value"
+
+  - name: severity
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10702
+        extract: "$.value"
+
+  - name: start_date
+    type: date
+    description: "Date-only. Never widened to a timestamp."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10555
+
+  - name: target_end_date
+    type: date
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10558
+
+  - name: tshirt_size
+    type: string
+    sources:
+      - projects: ["OPS"]
+        field_id: customfield_10554

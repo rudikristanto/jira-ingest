@@ -12,8 +12,15 @@ resources:
       # helper modules if you add any.
       root_path: ../pipelines
       libraries:
+        # Bronze and silver in one graph. Silver reads bronze tables, so the
+        # engine derives the ordering per table from the reads themselves -
+        # `issues` is refreshed before `silver_issue_current`, which is refreshed
+        # before `silver_issue_delivery`, with no scheduling to write and no
+        # second job to keep in step. A separate silver pipeline would isolate
+        # failures better; it would also need its own trigger, and would run
+        # against whatever bronze happened to have published last.
         - glob:
-            include: ../pipelines/bronze/**
+            include: ../pipelines/**
 
       # The extractor wheel is installed into the pipeline too - the
       # transformations import jira_lakehouse.specs so the entity list is defined
@@ -36,6 +43,16 @@ resources:
         # would collide with the curated tables, and the pipeline says so.
         jira.raw_table_prefix: ${var.raw_table_prefix}
         jira.raw_table_suffix: ${var.raw_table_suffix}
+        # And silver's, which defaults to `silver` because the layer shares this
+        # schema and its dimension views reuse the bronze reference entity names.
+        jira.silver_table_prefix: ${var.silver_table_prefix}
+        jira.silver_table_suffix: ${var.silver_table_suffix}
+        # Which conf/<env>.yml the silver layer standardises custom fields with.
+        # The path is where a bundle deploy syncs the repository, so the mapping
+        # is versioned with the code that reads it; the loader also falls back to
+        # a repository-relative path, which is what makes the stubbed tests work.
+        jira.field_map_env: ${var.field_map_env}
+        jira.field_map_path: ${workspace.file_path}/conf
         # Jira timestamps carry an offset; normalise all display/parsing to UTC
         # so nobody has to wonder which timezone a bronze timestamp is in.
         spark.sql.session.timeZone: UTC

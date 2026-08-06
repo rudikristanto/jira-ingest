@@ -54,6 +54,32 @@ variables:
   raw_table_suffix:
     description: See raw_table_prefix. Empty by default.
     default: ""
+  silver_table_prefix:
+    description: >-
+      The silver layer - the two standardised issue tables, the delivery facts
+      and the 22 dimension views - is named {prefix}_<entity>_{suffix}. Defaults
+      to `silver`, and unlike the other two pairs the default is load-bearing:
+      silver shares the schema with bronze and its dimension views reuse the
+      bronze reference entity names verbatim, so clearing this collides with all
+      22 of them. The pipeline refuses that combination rather than failing later
+      on a duplicate dataset.
+      Cheapest of the three renames - every silver dataset is a materialized view
+      over bronze, with no Auto Loader checkpoint to reset and no Jira calls to
+      repeat - but it is still a rename: the pipeline drops tables it no longer
+      defines, so the old names and their data go on the next update.
+    default: silver
+  silver_table_suffix:
+    description: See silver_table_prefix. Empty by default.
+    default: ""
+  field_map_env:
+    description: >-
+      Which conf/<env>.yml the silver layer standardises with. Jira custom field
+      numbers are a per-site auto-increment, so `story_points` is a different
+      customfield_NNNNN in dev, UAT and production; the mapping file is what makes
+      the canonical column names identical across all three. Each target sets this,
+      and the file's own `environment:` key is cross-checked against it so a
+      copied file cannot silently run against the wrong site.
+    default: dev
   landing_volume:
     description: UC managed volume used as the raw landing zone.
     default: jira_raw
@@ -99,11 +125,26 @@ targets:
     # schedules are paused, so a dev deploy cannot disturb prod.
     variables:
       schedule_pause: PAUSED
+      field_map_env: dev
+
+  # A pre-production target pointed at the UAT Jira site. It exists because the
+  # custom field ids differ from production, and conf/uat.yml is where that is
+  # written down - deploying `prod` against UAT would standardise every canonical
+  # column against the wrong field numbers and return NULL for all of them.
+  uat:
+    mode: production
+    variables:
+      schedule_pause: UNPAUSED
+      field_map_env: uat
+    # Set the UAT site and workspace before using this target:
+    # variables:
+    #   jira_site_url: https://acme-uat.atlassian.net
 
   prod:
     mode: production
     variables:
       schedule_pause: UNPAUSED
+      field_map_env: prd
     # Uncomment and set for a shared prod workspace:
     # workspace:
     #   host: https://your-workspace.cloud.databricks.com

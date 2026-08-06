@@ -7,6 +7,12 @@ If you only read one thing: there are **three curated table patterns**, and whic
 one an entity uses is decided entirely by *how Jira tells us that something was
 deleted*. That single question explains every other design choice here.
 
+> The same pipeline also builds the silver layer, from `pipelines/silver/`. It is
+> a separate concern with its own document — [silver.md](silver.md) — and the only
+> thing you need from here is that silver reads bronze tables, so the engine
+> derives the ordering per table and refreshes bronze first. Everything below is
+> about bronze.
+
 ---
 
 ## 1. What the pipeline is and is not responsible for
@@ -392,39 +398,45 @@ raw_issue_worklogs → AUTO CDC SCD1 → issue_worklogs_scd → MV semi-join iss
 ## 5.5 Renaming tables
 
 Every table the pipeline defines is named `{prefix}_<entity>_{suffix}` by the
-same rule, from **two independent pairs** of bundle variables:
+same rule, from **three independent pairs** of bundle variables:
 
 | Layer | Variables | Defaults | Covers |
 |---|---|---|---|
 | Curated | `bronze_table_prefix` / `bronze_table_suffix` | `` / `` | `issues`, the five per-issue children, `issue_worklogs` (+ internal `issue_worklogs_scd`), the 22 reference tables |
 | Landing | `raw_table_prefix` / `raw_table_suffix` | `raw` / `` | the 29 streaming tables |
+| Silver | `silver_table_prefix` / `silver_table_suffix` | `silver` / `` | the 11 silver facts and the 22 dimension views |
 
-Empty parts drop out with their separator. **There is no hardcoded `raw_`
-anywhere** — the landing tables are called `raw_issues` purely because their
-prefix defaults to `raw`, and changing it changes the whole name:
+Empty parts drop out with their separator. **There is no hardcoded `raw_` or
+`silver_` anywhere** — the landing tables are called `raw_issues` purely because
+their prefix defaults to `raw`, and changing it changes the whole name:
 
-| curated prefix/suffix | landing prefix/suffix | Result |
-|---|---|---|
-| `` / `` | `raw` / `` — the defaults | `issues`, `projects`, `raw_issues`, `raw_projects` |
-| `bronze` / `` | `raw` / `` | `bronze_issues`, `bronze_projects`, `raw_issues` |
-| `` / `` | `landing` / `` | `issues`, `projects`, `landing_issues` |
-| `bronze` / `v2` | `landing` / `hist` | `bronze_issues_v2`, `landing_issues_hist` |
+| curated | landing | silver | Result |
+|---|---|---|---|
+| `` / `` | `raw` / `` | `silver` / `` — the defaults | `issues`, `projects`, `raw_issues`, `silver_projects` |
+| `bronze` / `` | `raw` / `` | `silver` / `` | `bronze_issues`, `bronze_projects`, `raw_issues` |
+| `` / `` | `landing` / `` | `silver` / `` | `issues`, `projects`, `landing_issues` |
+| `bronze` / `v2` | `landing` / `hist` | `slv` / `v3` | `bronze_issues_v2`, `landing_issues_hist`, `slv_issue_current_v3` |
 
-> **One combination is refused.** The two layers share almost every entity name —
-> `issues`, the children, all 22 reference names — so if both pairs normalise to
-> the *same* prefix and suffix, every landing table collides with its curated
-> twin. Clearing `raw_table_prefix` without setting a curated prefix is the easy
-> way to reach that by accident. `naming.assert_distinct` raises at graph-build
-> time naming the setting, rather than letting the pipeline fail later on a
-> duplicate dataset.
+> **Colliding pairs are refused.** All three layers live in one schema and their
+> entity sets overlap heavily: raw and curated share `issues`, the children and
+> all 22 reference names, and the silver dimension views reuse those same 22
+> names verbatim. If two pairs normalise to the *same* prefix and suffix, every
+> shared entity produces two datasets with one name. Clearing `raw_table_prefix`
+> without setting a curated prefix, or clearing `silver_table_prefix`, are the
+> two ways to reach that by accident. `naming.assert_distinct` raises at
+> graph-build time naming the setting, rather than letting the pipeline fail
+> later on a duplicate dataset.
 
-### Why two pairs and not one
+### Why three pairs and not one
 
-Because the two renames cost wildly different amounts, and you almost always want
-only the cheap one.
+Because the renames cost wildly different amounts, and you almost always want
+only the cheap ones.
 
 **Curated is cheap.** Materialized views and streaming targets that rebuild from
 the landing layer with no Jira calls.
+
+**Silver is cheaper still.** Every silver dataset is a materialized view over
+bronze — no checkpoint, no Jira, and nothing downstream of it yet.
 
 **Landing is not.** These are streaming tables. A rename **drops the old table
 and creates a new one with a fresh Auto Loader checkpoint**, so it re-reads every
@@ -481,9 +493,12 @@ where no curated table exists yet and skipping is correct.
 
 The table *definitions* are not the hard part. The **reads between them** are:
 every curated table reads a landing table, the children semi-join `issues` for
-cascade deletes, and `issue_worklogs` reads `issue_worklogs_scd`. A rename that
-lands on the definitions but not on those reads builds perfectly cleanly and
-returns **empty tables** — a join against a name that no longer exists.
+cascade deletes, and `issue_worklogs` reads `issue_worklogs_scd`. Silver makes
+this worse, not better — it reads bronze in a dozen places and reads *itself* in a
+dozen more, and `silver_issue_delivery` alone reads five other silver tables. A
+rename that lands on the definitions but not on those reads builds perfectly
+cleanly and returns **empty tables** — a join against a name that no longer
+exists.
 
 Two more ways to get it wrong, both of which the removed `raw_` infix used to
 make impossible: reaching for the *curated* namer to build a landing name
@@ -493,22 +508,24 @@ make impossible: reaching for the *curated* namer to build a landing name
 So every module takes its names from one place, and says which layer it means:
 
 ```python
-from jira_lakehouse.naming import curated_namer, raw_namer
+from jira_lakehouse.naming import curated_namer, raw_namer, silver_namer
 
-table_name = curated_namer(spark)    # jira.bronze_table_{prefix,suffix}
-raw_name   = raw_namer(spark)        # jira.raw_table_{prefix,suffix}
+table_name  = curated_namer(spark)   # jira.bronze_table_{prefix,suffix}
+raw_name    = raw_namer(spark)       # jira.raw_table_{prefix,suffix}
+silver_name = silver_namer(spark)    # jira.silver_table_{prefix,suffix}
 
-ISSUES     = table_name("issues")    # -> bronze_issues_v2
-RAW_ISSUES = raw_name("issues")      # -> landing_issues_hist
+ISSUES     = table_name("issues")            # -> bronze_issues_v2
+RAW_ISSUES = raw_name("issues")              # -> landing_issues_hist
+CURRENT    = silver_name("issue_current")    # -> slv_issue_current_v3
 ```
 
-`tests/test_table_naming.py` executes all four transformation modules against a
+`tests/test_table_naming.py` executes all nine transformation modules against a
 stubbed `spark`, *calls every flow body* (module-level execution alone never
-reaches the reads), and across seven configurations asserts that each knob moves
+reaches the reads), and across nine configurations asserts that each knob moves
 only its own layer, that the defaults still produce today's names, that
 colliding namespaces are refused, and that **no read points at a table nobody
 defines**. That last check is the one that matters — it catches all three failure
-modes above.
+modes above, across all 65 tables.
 
 ---
 
@@ -616,10 +633,13 @@ reading whichever entity happened to be last. The factory plus the default-argum
 binding gives each closure its own value. This is a documented LDP footgun and it
 fails silently — 29 tables, all containing the same data.
 
+Silver's `40_dimensions.py` iterates the same registry, for the same reason and
+with the same factory.
+
 > **The sharp edge:** the pipeline drops tables it no longer defines. Remove an
 > entity from `ALL_ENTITIES` and its table disappears from the schema on the next
-> update, along with its data. Retire tables deliberately, and check that nothing
-> in silver depends on them first.
+> update, along with its data — *and* its silver dimension view. Retire tables
+> deliberately, and check what in silver reads them first.
 
 ---
 
@@ -682,9 +702,13 @@ curated MV appear on the next deploy.
 a `CHILDREN` entry in `20_issue_children.py`. It inherits snapshot child deletes
 and cascade deletes automatically.
 
-**Switch issues to SCD2** — `stored_as_scd_type=2`, full-refresh `issues`. History
-is reconstructed from raw, so you get retroactive SCD2 for everything already
-landed, which is a nice property of keeping the raw layer.
+**Get SCD2 history on issues** — it is already there, as `silver_issue_scd2`,
+with a configurable tracked-column set ([silver.md §4](silver.md)). It is built
+from `raw_issues`, so history is reconstructed retroactively for everything
+already landed — a nice property of keeping the raw layer. Bronze stays SCD1
+deliberately: `issues` is what every child table semi-joins for cascade deletes
+and what `reconcile.py` compares against, and neither wants a table with two rows
+per key.
 
 **Change a child's delete semantics** — that is a pattern change, not a column
 change. Re-read §5 first; the pattern encodes an assumption about how the
