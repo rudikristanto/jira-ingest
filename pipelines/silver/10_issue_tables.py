@@ -54,7 +54,10 @@ table_name = curated_namer(spark)  # noqa: F821
 raw_name = raw_namer(spark)  # noqa: F821
 silver_name = silver_namer(spark)  # noqa: F821
 
-CFG = S.silver_config(spark, __file__)  # noqa: F821
+# `globals().get`, not `__file__`: the pipeline loads this module as a notebook,
+# and a notebook has no `__file__`. It is only the off-platform fallback for
+# finding `conf/<env>.yml`; on-platform `jira.field_map_path` is set.
+CFG = S.silver_config(spark, globals().get("__file__"))  # noqa: F821
 
 ISSUES = table_name("issues")
 ISSUE_FIELDS = table_name("issue_fields")

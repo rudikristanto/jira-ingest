@@ -150,7 +150,7 @@ def _modules():
                 yield os.path.abspath(os.path.join(directory, name))
 
 
-def load(**conf):
+def load(notebook=False, **conf):
     """Execute every transformation module, then run every flow body.
 
     The reads that matter - the cascade-delete semi-join, the worklog lookup,
@@ -161,6 +161,10 @@ def load(**conf):
     No `jira.field_map_path` is set, which is deliberate: the silver modules then
     fall back to resolving `conf/<env>.yml` relative to their own file, and this
     run exercises that fallback against the real mapping in the repository.
+
+    `notebook=True` executes the modules the way the pipeline does - as notebooks,
+    with no `__file__` in the namespace - so a module that reaches for `__file__`
+    at import time fails here rather than on a deploy.
     """
     rec = _Recorder()
     _install_stubs(rec)
@@ -173,9 +177,10 @@ def load(**conf):
     for path in _modules():
         namespace = {
             "__name__": os.path.basename(path)[:-3],
-            "__file__": path,
             "spark": spark,
         }
+        if not notebook:
+            namespace["__file__"] = path
         with open(path, encoding="utf-8") as fh:
             exec(compile(fh.read(), path, "exec"), namespace)  # noqa: S102
 
@@ -389,3 +394,14 @@ for conf in [
     else:
         raise AssertionError(f"{conf}: colliding namespaces should raise")
 print("colliding namespaces are refused, with the setting named")
+
+# --- the way the pipeline actually loads these modules --------------------
+# A declarative pipeline runs its source files as notebooks, and a notebook has
+# no `__file__`. Every module must import cleanly without one, resolving the
+# mapping through `jira.field_map_path` - which is what the bundle sets.
+CONF_DIR = os.path.join(HERE, "..", "conf")
+as_notebooks = load(notebook=True, **{"jira.field_map_path": CONF_DIR})
+assert sorted(as_notebooks.tables) == expected(
+    (RAW_PREFIX_DEFAULT, ""), ("", ""), (SILVER_PREFIX_DEFAULT, "")
+), "notebook-loaded modules publish different names"
+print("every module imports with no `__file__`, as the pipeline loads them")

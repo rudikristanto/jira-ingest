@@ -410,6 +410,20 @@ except FileNotFoundError as exc:
 else:
     raise AssertionError("an unknown environment should raise, listing what it tried")
 
+# On-platform there is no calling module at all - the pipeline loads its sources
+# as notebooks, and a notebook has no `__file__` - so the configured path has to
+# carry the whole resolution on its own.
+assert os.path.samefile(resolve_field_map_path(CONF, "dev", None), os.path.join(CONF, "dev.yml"))
+assert os.path.samefile(resolve_field_map_path(CONF, "dev"), os.path.join(CONF, "dev.yml"))
+try:
+    resolve_field_map_path("", "dev", None)
+except FileNotFoundError as exc:
+    # Nothing configured and nothing to walk up from: say so, rather than list
+    # an empty set of candidates and leave the reader guessing.
+    assert "__file__" in str(exc) and "field_map_path" in str(exc)
+else:
+    raise AssertionError("no configured path and no module file should raise")
+
 # Column definitions must not depend on dict iteration order: a pipeline whose
 # expressions changed between deploys would rebuild every table for nothing.
 for env in ENVIRONMENTS:

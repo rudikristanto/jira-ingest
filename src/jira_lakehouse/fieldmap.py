@@ -217,7 +217,9 @@ def is_supported_type(declared: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def resolve_field_map_path(configured: str | None, environment: str, module_file: str) -> Path:
+def resolve_field_map_path(
+    configured: str | None, environment: str, module_file: str | None = None
+) -> Path:
     """Find `conf/<env>.yml`, from the pipeline configuration or by convention.
 
     Two routes, because the pipeline and the tests reach the file differently.
@@ -225,6 +227,11 @@ def resolve_field_map_path(configured: str | None, environment: str, module_file
     is where a deploy syncs the repository. Off-platform - the stubbed pipeline
     tests, or anyone reading the mapping from a notebook - there is no such
     setting, so we walk up from the calling module to the repository root.
+
+    `module_file` is optional because that walk-up is not always available. A
+    declarative pipeline loads its source files as notebooks, and a notebook has
+    no `__file__`, so the caller has nothing to hand us and the configured path
+    is the only route. Callers pass whatever `__file__` they have, or `None`.
 
     `configured` may name either the directory or the file itself; a directory is
     the useful form, since one setting then covers every environment.
@@ -235,17 +242,26 @@ def resolve_field_map_path(configured: str | None, environment: str, module_file
         # A file, or a directory that we complete with the environment name.
         candidates += [given] if given.suffix in (".yml", ".yaml") else []
         candidates += [given / f"{environment}.yml", given / f"{environment}.yaml"]
-    root = Path(module_file).resolve().parents[2]  # pipelines/silver/x.py -> repo root
-    candidates += [root / "conf" / f"{environment}.yml", root / "conf" / f"{environment}.yaml"]
+    if module_file:
+        root = Path(module_file).resolve().parents[2]  # pipelines/silver/x.py -> repo root
+        candidates += [root / "conf" / f"{environment}.yml", root / "conf" / f"{environment}.yaml"]
 
     for candidate in candidates:
         if candidate.is_file():
             return candidate
+    tried = ", ".join(str(c) for c in candidates) if candidates else "nothing"
     raise FileNotFoundError(
         f"no field mapping for environment {environment!r}. Tried, in order: "
-        + ", ".join(str(c) for c in candidates)
+        + tried
         + ". Set `jira.field_map_path` in the pipeline configuration to the "
         "directory holding the conf files, or add the missing file."
+        + (
+            " There is no `__file__` to resolve the mapping relative to - a "
+            "notebook-loaded module has none - so `jira.field_map_path` is the "
+            "only route here."
+            if not module_file
+            else ""
+        )
     )
 
 

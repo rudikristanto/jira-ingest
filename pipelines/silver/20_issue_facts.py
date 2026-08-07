@@ -35,7 +35,8 @@ from jira_lakehouse.naming import curated_namer, silver_namer
 table_name = curated_namer(spark)  # noqa: F821
 silver_name = silver_namer(spark)  # noqa: F821
 
-CFG = S.silver_config(spark, __file__)  # noqa: F821
+# `globals().get`, not `__file__`: a notebook-loaded module has no `__file__`.
+CFG = S.silver_config(spark, globals().get("__file__"))  # noqa: F821
 
 CHANGELOG = table_name("issue_changelog")
 ISSUE_LINKS = table_name("issue_links")

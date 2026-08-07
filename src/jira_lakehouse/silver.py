@@ -491,8 +491,13 @@ def _resolve_tracked(
 _CACHE: dict[str, SilverConfig] = {}
 
 
-def silver_config(spark: Any, module_file: str) -> SilverConfig:
+def silver_config(spark: Any, module_file: str | None = None) -> SilverConfig:
     """Load `conf/<env>.yml` for the environment this pipeline is deployed to.
+
+    `module_file` is only the off-platform fallback, for when no
+    `jira.field_map_path` is configured: pass `globals().get("__file__")` rather
+    than `__file__`, because the pipeline runs these modules as notebooks and a
+    notebook has no `__file__` to reference.
 
     Cached per resolved path: the pipeline loads each silver module separately,
     and all of them need the same answer.

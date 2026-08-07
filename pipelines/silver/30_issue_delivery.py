@@ -45,7 +45,8 @@ from jira_lakehouse.naming import silver_namer
 
 silver_name = silver_namer(spark)  # noqa: F821
 
-CFG = S.silver_config(spark, __file__)  # noqa: F821
+# `globals().get`, not `__file__`: a notebook-loaded module has no `__file__`.
+CFG = S.silver_config(spark, globals().get("__file__"))  # noqa: F821
 
 ISSUE_CURRENT = silver_name(S.ISSUE_CURRENT)
 ISSUE_CHANGE = silver_name(S.ISSUE_CHANGE)
