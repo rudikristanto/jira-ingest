@@ -49,6 +49,32 @@ def ts(path: str) -> str:
     return f'to_timestamp({v(path)}, "{JIRA_TS}")'
 
 
+def ts_epoch_or_iso(path: str) -> str:
+    """Parse a timestamp that arrives as a *number*, falling back to JIRA_TS.
+
+    `/rest/api/3/changelog/bulkfetch` is the one endpoint we call that dates a
+    record with epoch milliseconds - `"created": 1785828935909` - rather than the
+    `2026-08-05T09:15:22.123+0800` string every other Jira endpoint returns. Sent
+    through JIRA_TS that yields NULL on every row, and a NULL `changed_at` does
+    not read as a parse failure: it reads as a transition with no date, which is
+    also what the whole silver change history is built on.
+
+    The per-issue `/issue/{id}/changelog` endpoint spells the same field as ISO,
+    so both forms are handled and switching endpoints stays a non-event.
+    """
+    number = f"try_variant_get(payload, '$.{path}', 'bigint')"
+    text = v(path)
+    return (
+        f"CASE WHEN {number} IS NULL "
+        f"     THEN coalesce(try_to_timestamp({text}, \"{JIRA_TS}\"), try_to_timestamp({text})) "
+        # Atlassian's own bulkfetch example shows a 10-digit `created`, i.e.
+        # seconds. Real responses are milliseconds. Guessing wrong dates every
+        # change to 1970, so decide on the magnitude rather than on the docs.
+        f"     WHEN abs({number}) >= 100000000000 THEN timestamp_millis({number}) "
+        f"     ELSE timestamp_seconds({number}) END"
+    )
+
+
 COMMON_TAIL = ["payload", "_seq", "_extracted_at", "_run_id"]
 
 CHILDREN: dict[str, dict] = {
@@ -121,7 +147,8 @@ CHILDREN: dict[str, dict] = {
             "_parent_key AS issue_id",
             f"{v('historyId')} AS history_id",
             f"{v('itemIndex', 'int')} AS item_index",
-            f"{ts('created')} AS changed_at",
+            # Epoch millis on this endpoint, not ISO-8601. See `ts_epoch_or_iso`.
+            f"{ts_epoch_or_iso('created')} AS changed_at",
             f"{v('author.accountId')} AS author_account_id",
             f"{v('author.displayName')} AS author_display_name",
             f"{v('field')} AS field_name",

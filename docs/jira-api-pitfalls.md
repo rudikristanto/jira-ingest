@@ -25,6 +25,7 @@ Quick index — details below.
 | 19 | ADF bodies are documents, not strings | keep as VARIANT | `20_issue_children` |
 | 20 | Concurrent runs corrupt watermarks | `max_concurrent_runs: 1` + `MERGE` | job YAML, `state.advance` |
 | 21 | Worklog feeds hide the last minute of changes | covered by the lookback overlap | `_worklog_feed` |
+| 22 | `/changelog/bulkfetch` dates history in epoch millis | parse the number, keep an ISO fallback | `20_issue_children.ts_epoch_or_iso` |
 
 ---
 
@@ -237,6 +238,25 @@ Also note both feeds cap at 1000 rows per page and paginate by advancing `since`
 to the page's `until`. Rows sharing that exact millisecond get re-read; that is
 harmless, but the client stops if `until` ever fails to advance so a millisecond
 containing more than 1000 worklogs cannot spin forever.
+
+## 22. One endpoint dates records with a number
+
+Every Jira timestamp discussed in §9 is an offset-local string. `POST
+/rest/api/3/changelog/bulkfetch` - the endpoint `issue_changelog` is built from -
+is the exception: a change history's `created` comes back as **epoch
+milliseconds**, `1785828935909`, not `2026-08-05T09:15:22.123+0800`. The
+per-issue `/issue/{id}/changelog` endpoint spells the same field as ISO-8601, so
+the two disagree about their own field.
+
+Parsed through `JIRA_TS` a number yields NULL, and this is the failure mode worth
+internalising: a NULL timestamp is not read as a parse error, it is read as *the
+event has no date*. `changed_at` was NULL on every row, and because silver's
+change history, status history, sprint membership and delivery facts all order
+and window on `changed_at`, they were empty or wrong without anything failing.
+
+`ts_epoch_or_iso` decides on the value: a number is an epoch (milliseconds or,
+per Atlassian's own example, seconds - told apart by magnitude, since guessing
+wrong dates every change to 1970), anything else goes through the ISO parse.
 
 ## 20. Concurrency
 
