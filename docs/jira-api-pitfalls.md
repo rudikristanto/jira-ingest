@@ -250,9 +250,9 @@ the two disagree about their own field.
 
 Parsed through `JIRA_TS` a number yields NULL, and this is the failure mode worth
 internalising: a NULL timestamp is not read as a parse error, it is read as *the
-event has no date*. `changed_at` was NULL on every row, and because silver's
-change history, status history, sprint membership and delivery facts all order
-and window on `changed_at`, they were empty or wrong without anything failing.
+event has no date*. `changed_at` was NULL on every row, and because `silver_issue_change` orders and
+windows on `changed_at` - as does anything built on top of it - it was empty or
+wrong without anything failing.
 
 `ts_epoch_or_iso` decides on the value: a number is an epoch (milliseconds or,
 per Atlassian's own example, seconds - told apart by magnitude, since guessing

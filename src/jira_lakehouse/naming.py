@@ -21,7 +21,7 @@ reasons and at very different cost:
   it assumes the Volume is still the full archive rather than something that has
   been pruned.
 * **Silver** (`jira.silver_table_prefix` / `_suffix`, defaulting to `silver` and
-  empty) covers the standardised issue tables, the delivery facts and the
+  empty) covers the standardised issue tables, the per-issue facts and the
   dimension views. Cheapest of the three: every silver dataset is a materialized
   view over bronze, with no checkpoint to reset and no Jira calls to repeat.
 

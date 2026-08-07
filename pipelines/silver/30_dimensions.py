@@ -74,7 +74,8 @@ for _entity in S.dimension_entities():
         "One row per sprint. Bronze `sprints` is one row per (sprint, board) - a "
         "sprint surfaced by two boards lands twice - so this picks one row per "
         "sprint and keeps every board that surfaced it in `board_ids`. Joining "
-        "silver_issue_sprint to bronze.sprints on sprint_id alone would fan out."
+        "anything to bronze.sprints on sprint_id alone would fan out; joining to "
+        "this view does not."
     ),
 )
 def sprints():

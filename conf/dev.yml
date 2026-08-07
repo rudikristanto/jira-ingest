@@ -67,8 +67,10 @@ canonical_fields:
 
   - name: epic_key
     type: string
-    description: "Epic Link. Team-managed projects use `parent` instead, so this
-      is NULL there and issue_hierarchy falls back to parent_issue_key."
+    description: "Epic Link, as an issue key. Only company-managed projects set
+      it - team-managed ones use the ordinary `parent` field - so a hierarchy
+      rollup in gold has to coalesce the two. Published as a column on the issue
+      tables; no silver fact reads it."
     sources:
       - projects: ["*"]
         field_id: customfield_11014
@@ -96,8 +98,9 @@ canonical_fields:
 
   - name: target_end_date
     type: date
-    description: "The planned finish. Paired with due_date in the delivery fact:
-      the drift between the first and last value is the schedule signal."
+    description: "The planned finish. Pair it with due_date in gold: the drift
+      between the first and last value is the schedule signal, and
+      silver_issue_change carries every value this field ever held."
     sources:
       - projects: ["*"]
         field_id: customfield_11018

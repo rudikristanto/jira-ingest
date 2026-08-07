@@ -14,10 +14,15 @@ fields. A projection written against UAT returns NULL in production and nothing
 warns you. Silver resolves the numbers out of the way with a per-environment
 mapping file, and publishes stable canonical names.
 
-**2. Jira's shape is not a delivery model.** Cycle time lives in the changelog,
-sprint commitment lives in comma-separated id lists inside changelog strings, and
-"is this epic on track" needs a hierarchy walk. Silver does that work once, at a
-grain a gold model can group.
+**2. Jira's shape is awkward to query.** The changelog names fields by localised
+display name, links are a two-column inward/outward puzzle, and the interesting
+values are buried in a VARIANT. Silver resolves that once, into plain columns at
+one row per thing that happened.
+
+What silver deliberately does **not** do is decide what any of it means. Cycle
+time, sprint commitment, epic health — each of those is a definition somebody has
+to own, and they belong in gold, in one place, where they can be argued with. See
+[§10](#10-what-gold-would-do-next).
 
 ---
 
@@ -28,13 +33,13 @@ Same Lakeflow pipeline as bronze, second folder:
 ```
 pipelines/
   bronze/   00_raw  10_issues  20_issue_children  30_reference
-  silver/   00_field_map  10_issue_tables  20_issue_facts  30_issue_delivery  40_dimensions
+  silver/   00_field_map  10_issue_tables  20_issue_facts  30_dimensions
 ```
 
 `resources/jira_lakehouse.pipeline.yml` globs `../pipelines/**`, so both layers
 build one graph. **That is the whole answer to "should silver run after bronze".**
 Silver reads bronze tables, the reads create dependency edges, and the engine
-refreshes `issues` before `silver_issue_current` before `silver_issue_delivery`.
+refreshes `issues` before `silver_issue_current` before `silver_issue_change`.
 There is no schedule to write and no second job to keep in step, and a full
 refresh rebuilds both layers consistently from the Volume.
 
@@ -48,13 +53,17 @@ the silver modules do not care.
             │                                 │ (full landed history)
             ▼                                 ▼
    bronze.issues ─────────────► silver_issue_current    silver_issue_scd2
-   bronze.issue_changelog ────► silver_issue_change ──► silver_issue_status_history
-   bronze.issue_links ────────► silver_issue_link            │
-   bronze.issue_worklogs ─────► silver_issue_worklog         ├──► silver_issue_sprint
-   bronze.<22 reference> ─────► silver_<22 dimensions>       │
-   conf/<env>.yml ────────────► silver_field_mapping         ▼
-                                silver_field_mapping_error   silver_issue_delivery
+   bronze.issue_changelog ────► silver_issue_change
+   bronze.issue_links ────────► silver_issue_link
+   bronze.issue_worklogs ─────► silver_issue_worklog
+   bronze.<22 reference> ─────► silver_<22 dimensions>
+   conf/<env>.yml ────────────► silver_field_mapping
+                                silver_field_mapping_error
 ```
+
+Every fact also joins `silver_issue_current` for its spine, and
+`silver_issue_change` joins `silver_field_mapping` to resolve field names. The
+graph is otherwise flat: nothing in silver is built on top of another silver fact.
 
 ---
 
@@ -275,8 +284,8 @@ So the two histories answer different questions:
 - *"what did this issue look like on 3 March"* → `silver_issue_scd2`. Whole rows,
   point in time.
 - *"when exactly did the due date move, and who moved it"* →
-  `silver_issue_change` / `silver_issue_status_history`, built from Jira's own
-  changelog. They see every transition, including the ones between our runs.
+  `silver_issue_change`, built from Jira's own changelog. It sees every
+  transition, including the ones between our runs.
 
 **Version 1 starts at `created_at`, not at the payload's `updated`.** During a
 backfill those differ by however long the issue existed before ingestion started,
@@ -301,9 +310,14 @@ WHERE  valid_from_at <= '2026-03-31'
 
 ---
 
-## 5. The delivery facts
+## 5. The per-issue facts
 
-Five tables around the spine, each at the grain a delivery model wants.
+Three tables around the spine, one per bronze child table, each reshaped into the
+grain and the vocabulary a query can use directly.
+
+They are projections and joins — never aggregations. Anything that would require
+*defining* something (when work starts, what counts as delivered, which ancestor
+is "the epic") is left for gold; see [§10](#10-what-gold-would-do-next).
 
 ### `silver_issue_change`
 
@@ -316,28 +330,11 @@ The canonical join is what makes this portable: Jira names changelog entries by
 *display name*, which is localised and renameable, so "the sprint field" is
 matched through the mapping rather than through a hardcoded string.
 
-### `silver_issue_status_history`
-
-One row per status the issue has been in, with `dwell_seconds`. Includes a
-**synthetic opening row** from `created_at` to the first transition — without it,
-every cycle-time calculation silently loses the time before the first transition,
-which for a backlog item is most of its life. `is_synthetic` marks those rows;
-issues that have never moved get one too.
-
-`to_status_category_key` (`new` / `indeterminate` / `done`) is joined from
-`bronze.status`. Base cycle-time definitions on the category, never on the status
-name: workflow names differ per project and get renamed.
-
-### `silver_issue_sprint`
-
-One row per (issue, sprint) the issue has ever belonged to. Jira writes the Sprint
-field's changelog as comma-separated id lists, so membership is the difference
-between two sets; the issue's current sprint field is the authority on
-`is_current_member` and the backstop for issues created straight into a sprint.
-
-`was_committed_at_start` versus `added_after_start` is the commitment-versus-
-reality pair: scope carried into the sprint at start, against scope injected
-after it began.
+Status transitions are `change_category = 'status'`, with `from_value_id` /
+`to_value_id` holding the status ids — join `silver_status` for the category
+(`new` / `indeterminate` / `done`) and build dwell time in gold. Sprint membership
+is `change_category = 'sprint'`, where Jira writes the field as comma-separated id
+lists, so a transition is the difference between two sets rather than one value.
 
 ### `silver_issue_link`
 
@@ -351,60 +348,9 @@ cannot see.
 Logged effort with the issue's dimensions on it, plus `started_date` for
 bucketing.
 
-### `silver_issue_hierarchy`
-
-Parent, epic and the root of the branch, resolved by **three bounded hops** rather
-than a recursive walk. Company-managed projects carry the epic in a custom field
-keyed by issue key (`epic_key` in the mapping); team-managed ones use the ordinary
-parent. Both routes are resolved and `epic_issue_key` prefers whichever answered.
-`hierarchy_may_be_truncated` is true when the climb used all three hops.
-
 ---
 
-## 6. `silver_issue_delivery`
-
-One row per issue, every measure on it. This is the table gold groups —
-deliberately wide and deliberately denormalised, so that portfolio health,
-throughput, cycle time and slippage are all `GROUP BY` over one table rather than
-six joins re-derived per dashboard.
-
-| Question | Columns |
-|---|---|
-| portfolio delivery health | `epic_issue_key`, `root_issue_key`, `is_done`, `is_overdue`, `days_overdue`, `story_points` |
-| commitment vs reality | `committed_due_date` vs `due_date`, `sprints_committed_at_start` vs `sprints_joined_after_start`, `commitment_slip_days`, `was_injected_mid_sprint` |
-| schedule slippage & due-date drift | `due_date_drift_days`, `due_date_pushouts`, `due_date_pull_ins`, `target_end_date_drift_days`, `schedule_slip_days`, `delivered_on_time` |
-| cycle time | `cycle_time_days`, `lead_time_days`, `response_time_days`, `seconds_in_todo` / `_in_progress` / `_in_done`, `reopen_count` |
-| throughput | `delivered_date` / `delivered_week` / `delivered_month` + `count(*)` or `sum(story_points)` |
-| delivery traceability | `epic_issue_key`, `root_issue_key`, `contributor_count`, plus `silver_issue_link` alongside |
-
-Two definitions to argue with before trusting a number:
-
-**Delivered** is `resolved_at` if Jira set one, otherwise the first entry into a
-`done`-category status. Resolution date is the better signal where teams use it,
-but plenty of workflows move an issue to Done without ever setting a resolution,
-and those issues would otherwise never appear in a throughput count.
-
-**Cycle time** starts at the first entry into an `indeterminate` status, not at
-creation — that is lead time, and it is a separate column. An issue that was never
-in progress has a lead time and a **NULL** cycle time rather than a zero, because
-averaging in a zero there is how a backlog makes a team look fast.
-
-```sql
--- Monthly throughput and median cycle time, by team.
-SELECT delivered_month, team_name,
-       count(*)                                   AS delivered,
-       sum(story_points)                          AS points,
-       percentile_approx(cycle_time_days, 0.5)    AS median_cycle_days,
-       avg(CASE WHEN delivered_on_time THEN 1.0 ELSE 0 END) AS on_time_rate
-FROM   main.bronze.silver_issue_delivery
-WHERE  delivered_month >= add_months(current_date(), -6)
-GROUP  BY delivered_month, team_name
-ORDER  BY delivered_month;
-```
-
----
-
-## 7. The dimension views
+## 6. The dimension views
 
 One materialized view per bronze reference entity — `silver_projects`,
 `silver_status`, `silver_users`, 22 in all — same grain, same columns. Thin by
@@ -422,8 +368,8 @@ the next deploy exactly as it gains its bronze table.
 
 **`silver_sprints` is the one exception**, and it is a fix rather than a liberty.
 Bronze `sprints` is one row per *(sprint, board)* — a sprint surfaced by two
-boards lands twice — so joining `silver_issue_sprint` to it on `sprint_id` alone
-would fan out. The silver view is one row per sprint, preferring the row from the
+boards lands twice — so joining anything to it on `sprint_id` alone would fan out.
+The silver view is one row per sprint, preferring the row from the
 origin board and falling back to any other, with every board that surfaced it kept
 in `board_ids`. Filtering on `board_id = origin_board_id` instead reads cleaner and
 silently drops every sprint whose origin board was deleted or is invisible.
@@ -441,7 +387,7 @@ where a uniform cast is cheap.
 
 ---
 
-## 8. Naming
+## 7. Naming
 
 `{prefix}_<entity>_{suffix}`, from `silver_table_prefix` / `silver_table_suffix`,
 defaulting to `silver` / empty. Silver is the third of three independent pairs —
@@ -459,7 +405,7 @@ repeat. It is still a rename: the pipeline drops tables it no longer defines.
 
 ---
 
-## 9. Cost
+## 8. Cost
 
 Two things dominate, and both are recompute rather than incremental update:
 
@@ -476,11 +422,11 @@ Both follow the same rule as bronze's `issue_field_values` and `issue_changelog`
 fine at hundreds of thousands of issues, worth revisiting beyond that. See
 [scaling.md](scaling.md). If SCD2 history is not needed at all, deleting
 `issue_scd2` from `10_issue_tables.py` removes the expensive half of the layer —
-and, per §8, removes the table from the schema on the next update.
+and, per §7, removes the table from the schema on the next update.
 
 ---
 
-## 10. Runbook
+## 9. Runbook
 
 **A canonical column is NULL everywhere**
 
@@ -533,15 +479,29 @@ then `databricks bundle deploy -t prod`.
 
 ---
 
-## 11. What gold would do next
+## 10. What gold would do next
 
-Nothing here is gold, on purpose. Silver stops at issue grain and sprint grain
-because that is where the facts are unambiguous. Gold is where the aggregation
-and the opinions go:
+Nothing here is gold, on purpose. Silver stops at "one row per thing that
+happened, in plain columns", because that is the last point at which the facts
+are unambiguous. Everything past it needs a definition somebody owns, and a
+definition living in the layer everybody reads is a definition nobody can change.
 
-- a date spine and a `fact_delivery` at (date × team × project) grain;
-- sprint burndown and say/do ratio off `silver_issue_sprint`;
-- a portfolio view rolling `silver_issue_delivery` up `silver_issue_hierarchy` to
-  epic and initiative, with RAG thresholds — which are business rules, and belong
-  in one place rather than in the layer everybody reads;
-- cast the ids to BIGINT there, once, consistently (§7).
+So gold is where these go, each built off `silver_issue_change` and the spine:
+
+- **status history and cycle time** — replay `change_category = 'status'` into one
+  row per status with dwell time, joining `silver_status` for the category, and
+  decide there whether the clock starts at creation or at first `indeterminate`,
+  and whether "delivered" means `resolved_at` or first entry into `done`. Both
+  need a synthetic opening row from `created_at`, or every backlog item loses most
+  of its life;
+- **sprint membership and commitment** — `change_category = 'sprint'` diffed set
+  against set, backstopped by the issue's current `sprint_ids` for issues created
+  straight into a sprint, joined to `silver_sprints`. Committed-at-start versus
+  injected-after-start is the pair worth having;
+- **the hierarchy rollup** — climb `parent_issue_id`, or the `epic_key` canonical
+  column in company-managed projects, and decide there which ancestor level counts
+  as "the epic". Check first whether `parent_issue_key` already covers what
+  `epic_key` does on your instance; modern Jira populates both;
+- **a date spine and a `fact_delivery`** at (date × team × project) grain, with
+  RAG thresholds — business rules, in one place;
+- **cast the ids to BIGINT** there, once, consistently (§6).

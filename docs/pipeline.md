@@ -494,8 +494,9 @@ where no curated table exists yet and skipping is correct.
 The table *definitions* are not the hard part. The **reads between them** are:
 every curated table reads a landing table, the children semi-join `issues` for
 cascade deletes, and `issue_worklogs` reads `issue_worklogs_scd`. Silver makes
-this worse, not better — it reads bronze in a dozen places and reads *itself* in a
-dozen more, and `silver_issue_delivery` alone reads five other silver tables. A
+this worse, not better — it reads bronze in a dozen places and reads *itself* as
+well: every fact joins `silver_issue_current` for its spine, and
+`silver_issue_change` joins `silver_field_mapping` to resolve field names. A
 rename that lands on the definitions but not on those reads builds perfectly
 cleanly and returns **empty tables** — a join against a name that no longer
 exists.
@@ -633,7 +634,7 @@ reading whichever entity happened to be last. The factory plus the default-argum
 binding gives each closure its own value. This is a documented LDP footgun and it
 fails silently — 29 tables, all containing the same data.
 
-Silver's `40_dimensions.py` iterates the same registry, for the same reason and
+Silver's `30_dimensions.py` iterates the same registry, for the same reason and
 with the same factory.
 
 > **The sharp edge:** the pipeline drops tables it no longer defines. Remove an

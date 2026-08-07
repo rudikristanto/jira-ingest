@@ -15,7 +15,7 @@ resources:
         # Bronze and silver in one graph. Silver reads bronze tables, so the
         # engine derives the ordering per table from the reads themselves -
         # `issues` is refreshed before `silver_issue_current`, which is refreshed
-        # before `silver_issue_delivery`, with no scheduling to write and no
+        # before `silver_issue_change`, with no scheduling to write and no
         # second job to keep in step. A separate silver pipeline would isolate
         # failures better; it would also need its own trigger, and would run
         # against whatever bronze happened to have published last.

@@ -5,7 +5,7 @@ directly, instead of the Lakeflow Connect managed Jira connector. Same table set
 as [the managed connector's reference](https://docs.databricks.com/aws/en/ingestion/lakeflow-connect/jira-reference),
 **plus `issue_changelog`**, which the managed connector does not give you — then a
 silver layer on top that standardises the custom fields and reshapes the issue
-family into something a delivery model can group.
+family into plain, queryable columns.
 
 | | |
 |---|---|
@@ -73,7 +73,6 @@ semantics, and what is safe to prune.
                         │  conf/<env>.yml  ▼   pipelines/silver/   │
                         │   custom field ─► silver_issue_current   │
                         │   mapping        silver_issue_scd2       │
-                        │                  silver_issue_delivery   │
                         │                  + facts and dimensions  │
                         └──────────────────────────────────────────┘
 
@@ -85,7 +84,7 @@ semantics, and what is safe to prune.
 
 Silver lives in the **same pipeline**, second folder. It reads bronze tables, so
 the reads create the dependency edges and the engine refreshes `issues` before
-`silver_issue_current` before `silver_issue_delivery` — ordering for free, no
+`silver_issue_current` before `silver_issue_change` — ordering for free, no
 second job to keep in step. Full detail in [docs/silver.md](docs/silver.md).
 
 ### Why VARIANT everywhere
@@ -141,10 +140,8 @@ pipelines/bronze/                    ← the declarative pipeline, layer 1
 pipelines/silver/                    ← the same pipeline, layer 2
   00_field_map.py                    resolved mapping + mapping-error tables
   10_issue_tables.py                 issue_current (snapshot) + issue_scd2 (history)
-  20_issue_facts.py                  changes, status history, sprints, links,
-                                     worklogs, hierarchy
-  30_issue_delivery.py               one wide fact per issue: the table gold groups
-  40_dimensions.py                   22 dimension views + a de-fanned sprint view
+  20_issue_facts.py                  changes, links, worklogs
+  30_dimensions.py                   22 dimension views + a de-fanned sprint view
 
 docs/
   pipeline.md                        how the declarative pipeline works, in depth
@@ -264,19 +261,18 @@ without calling Jira again.
 | `issue_worklogs` | SCD1 + cascade | real deletes from `/worklog/deleted` |
 | `projects`, `boards`, `sprints`, `project_board`, `project_components`, `version`, `project_categories`, `project_roles`, `project_role_actor`, `project_permissions`, `permission_schemes`, `security_schemes`, `security_level`, `issue_fields`, `issue_types`, `status`, `status_category`, `priority`, `resolutions`, `users`, `user_group`, `application_roles` | full refresh, latest run wins | 22 tables from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
 
-**`silver_*` (33 tables)** — standardised and reshaped for delivery analytics.
-Custom field numbers are resolved out of the way by `conf/<env>.yml`, so a query
-written against UAT still works in production.
+**`silver_*` (29 tables)** — standardised and reshaped for querying. Custom field
+numbers are resolved out of the way by `conf/<env>.yml`, so a query written
+against UAT still works in production. Silver stops at "one row per thing that
+happened": aggregation and the definitions it needs are gold's job.
 
 | Table | Grain | |
 |---|---|---|
 | `silver_issue_current` | one row per issue | system fields + canonical custom fields + `payload_fields` |
 | `silver_issue_scd2` | one row per distinct tracked state | which columns count as a change is configurable, `*` for all |
-| `silver_issue_delivery` | one row per issue | every delivery measure: lead/cycle time, drift, slippage, throughput buckets |
-| `silver_issue_change` | one changelog item | classified, with dates and numbers parsed |
-| `silver_issue_status_history` | one status per issue | dwell time, including the opening status |
-| `silver_issue_sprint` | one (issue, sprint) | commitment vs injection |
-| `silver_issue_link`, `silver_issue_worklog`, `silver_issue_hierarchy` | | traceability, effort, epic rollup |
+| `silver_issue_change` | one changelog item | classified, with dates and numbers parsed — status transitions, sprint moves and scope changes all live here |
+| `silver_issue_link` | one directed link | `relationship` reads as a sentence, with the issue as subject |
+| `silver_issue_worklog` | one worklog entry | logged effort with the issue's dimensions on it |
 | `silver_field_mapping`, `silver_field_mapping_error` | | what the mapping resolved to, and what is wrong with it |
 | `silver_projects`, `silver_status`, … | | 22 dimension views over the reference tables |
 
@@ -581,7 +577,7 @@ the pipeline's **Validate** button for graph errors, and iterate on VARIANT
 projections in a SQL editor against `raw_issues` rather than through pipeline runs.
 
 Adding a reference table is one line in `specs.py` — `00_raw.py`,
-`30_reference.py` and silver's `40_dimensions.py` all iterate the registry. The
+`30_reference.py` and silver's `30_dimensions.py` all iterate the registry. The
 new table starts on a generic `id`/`name`/`description` projection; give it real
 columns with a `REFERENCE` entry in `30_reference.py`.
 
@@ -609,8 +605,9 @@ second without a workspace.
   search index is eventually consistent. Hourly is the honest target.
 - **`silver_issue_scd2` is *observed* state history**, at extraction granularity.
   Two changes to a tracked column between hourly runs produce one version, not
-  two. Use `silver_issue_change` and `silver_issue_status_history` — built from
-  Jira's own changelog — when you need exact transition times.
-- **No gold layer yet.** Silver stops at issue and sprint grain, which is where
-  the facts are unambiguous. The aggregation and the business rules that go on
-  top are sketched in [docs/silver.md §11](docs/silver.md).
+  two. Use `silver_issue_change` — built from Jira's own changelog — when you need
+  exact transition times.
+- **No gold layer yet.** Silver stops at "one row per thing that happened", which
+  is the last point at which the facts are unambiguous. Cycle time, sprint
+  commitment and epic rollups each need a definition somebody owns, so they go in
+  gold; they are sketched in [docs/silver.md §10](docs/silver.md).

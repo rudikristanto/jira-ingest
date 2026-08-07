@@ -56,7 +56,7 @@ variables:
     default: ""
   silver_table_prefix:
     description: >-
-      The silver layer - the two standardised issue tables, the delivery facts
+      The silver layer - the two standardised issue tables, the per-issue facts
       and the 22 dimension views - is named {prefix}_<entity>_{suffix}. Defaults
       to `silver`, and unlike the other two pairs the default is load-bearing:
       silver shares the schema with bronze and its dimension views reuse the

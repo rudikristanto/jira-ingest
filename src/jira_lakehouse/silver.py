@@ -72,15 +72,14 @@ from .fieldmap import (
 ISSUE_CURRENT = "issue_current"
 ISSUE_SCD2 = "issue_scd2"
 
-#: Analytics-shaped facts around the issue spine. Each is at the grain a gold
-#: model would aggregate, not at a grain gold would have to un-pick.
-ISSUE_STATUS_HISTORY = "issue_status_history"
+#: The facts around the issue spine, at transaction grain. Each is a *reshaping*
+#: of one bronze table - the changelog, the links, the worklogs - into the grain
+#: and the vocabulary a query can use directly. Nothing here aggregates or scores;
+#: that is gold's job, and keeping the line there is what stops silver
+#: accumulating opinions everybody has to agree with.
 ISSUE_CHANGE = "issue_change"
-ISSUE_SPRINT = "issue_sprint"
 ISSUE_LINK = "issue_link"
 ISSUE_WORKLOG = "issue_worklog"
-ISSUE_HIERARCHY = "issue_hierarchy"
-ISSUE_DELIVERY = "issue_delivery"
 
 #: The mapping made visible: what it resolved to, and what is wrong with it.
 FIELD_MAPPING = "field_mapping"
@@ -92,13 +91,9 @@ SILVER_FACTS = (
     FIELD_MAPPING_ERROR,
     ISSUE_CURRENT,
     ISSUE_SCD2,
-    ISSUE_STATUS_HISTORY,
     ISSUE_CHANGE,
-    ISSUE_SPRINT,
     ISSUE_LINK,
     ISSUE_WORKLOG,
-    ISSUE_HIERARCHY,
-    ISSUE_DELIVERY,
 )
 
 
@@ -220,7 +215,7 @@ PAYLOAD_FIELDS_COLUMN = "payload_fields"
 
 
 # ---------------------------------------------------------------------------
-# Change classification (used by issue_change and the delivery fact)
+# Change classification (used by issue_change)
 # ---------------------------------------------------------------------------
 
 #: Jira names changelog entries by display name, not field id, and the display
@@ -281,18 +276,6 @@ class SilverConfig:
     @property
     def environment(self) -> str:
         return self.field_map.environment
-
-    def canonical_or_null(self, name: str, spark_type: str) -> str:
-        """Read a canonical column, or a typed NULL if this environment lacks it.
-
-        The delivery facts lean on a handful of canonical names - `story_points`
-        for commitment maths, `sprint_ids` for membership, `epic_key` for the
-        portfolio rollup - and none of them is guaranteed to be in the file. Every
-        fact keeps its full column set either way, so a mapping that has not got
-        round to `story_points` yet costs you one NULL column rather than a
-        dashboard that fails to parse.
-        """
-        return name if name in self.canonical_names else f"CAST(NULL AS {spark_type})"
 
     # ---------------------------------------------------------------- shaping
 
@@ -539,12 +522,8 @@ __all__ = [
     "FIELD_MAPPING_ERROR",
     "ISSUE_CHANGE",
     "ISSUE_CURRENT",
-    "ISSUE_DELIVERY",
-    "ISSUE_HIERARCHY",
     "ISSUE_LINK",
     "ISSUE_SCD2",
-    "ISSUE_SPRINT",
-    "ISSUE_STATUS_HISTORY",
     "ISSUE_WORKLOG",
     "PAYLOAD_FIELDS_COLUMN",
     "PROBLEM_SCHEMA",

@@ -110,7 +110,7 @@ forgotten, a duplicated column alias, an unbalanced paren, a key column typed
 BIGINT, and — the bug the old generic projection had on eighteen tables — a
 fan-out stamp read on an entity whose `FullSpec` never writes one.
 
-`test_table_naming.py` executes all nine modules — bronze and silver — *calls
+`test_table_naming.py` executes all eight modules — bronze and silver — *calls
 every flow body*, and asserts no read points at a table nobody defines. That is
 the check that catches a prefix/suffix rename landing on the table definitions
 but not on the cross-table reads, which builds cleanly and silently empties the
@@ -148,7 +148,7 @@ in `30_reference.py`, using the edit loop above to get the paths right first.
 A new per-issue child needs two edits: emit it in
 `extract_incremental._emit_issue`, then add a `CHILDREN` entry in
 `20_issue_children.py`. It inherits snapshot-based child deletes and cascade
-deletes automatically. Silver's `40_dimensions.py` also iterates `specs.py`, so a
+deletes automatically. Silver's `30_dimensions.py` also iterates `specs.py`, so a
 new reference entity gains its dimension view on the same deploy.
 
 ## Adding a custom field to silver

@@ -194,9 +194,8 @@ rather than with the issue count. Three levers, in order:
    rows, though not the scan.
 2. **Accept the SCD1 table alone.** If nobody asks point-in-time questions,
    deleting the `issue_scd2` flow from `10_issue_tables.py` removes the expensive
-   half of the layer. The changelog-derived facts — `silver_issue_change`,
-   `silver_issue_status_history` — keep answering "when did this change", which is
-   the more common question anyway.
+   half of the layer. The changelog-derived fact — `silver_issue_change` — keeps
+   answering "when did this change", which is the more common question anyway.
 3. **Prune `raw_issues`.** Do not. It is read with `spark.readStream`, so deleting
    from it breaks the stream, per the section above.
 

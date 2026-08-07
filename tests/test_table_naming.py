@@ -8,9 +8,9 @@ between them, so `20_issue_children` semi-joins a table that no longer exists
 under that name and every child table silently comes back empty.
 
 Silver makes that check matter more, not less. It reads bronze in a dozen places
-and reads *itself* in a dozen more - `silver_issue_delivery` alone reads five
-other silver tables - so a rename that misses one read produces a table full of
-NULLs rather than an error.
+and reads *itself* as well - every fact joins `silver_issue_current` for its
+spine, and `silver_issue_change` reads `silver_field_mapping` - so a rename that
+misses one read produces a table full of NULLs rather than an error.
 """
 
 import os
@@ -236,7 +236,7 @@ print(
 )
 
 # Silver publishes both issue flavours and every dimension, under the prefix.
-for name in ("silver_issue_current", "silver_issue_scd2", "silver_issue_delivery",
+for name in ("silver_issue_current", "silver_issue_scd2", "silver_issue_change",
              "silver_field_mapping", "silver_field_mapping_error", "silver_projects",
              "silver_sprints"):
     assert name in rec.tables, f"{name} is not published"
@@ -365,7 +365,7 @@ assert "landing_projects_hist" in rec.reads, "a reference read did not follow"
 assert "landing_issues_hist" in rec.reads, "silver SCD2 did not follow the raw rename"
 assert "bronze_issue_changelog_v2" in rec.reads, "silver did not follow the curated rename"
 assert "slv_issue_current_v3" in rec.reads, "a silver fact did not follow the silver rename"
-assert "slv_sprints_v3" in rec.reads, "issue_sprint did not read the silver sprint view"
+assert "slv_field_mapping_v3" in rec.reads, "issue_change did not read the silver mapping"
 print("reads under all three renames:", len(set(rec.reads)), "distinct tables, none dangling")
 
 # --- the collisions the shared schema makes possible ----------------------

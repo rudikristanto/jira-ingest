@@ -25,10 +25,9 @@ about which is which:
 
 * "what did this issue look like on 3 March" - `silver_issue_scd2`. It carries
   every column, so you can reconstruct a whole row at a point in time.
-* "when exactly did the due date move, and who moved it" - `silver_issue_change`
-  and `silver_issue_status_history`, built from Jira's own changelog. They see
-  every transition, including the ones between our runs, but only for the fields
-  Jira records history for.
+* "when exactly did the due date move, and who moved it" - `silver_issue_change`,
+  built from Jira's own changelog. It sees every transition, including the ones
+  between our runs, but only for the fields Jira records history for.
 
 Deletes are the end of an interval, not a state. A tombstone carries no payload,
 so treating it as a version would publish a row where every business column is
