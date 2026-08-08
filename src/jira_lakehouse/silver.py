@@ -21,16 +21,19 @@ and both get identical column definitions.
 `CASE` over `project_key`, because which custom field backs `story_points`
 depends on the project - see `fieldmap.column_sql`.
 
-**`payload_fields`** is the catch-all: every *custom* field populated on the
-issue that no canonical name claimed, as a `MAP<STRING, STRING>` keyed on the
-field's display name and holding its JSON. It exists so that a field somebody
-has not got round to standardising is still reachable::
+**`payload`** is the escape hatch: bronze's verbatim Jira object, carried through
+unchanged. Everything the two groups above did not name is still reachable from
+it - the ADF `description`, `environment`, the attachment list, `workratio`, and
+the parts of a claimed custom field that a narrow `extract` did not read::
 
-    SELECT payload_fields['Acceptance Criteria'] FROM main.bronze.silver_issue_current;
+    SELECT payload:fields.description,
+           payload:fields.attachment[0].filename::string
+    FROM   main.bronze.silver_issue_current;
 
-Values are the field's JSON text - `{"value":"Payments"}` for an option, `12.0`
-for a number - except plain strings, which are unquoted. `parse_json()` anything
-you want to reach into.
+Every other silver dataset already carries `payload` - the dimension views pass
+bronze's through untouched - so the issue tables holding it too is what makes
+"there is always a way back to what Jira sent" true everywhere rather than almost
+everywhere.
 
 Why the ids stay STRING
 -----------------------
@@ -61,7 +64,6 @@ from .fieldmap import (
     read_sql,
     resolve,
     resolve_field_map_path,
-    unclaimed_custom_field_predicate,
 )
 
 # ---------------------------------------------------------------------------
@@ -208,10 +210,9 @@ SYSTEM_COLUMN_NAMES = tuple(name for name, _sql, _kind in SYSTEM_COLUMNS)
 #: extractor run that produced it.
 AUDIT_COLUMNS = ("_seq", "_row_seq", "_extracted_at", "_run_id")
 
-#: The catch-all map, which is never part of the SCD2 change hash - it is joined
-#: on *after* the distinct states have been worked out, so it cannot be an input
-#: to deciding what a distinct state is.
-PAYLOAD_FIELDS_COLUMN = "payload_fields"
+#: Bronze's verbatim Jira object, republished so nothing Jira sent is out of reach
+#: from silver. Never part of the SCD2 change hash - see `_resolve_tracked`.
+PAYLOAD_COLUMN = "payload"
 
 
 # ---------------------------------------------------------------------------
@@ -285,54 +286,14 @@ class SilverConfig:
         Two passes on purpose. A canonical column's `CASE` tests `project_key`,
         and SQL cannot reference an alias defined in the same `SELECT`, so the
         system columns have to land first. `payload` survives both passes because
-        `payload_field_map` still needs it; the caller drops it at the end.
+        it is published: it is the last column before the audit tail on both issue
+        tables, exactly as it is on `bronze.issues`.
         """
         system = [f"{sql} AS {name}" for name, sql, _kind in SYSTEM_COLUMNS]
         canonical = [f"{sql} AS {name}" for name, sql in self.canonical_columns]
         return source.selectExpr("issue_id", *system, "payload", *audit).selectExpr(
             "issue_id", *SYSTEM_COLUMN_NAMES, *canonical, "payload", *audit
         )
-
-    def payload_field_map(
-        self, standardised: Any, keys: tuple[str, ...], field_labels: Any
-    ) -> Any:
-        """The unclaimed custom fields, as one `MAP<STRING, STRING>` per row.
-
-        `from_json(..., 'map<string,string>')` over the JSON text of `fields` is
-        what keeps this to a single explode: every field arrives as its own JSON,
-        whatever shape it is, with no schema to drift. The alternative - a column
-        per custom field - is exactly the thousand-column table bronze refuses to
-        build.
-
-        Keys are unique by construction: a JSON object cannot repeat a key, and
-        `field_labels` is one row per field id, so `map_from_entries` cannot hit
-        a duplicate.
-        """
-        from pyspark.sql import functions as F  # noqa: PLC0415 - Spark only exists in the pipeline
-
-        exploded = standardised.selectExpr(
-            *keys,
-            "project_key",
-            "explode(from_json(CAST(try_variant_get(payload, '$.fields') AS STRING), "
-            "'map<string,string>')) AS (field_id, value_json)",
-        )
-        kept = exploded.where(
-            "value_json IS NOT NULL AND value_json <> 'null' AND value_json <> ''"
-        ).where(self.unclaimed_predicate)
-        return (
-            kept.join(field_labels, ["field_id"], "left")
-            .selectExpr(*keys, "coalesce(field_label, field_id) AS entry_name", "value_json")
-            .groupBy(*keys)
-            .agg(
-                F.map_from_entries(
-                    F.collect_list(F.struct("entry_name", "value_json"))
-                ).alias(PAYLOAD_FIELDS_COLUMN)
-            )
-        )
-
-    @property
-    def unclaimed_predicate(self) -> str:
-        return unclaimed_custom_field_predicate(self.resolution)
 
     # ------------------------------------------------------------------- scd2
 
@@ -412,11 +373,11 @@ def _resolve_tracked(
     """Turn `scd2.tracked_columns` into a concrete, validated column list.
 
     `*` means every standardised column - system and canonical - and deliberately
-    *not* `payload_fields`. Two reasons, one practical and one structural: a map
-    of every unmapped custom field changes constantly, so tracking it would make
-    almost every extraction a new version; and it is computed after the distinct
-    states are known, so it cannot be an input to working them out. Naming it
-    explicitly says so rather than silently doing nothing.
+    *not* `payload`. It holds every field Jira returned, including the rollups
+    (`aggregatetimespent`, `comment.total`) that move whenever a nearby issue
+    does, so hashing it would make almost every extraction a new version and turn
+    the SCD2 table back into a copy of `raw_issues`. Naming it explicitly says so
+    rather than silently doing nothing.
     """
     available = SYSTEM_COLUMN_NAMES + canonical_names
     if field_map.tracks_everything:
@@ -425,15 +386,16 @@ def _resolve_tracked(
     problems: list[MappingProblem] = []
     kept: list[str] = []
     for column in field_map.tracked_columns:
-        if column == PAYLOAD_FIELDS_COLUMN:
+        if column == PAYLOAD_COLUMN:
             problems.append(
                 MappingProblem(
                     SEVERITY_ERROR,
                     "untrackable_column",
                     f"`scd2.tracked_columns` names {column!r}, which cannot be tracked: "
-                    "it is derived after the distinct states have been identified, and "
-                    "it changes whenever any unmapped custom field changes. Track the "
-                    "canonical column you care about instead, or map the field.",
+                    "it holds every field Jira returned, including rollups that move "
+                    "whenever a nearby issue does, so every extraction would produce a "
+                    "new version. Track the standardised column you care about instead, "
+                    "or map the custom field to a canonical name.",
                 )
             )
             continue
@@ -495,26 +457,6 @@ def silver_config(spark: Any, module_file: str | None = None) -> SilverConfig:
     return _CACHE[key]
 
 
-def field_label_catalogue(issue_fields: Any) -> Any:
-    """`field_id -> display name`, disambiguated.
-
-    Jira does not enforce unique custom field names, and a site that has been
-    running for years usually has two or three "Team" fields left over from
-    different projects. Colliding names are qualified with the id, so a
-    `payload_fields` key always identifies exactly one field.
-    """
-    return issue_fields.selectExpr(
-        "field_id",
-        "field_name",
-        "count(*) OVER (PARTITION BY lower(field_name)) AS name_uses",
-    ).selectExpr(
-        "field_id",
-        "CASE WHEN field_name IS NULL OR field_name = '' THEN field_id "
-        "WHEN name_uses > 1 THEN concat(field_name, ' [', field_id, ']') "
-        "ELSE field_name END AS field_label",
-    )
-
-
 __all__ = [
     "AUDIT_COLUMNS",
     "CHANGE_CATEGORY_SQL",
@@ -525,7 +467,7 @@ __all__ = [
     "ISSUE_LINK",
     "ISSUE_SCD2",
     "ISSUE_WORKLOG",
-    "PAYLOAD_FIELDS_COLUMN",
+    "PAYLOAD_COLUMN",
     "PROBLEM_SCHEMA",
     "SILVER_FACTS",
     "SYSTEM_COLUMNS",
@@ -533,6 +475,5 @@ __all__ = [
     "SilverConfig",
     "build_config",
     "dimension_entities",
-    "field_label_catalogue",
     "silver_config",
 ]

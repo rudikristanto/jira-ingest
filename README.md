@@ -268,7 +268,7 @@ happened": aggregation and the definitions it needs are gold's job.
 
 | Table | Grain | |
 |---|---|---|
-| `silver_issue_current` | one row per issue | system fields + canonical custom fields + `payload_fields` |
+| `silver_issue_current` | one row per issue | system fields + canonical custom fields + bronze's verbatim `payload` |
 | `silver_issue_scd2` | one row per distinct tracked state | which columns count as a change is configurable, `*` for all |
 | `silver_issue_change` | one changelog item | classified, with dates and numbers parsed — status transitions, sprint moves and scope changes all live here |
 | `silver_issue_link` | one directed link | `relationship` reads as a sentence, with the issue as subject |

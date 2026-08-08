@@ -175,9 +175,10 @@ WHERE  is_custom AND field_name ILIKE '%acceptance%';
 
 Then `python tests/test_fieldmap.py`, deploy, and full-refresh
 `silver_issue_current` and `silver_issue_scd2`. Until you do, the field is
-already reachable — every unclaimed custom field lands in `payload_fields` keyed
-on its display name, and `check_name = 'unmapped_common_field'` in
-`silver_field_mapping_error` is the list of candidates worth promoting.
+already reachable — `silver_issue_current.payload:fields.customfield_10105` works
+today — and `check_name = 'unmapped_common_field'` in
+`silver_field_mapping_error` is the list of candidates worth promoting. Mapping it
+buys a stable name, a real type, and a column that survives a rename in Jira.
 
 The precedence rules and the supported `extract` forms are in
 [silver.md §2](silver.md). The one to know before you scope a rule to a project:

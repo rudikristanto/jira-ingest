@@ -166,32 +166,51 @@ Names are validated against the columns silver actually publishes, so a typo
 becomes a mapping-error row rather than a column that silently never triggers a
 version. Two behaviours worth knowing:
 
-- **`payload_fields` cannot be tracked.** It is computed *after* the distinct
-  states are worked out, so it cannot be an input to deciding what they are — and
-  it changes whenever any unmapped custom field does, which would make nearly
-  every extraction a new version. Naming it produces an explicit error row rather
-  than silently doing nothing.
+- **`payload` cannot be tracked.** It holds every field Jira returned, including
+  rollups like `aggregatetimespent` that move whenever a nearby issue does, so
+  hashing it would make nearly every extraction a new version and turn the SCD2
+  table back into a copy of `raw_issues`. Naming it produces an explicit error row
+  rather than silently doing nothing.
 - **A list where nothing resolves falls back to `*`.** Hashing an empty column
   list would collapse every issue to one row and look like it was working.
 
-### 2.4 What lands in `payload_fields`
+### 2.4 What `payload` is for
 
-Every **custom** field populated on the issue that no canonical name claimed, as
-`MAP<STRING, STRING>` keyed on the field's display name:
+Both issue tables carry bronze's verbatim Jira object as their last column before
+the audit tail, exactly as `bronze.issues` does. It is the escape hatch: anything
+the system columns and the canonical mapping did not name is still one VARIANT
+path away.
 
 ```sql
-SELECT payload_fields['Acceptance Criteria'],
-       parse_json(payload_fields['Approvers']):[0].displayName::string
+SELECT issue_key,
+       payload:fields.description,                        -- ADF, not prose
+       payload:fields.environment::string,
+       payload:fields.workratio::int,
+       payload:fields.attachment[0].filename::string,
+       payload:fields.customfield_10105::string           -- not mapped yet
 FROM   main.bronze.silver_issue_current;
 ```
 
-Values are the field's JSON — `{"value":"Payments"}` for an option, `12.0` for a
-number — except plain strings, which are unquoted. Field names are not unique in
-Jira, so colliding names are qualified: `Team [customfield_11101]`.
+Three things it reaches that nothing else in silver does:
 
-Only `customfield_*` is a candidate. System fields are either published as
-standardised columns or deliberately left in bronze's `payload`; sweeping them in
-would put every issue's ADF description into a map column.
+- **System fields with no standardised column** — `description`, `environment`,
+  `attachment`, `workratio`, `progress`, and the human-readable
+  `timetracking.originalEstimate` strings that respect the site's workday length.
+- **Custom fields nobody has standardised yet.** `check_name =
+  'unmapped_common_field'` in `silver_field_mapping_error` lists the best
+  candidates; until one is promoted, the raw path works.
+- **The parts of a *claimed* field a narrow `extract` did not read.** `severity`
+  publishes `$.value`, so the option's `id` — the thing that survives a rename in
+  Jira, and whose position in the field config is the real ordering — is only in
+  the payload.
+
+Mapping a field is still worth doing: a canonical column gets a stable name, a
+real type, and portability across environments. `payload` is what stops the
+absence of a mapping being a dead end.
+
+On `silver_issue_scd2` the payload is the one that *produced that version*, not
+the current one — which is what makes "reconstruct this issue as it stood on 3
+March" answerable for fields nobody standardised.
 
 ### 2.5 Nothing raises
 
@@ -252,7 +271,7 @@ ORDER  BY check_name;
 
 Both carry the same columns, from the same definitions in
 `jira_lakehouse.silver`: Jira's system fields, the canonical custom fields, and
-`payload_fields`.
+bronze's verbatim `payload` (§2.4).
 
 ### `silver_issue_current` — one row per issue id
 
@@ -273,6 +292,7 @@ survivors.
 | `state_observed_at` | the `updated` on the payload that produced this state |
 | `is_extrapolated_start` | see below |
 | `state_hash` | the digest that defined this state, for debugging |
+| `payload` | the verbatim Jira object *as of this version*, not the current one |
 
 Three things are worth being blunt about.
 
@@ -407,19 +427,21 @@ repeat. It is still a rename: the pipeline drops tables it no longer defines.
 
 ## 8. Cost
 
-Two things dominate, and both are recompute rather than incremental update:
-
-**`payload_fields`.** Exploding every issue's field map, joining the field
-catalogue and regrouping is a shuffle proportional to (issues × populated custom
-fields). It runs on `silver_issue_current` and again on `silver_issue_scd2`, where
-the row count is the number of distinct states rather than the number of issues.
+One thing dominates, and it is recompute rather than incremental update:
 
 **`silver_issue_scd2`.** A window over the whole of `raw_issues` — every payload
 ever landed, not just the current ones. It grows with ingestion history, not with
-the issue count.
+the issue count, and it stores one `payload` per distinct state, which puts it in
+the same size class as a deduplicated `raw_issues`.
 
-Both follow the same rule as bronze's `issue_field_values` and `issue_changelog`:
-fine at hundreds of thousands of issues, worth revisiting beyond that. See
+`silver_issue_current` is cheap by comparison: standardisation is two `selectExpr`
+passes with no join and no shuffle, so it costs about a scan of `bronze.issues`.
+Carrying `payload` costs storage, not compute — VARIANT is shredded columnar, so a
+query that touches no payload path does not read it.
+
+The SCD2 table follows the same rule as bronze's `issue_field_values` and
+`issue_changelog`: fine at hundreds of thousands of issues, worth revisiting
+beyond that. See
 [scaling.md](scaling.md). If SCD2 history is not needed at all, deleting
 `issue_scd2` from `10_issue_tables.py` removes the expensive half of the layer —
 and, per §7, removes the table from the schema on the next update.

@@ -11,7 +11,7 @@
 
 Both carry the same columns, from the same definitions in `jira_lakehouse.silver`:
 Jira's system fields, the canonical custom fields named in `conf/<env>.yml`, and
-`payload_fields` for every unclaimed custom field.
+bronze's verbatim `payload` for everything neither of those named.
 
 What the SCD2 table is, and is not
 ----------------------------------
@@ -59,7 +59,6 @@ silver_name = silver_namer(spark)  # noqa: F821
 CFG = S.silver_config(spark, globals().get("__file__"))  # noqa: F821
 
 ISSUES = table_name("issues")
-ISSUE_FIELDS = table_name("issue_fields")
 RAW_ISSUES = raw_name("issues")
 
 ISSUE_CURRENT = silver_name(S.ISSUE_CURRENT)
@@ -76,11 +75,6 @@ AUDIT = list(S.AUDIT_COLUMNS)
 BY_ARRIVAL = "PARTITION BY issue_id ORDER BY _seq, _row_seq"
 
 
-def _labels():
-    """`field_id -> display name` for the `payload_fields` keys."""
-    return S.field_label_catalogue(spark.read.table(ISSUE_FIELDS))  # noqa: F821
-
-
 # ---------------------------------------------------------------------------
 # Current snapshot
 # ---------------------------------------------------------------------------
@@ -90,9 +84,10 @@ def _labels():
     name=ISSUE_CURRENT,
     comment=(
         "One row per Jira issue: system fields, the canonical custom fields for this "
-        "environment, and payload_fields for every custom field the mapping does not "
-        "claim. Deleted issues are absent - this reads the bronze issues table, which "
-        "has already had tombstones applied."
+        "environment, and bronze's verbatim `payload` for everything else - the ADF "
+        "description, attachments, and any custom field the mapping does not claim. "
+        "Deleted issues are absent - this reads the bronze issues table, which has "
+        "already had tombstones applied."
     ),
     cluster_by=["project_key", "issue_id"],
 )
@@ -102,10 +97,8 @@ def issue_current():
     # Standardise from `payload` rather than from bronze's already-projected
     # columns, so this and the SCD2 build share one set of column definitions.
     source = spark.read.table(ISSUES).selectExpr("issue_id", "payload", *AUDIT)  # noqa: F821
-    standardised = CFG.standardise(source)
-    extras = CFG.payload_field_map(standardised, ("issue_id",), _labels())
-    return standardised.join(extras, ["issue_id"], "left").selectExpr(
-        "issue_id", *STANDARD, S.PAYLOAD_FIELDS_COLUMN, *AUDIT
+    return CFG.standardise(source).selectExpr(
+        "issue_id", *STANDARD, S.PAYLOAD_COLUMN, *AUDIT
     )
 
 
@@ -117,10 +110,11 @@ def issue_current():
 @dp.materialized_view(
     name=ISSUE_SCD2,
     comment=(
-        "One row per distinct tracked state per issue, with a validity interval. "
-        "Which columns count as a state change is `scd2.tracked_columns` in the "
-        "environment's mapping file; the default '*' tracks every standardised "
-        "column. State history is at extraction granularity - use "
+        "One row per distinct tracked state per issue, with a validity interval, and "
+        "the verbatim `payload` that produced that state. Which columns count as a "
+        "state change is `scd2.tracked_columns` in the environment's mapping file; "
+        "the default '*' tracks every standardised column, and never `payload`. "
+        "State history is at extraction granularity - use "
         f"{silver_name(S.ISSUE_CHANGE)} for exact transition times."
     ),
     cluster_by=["project_key", "issue_id"],
@@ -181,15 +175,11 @@ def issue_scd2():
         )
     )
 
-    extras = CFG.payload_field_map(intervals, ("issue_id", "version_number"), _labels())
-
     return (
         intervals.join(latest, ["issue_id"], "left")
-        .join(extras, ["issue_id", "version_number"], "left")
         .selectExpr(
             "issue_id",
             *STANDARD,
-            S.PAYLOAD_FIELDS_COLUMN,
             "version_number",
             "valid_from_at",
             "coalesce(next_valid_from_at, "
@@ -204,6 +194,9 @@ def issue_scd2():
             "  AND created_at < state_observed_at AS is_extrapolated_start",
             "state_observed_at",
             "state_hash",
+            # The payload *as of this state*, not the current one: the version
+            # this row describes is the one that payload produced.
+            S.PAYLOAD_COLUMN,
             *AUDIT,
         )
     )

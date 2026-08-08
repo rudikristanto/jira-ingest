@@ -941,35 +941,6 @@ def column_sql(resolution: Resolution, field: CanonicalField) -> str:
     return "CASE " + " ".join(branches) + f" ELSE {default} END"
 
 
-def unclaimed_custom_field_predicate(resolution: Resolution) -> str:
-    """Which custom fields are left over for `payload_fields`.
-
-    Everything the mapping claims is already a typed column, so repeating it in
-    the catch-all map would be two answers to the same question - and they would
-    disagree the moment somebody changed a canonical field's `extract`. Claimed
-    ids drop out here, per project, exactly as they were claimed.
-
-    Only `customfield_*` is ever a candidate. System fields are either published
-    as standardised columns or deliberately left in bronze's `payload`; sweeping
-    them in would put every issue's ADF description into a map column.
-    """
-    clauses = ["field_id LIKE 'customfield_%'"]
-    if resolution.claimed_site:
-        clauses.append(f"field_id NOT IN ({_in_list(sorted(resolution.claimed_site))})")
-
-    per_project: dict[str, list[str]] = defaultdict(list)
-    for project, field_id in sorted(resolution.claimed_project):
-        # A site-wide claim already excluded this id everywhere.
-        if field_id not in resolution.claimed_site:
-            per_project[project].append(field_id)
-    for project, field_ids in sorted(per_project.items()):
-        clauses.append(
-            f"NOT (project_key = {_sql_literal(project)} "
-            f"AND field_id IN ({_in_list(sorted(field_ids))}))"
-        )
-    return " AND ".join(clauses)
-
-
 #: `spark.createDataFrame` takes these as-is; every column after the first three
 #: is NULL when the canonical field has no site-wide rule.
 MappingRow = tuple[str | None, str | None, str | None, str | None, str | None, str | None]
@@ -1042,5 +1013,4 @@ __all__ = [
     "referenced_field_ids",
     "resolve",
     "resolve_field_map_path",
-    "unclaimed_custom_field_predicate",
 ]

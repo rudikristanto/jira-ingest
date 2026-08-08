@@ -169,24 +169,21 @@ everything else left as snapshots.
 
 ## When silver gets expensive
 
-Two datasets dominate, and both recompute rather than update incrementally.
+One dataset dominates, and it recomputes rather than updating incrementally.
 
-**`payload_fields`.** Exploding every issue's field map, joining the field
-catalogue and regrouping is a shuffle proportional to `issues ×
-populated_custom_fields` — the same order as `issue_field_values`, which is not a
-coincidence: it is the same data reached a different way. It runs on
-`silver_issue_current`, and again on `silver_issue_scd2` where the row count is
-distinct *states* rather than issues.
-
-The cheap fix is to claim more fields in `conf/<env>.yml`. A canonical column is
-a projection over the payload with no shuffle at all, so every field you promote
-out of `payload_fields` is work the explode no longer does — and
-`check_name = 'unmapped_common_field'` in `silver_field_mapping_error` is already
-a list of the best candidates, ranked by being present in every project.
+`silver_issue_current` is not it: standardisation is a two-pass `selectExpr` over
+the payload with no join and no shuffle, so it costs roughly a scan of
+`bronze.issues`. Carrying `payload` through adds storage, not compute — and since
+VARIANT is shredded columnar, a query that touches no payload path does not read
+it.
 
 **`silver_issue_scd2`.** A window over the whole of `raw_issues` — every payload
 ever landed, not just the current ones — so it grows with ingestion history
-rather than with the issue count. Three levers, in order:
+rather than with the issue count. It keeps `payload` too, one per distinct state,
+which makes the table about the size of a deduplicated `raw_issues`: that is the
+price of being able to reconstruct a whole issue as it stood on a given date,
+rather than only the columns somebody thought to standardise. Three levers, in
+order:
 
 1. **Narrow `scd2.tracked_columns`.** With the default `"*"` an aggregate rollup
    like `aggregate_time_spent_seconds` ticking on a busy parent creates a version

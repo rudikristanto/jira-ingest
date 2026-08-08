@@ -313,8 +313,8 @@ def field_mapping_error():
 
     # -- populated everywhere, mapped nowhere ------------------------------
     # The mapping exists to cover the custom fields every project uses. This is
-    # the list of candidates it has not covered yet: reachable today through
-    # payload_fields, worth promoting to a typed column.
+    # the list of candidates it has not covered yet: reachable today through the
+    # issue table's `payload`, worth promoting to a typed column.
     referenced = spark.createDataFrame(  # noqa: F821
         [(field_id,) for field_id in referenced_field_ids(CFG.resolution)],
         "field_id string",
@@ -344,9 +344,8 @@ def field_mapping_error():
             "field_id",
             "concat(field_id, ' (', coalesce(field_name, 'unnamed'), ') has values in all ',"
             " project_count, ' projects that hold issues, but no canonical name claims it. "
-            "It is reachable through payload_fields under the key ', "
-            "coalesce(field_name, field_id), ', and would become a typed column if you "
-            "added it to the mapping.') AS message",
+            "It is reachable today as payload:fields.', field_id, ', and would become a "
+            "typed column with a stable name if you added it to the mapping.') AS message",
         )
     )
 

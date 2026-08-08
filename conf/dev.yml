@@ -106,8 +106,8 @@ canonical_fields:
         field_id: customfield_11018
 
   # NOTE: customfield_11016 holds a T-shirt size in OPS, not story points.
-  # It is claimed here for OPS only, which keeps it out of payload_fields and
-  # prevents it being coerced to double under the story_points rule. Rule 2
+  # It is claimed here for OPS only, which stops it being coerced to double under
+  # the story_points rule and gives it a name that says what it holds. Rule 2
   # above: story_points is explicitly NULL in OPS, and says so in the mapping
   # table (`resolution = 'shadowed'`, `shadowed_by = 'tshirt_size'`).
   - name: tshirt_size

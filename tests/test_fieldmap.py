@@ -24,12 +24,12 @@ from jira_lakehouse.fieldmap import (
     SEVERITY_INFO,
     SEVERITY_WARNING,
     load_field_map,
+    referenced_field_ids,
     resolve,
     resolve_field_map_path,
-    unclaimed_custom_field_predicate,
 )
 from jira_lakehouse.silver import (
-    PAYLOAD_FIELDS_COLUMN,
+    PAYLOAD_COLUMN,
     SYSTEM_COLUMN_NAMES,
     build_config,
 )
@@ -251,31 +251,33 @@ print("extract grammar: 7 supported forms, 3 rejections, all still publishing a 
 
 
 # ===========================================================================
-# payload_fields: everything the mapping did not claim
+# Which field ids the mapping claims
 # ===========================================================================
 
-predicate = dev.unclaimed_predicate
-assert predicate.startswith("field_id LIKE 'customfield_%'"), (
-    "system fields would be swept into payload_fields"
-)
+# Drives the `unknown_field_id` and `unmapped_common_field` checks in
+# 00_field_map.py: an id the mapping never mentions is a candidate to standardise,
+# and an id it does mention had better exist on the site.
+referenced = referenced_field_ids(resolve(MAPS["dev"]))
 for claimed in ("customfield_11016", "customfield_11020", "customfield_11500"):
-    assert claimed in predicate, f"{claimed} is a canonical column and a map entry"
-# A project-scoped claim excludes the id only in that project...
-assert "project_key = 'IOS' AND field_id IN ('customfield_11230')" in predicate
-# ...and an id already claimed site-wide needs no per-project clause on top.
-assert "project_key = 'OPS'" not in predicate, "a redundant OPS clause was emitted"
-print("payload_fields excludes exactly what the mapping claims, per project")
+    assert claimed in referenced, f"{claimed} backs a canonical column"
+# Both halves of a claim count: the site-wide rule and the project override.
+assert "customfield_11230" in referenced, "the IOS/AND override id was not counted"
+assert referenced == sorted(set(referenced)), "referenced ids are sorted and unique"
+assert not any(f.startswith("customfield_9") for f in referenced), (
+    "an id no rule names was reported as claimed"
+)
+print("referenced field ids cover every site-wide and project-scoped claim")
 
 
 # ===========================================================================
 # scd2.tracked_columns
 # ===========================================================================
 
-# The default tracks every standardised column, and deliberately not the
-# catch-all map, which changes whenever any unmapped field does.
+# The default tracks every standardised column, and deliberately not the verbatim
+# payload, which moves whenever any field on the issue does.
 assert dev.field_map.tracks_everything
 assert set(dev.tracked_columns) == set(SYSTEM_COLUMN_NAMES) | set(dev.canonical_names)
-assert PAYLOAD_FIELDS_COLUMN not in dev.tracked_columns
+assert PAYLOAD_COLUMN not in dev.tracked_columns
 
 narrow = build_config(
     load_field_map(
@@ -283,7 +285,7 @@ narrow = build_config(
             """
 mapping_version: 1
 scd2:
-  tracked_columns: [status_name, story_points, payload_fields, not_a_column]
+  tracked_columns: [status_name, story_points, payload, not_a_column]
 canonical_fields:
   - name: story_points
     type: double
@@ -294,9 +296,9 @@ canonical_fields:
 )
 assert narrow.tracked_columns == ("status_name", "story_points")
 assert problems(narrow, "unknown_tracked_column")[0].canonical_name == "not_a_column"
-# payload_fields gets its own message: it is not a typo, it is impossible.
+# `payload` gets its own message: it is a real column, just not a trackable one.
 untrackable = problems(narrow, "untrackable_column")
-assert untrackable and "derived after" in untrackable[0].message
+assert untrackable and "every field Jira returned" in untrackable[0].message
 
 # A tracked list where nothing resolves falls back to everything. Hashing an
 # empty column list would collapse every issue to one SCD2 row and look correct.
@@ -429,7 +431,8 @@ else:
 for env in ENVIRONMENTS:
     again = build_config(load_field_map(os.path.join(CONF, f"{env}.yml"), env))
     assert again.canonical_columns == CONFIGS[env].canonical_columns
-    assert again.unclaimed_predicate == CONFIGS[env].unclaimed_predicate
     assert again.state_hash_sql == CONFIGS[env].state_hash_sql
-    assert unclaimed_custom_field_predicate(resolve(MAPS[env])) == again.unclaimed_predicate
+    assert referenced_field_ids(resolve(MAPS[env])) == referenced_field_ids(
+        resolve(again.field_map)
+    )
 print("path resolution and deterministic expressions OK")
