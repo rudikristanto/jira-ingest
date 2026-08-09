@@ -16,7 +16,9 @@ Two runtimes share this package, which is why it is laid out the way it is:
 ``pipelines/``
     Lakeflow declarative pipeline sources - bronze and silver. These are
     *executed* by the pipeline as notebooks, never imported, and are excluded
-    from the wheel. See `pipelines/README.md`.
+    from the wheel. Nothing but pipeline sources may live in there: the
+    pipelines API only accepts a bare trailing `**` in its `libraries.glob`, so
+    the glob cannot be narrowed to `.py`. See `docs/local-dev.md`.
 
 ``naming`` and ``specs``
     The contract both runtimes read. `naming` composes every table name;

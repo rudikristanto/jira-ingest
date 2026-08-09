@@ -22,10 +22,14 @@ resources:
         # second job to keep in step. A separate silver pipeline would isolate
         # failures better; it would also need its own trigger, and would run
         # against whatever bronze happened to have published last.
-        # `**/*.py` rather than `**`: the directory also holds a README, and the
-        # glob feeds the pipeline's source list rather than a file copy.
+        # A bare trailing `**` is the only pattern the pipelines API accepts: a
+        # single asterisk anywhere in the path is rejected outright, so `**/*.py`
+        # fails the update with INVALID_PARAMETER_VALUE. Everything under this
+        # directory is therefore a pipeline source - keep documentation and any
+        # other non-source file out of it (this one's notes are in
+        # docs/local-dev.md).
         - glob:
-            include: ../src/jira_lakehouse/pipelines/**/*.py
+            include: ../src/jira_lakehouse/pipelines/**
 
       # The extractor wheel is installed into the pipeline too - the
       # transformations import jira_lakehouse.specs so the entity list is defined

@@ -50,6 +50,30 @@ usually faster.
 
 ## The pipeline: run it in the workspace
 
+The eight files under `src/jira_lakehouse/pipelines/` are **not importable Python
+modules**, even though they sit inside the package. The pipeline runtime executes
+them as notebooks — `spark` is injected, there is no `__file__`, and the leading
+digits mean `import` could not reach them anyway. The numeric prefixes are reading
+order only; LDP derives the refresh order from the table reads themselves.
+
+Three consequences worth knowing before you edit anything in there:
+
+- **They are excluded from the wheel** (`pyproject.toml`,
+  `tool.setuptools.packages.find.exclude`). The pipeline reads them from the
+  workspace files a bundle deploy syncs. The wheel is installed into that same
+  environment, which is how these files import `jira_lakehouse.naming`,
+  `jira_lakehouse.specs` and `jira_lakehouse.silver.*` — that is what keeps the
+  entity registry and the naming rules defined in exactly one place.
+- **Keep non-source files out of that directory.** The pipelines API only accepts
+  a bare trailing `**` in a `libraries.glob` — a single asterisk anywhere in the
+  path is rejected with `INVALID_PARAMETER_VALUE`, so the glob cannot be narrowed
+  to `**/*.py`. Everything under `pipelines/` is a pipeline source, full stop.
+- **Anything worth unit-testing belongs in the wheel instead.** A module needing a
+  live `spark` at import time can only ever be exercised against a stub;
+  `jira_lakehouse.naming`, `silver/fieldmap.py` and `silver/schema.py` exist
+  precisely so the naming rules, the mapping precedence and the column
+  definitions do not.
+
 Declarative pipeline code cannot run locally. `spark` is injected, `dp` decorators
 are interpreted by the pipeline engine, and `parse_json`/`try_variant_get` are
 server-side. Iterate like this:

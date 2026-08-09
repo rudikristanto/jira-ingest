@@ -176,6 +176,13 @@ tests/                               pure-Python, no Databricks or Jira needed
 > unit-testing therefore belongs in the wheel rather than here — which is the
 > whole reason `naming.py`, `silver/fieldmap.py` and `silver/schema.py` exist as
 > importable modules.
+>
+> **Nothing but pipeline sources goes in that directory.** The pipelines API only
+> accepts a bare trailing `**` in a `libraries.glob` — a single asterisk anywhere
+> in the path is rejected with `INVALID_PARAMETER_VALUE`, so the glob cannot be
+> narrowed to `**/*.py` and every file under `pipelines/` is handed to the engine
+> as a source. Documentation for it lives in
+> [docs/local-dev.md](docs/local-dev.md).
 
 > **Files renamed, resource identifiers not.** The paths above are all
 > `jira_lakehouse` / `bronze`, but inside the YAML the bundle resource *keys* are

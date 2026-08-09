@@ -46,7 +46,7 @@ plain importable Python, which is what lets `tests/test_fieldmap.py` check the
 mapping precedence and the SQL grammar without Databricks.
 
 `resources/jira_lakehouse.pipeline.yml` globs
-`../src/jira_lakehouse/pipelines/**/*.py`, so both layers
+`../src/jira_lakehouse/pipelines/**`, so both layers
 build one graph. **That is the whole answer to "should silver run after bronze".**
 Silver reads bronze tables, the reads create dependency edges, and the engine
 refreshes `issues` before `silver_issue_current` before `silver_issue_change`.
