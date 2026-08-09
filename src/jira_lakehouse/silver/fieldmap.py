@@ -16,10 +16,10 @@ and says which Jira field id backs each one, for which projects. Silver publishe
 the canonical names, so every query downstream is written once and survives a
 promotion from UAT to production.
 
-Lives in the wheel rather than in `pipelines/` for the same reason `naming.py`
-does: the pipeline modules need a live `spark` at import time, this does not, so
-the precedence rules and the expression grammar are unit-testable without
-Databricks. See `tests/test_fieldmap.py`.
+Lives in the wheel rather than beside the pipeline sources for the same reason
+`jira_lakehouse.naming` does: those sources need a live `spark` at import time,
+this does not, so the precedence rules and the expression grammar are
+unit-testable without Databricks. See `tests/test_fieldmap.py`.
 
 The file
 --------
@@ -217,6 +217,24 @@ def is_supported_type(declared: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _walk_up_to_conf(module_file: str, environment: str) -> list[Path]:
+    """`conf/<env>.yml` in the nearest ancestor of `module_file` holding a `conf/`.
+
+    A search rather than a fixed `parents[n]`: the silver pipeline sources sit
+    four directories below the repository root, the tests import from a fifth,
+    and a hard-coded depth is one directory move away from resolving to nothing.
+    Which would be a quiet failure - "no mapping found" is precisely what this
+    fallback exists to prevent.
+    """
+    for parent in Path(module_file).resolve().parents:
+        if (parent / "conf").is_dir():
+            return [
+                parent / "conf" / f"{environment}.yml",
+                parent / "conf" / f"{environment}.yaml",
+            ]
+    return []
+
+
 def resolve_field_map_path(
     configured: str | None, environment: str, module_file: str | None = None
 ) -> Path:
@@ -226,7 +244,7 @@ def resolve_field_map_path(
     The bundle sets `jira.field_map_path` to `${workspace.file_path}/conf`, which
     is where a deploy syncs the repository. Off-platform - the stubbed pipeline
     tests, or anyone reading the mapping from a notebook - there is no such
-    setting, so we walk up from the calling module to the repository root.
+    setting, so we walk up from the calling module looking for a `conf/`.
 
     `module_file` is optional because that walk-up is not always available. A
     declarative pipeline loads its source files as notebooks, and a notebook has
@@ -243,8 +261,7 @@ def resolve_field_map_path(
         candidates += [given] if given.suffix in (".yml", ".yaml") else []
         candidates += [given / f"{environment}.yml", given / f"{environment}.yaml"]
     if module_file:
-        root = Path(module_file).resolve().parents[2]  # pipelines/silver/x.py -> repo root
-        candidates += [root / "conf" / f"{environment}.yml", root / "conf" / f"{environment}.yaml"]
+        candidates += _walk_up_to_conf(module_file, environment)
 
     for candidate in candidates:
         if candidate.is_file():

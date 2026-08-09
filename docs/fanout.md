@@ -8,7 +8,7 @@ declares that dependency declaratively, without writing any loop code.
 
 > **`fanout` means: "call this endpoint once for every row of the named entity."**
 
-The extractor (`extract_full.py`) walks `SPECS` top-to-bottom. Any spec that has
+The extractor (`extract/full.py`) walks `SPECS` top-to-bottom. Any spec that has
 `collect=True` keeps its rows in an in-memory context dictionary (`ctx`). When the
 extractor later encounters a spec with `fanout="<entity>"`, it looks up those rows
 and issues one HTTP request per row, stitching all results together.
@@ -204,7 +204,7 @@ identical to the cross-product version. `project_roles` is still published from
 
 Entities prefixed with `_` (e.g. `_groups`, `_project_roles`) are **never published** to a bronze
 table. They exist purely to drive a fanout and are silently dropped after use.
-The check is in `extract_full.py`:
+The check is in `extract/full.py`:
 
 ```python
 if spec.entity.startswith("_"):

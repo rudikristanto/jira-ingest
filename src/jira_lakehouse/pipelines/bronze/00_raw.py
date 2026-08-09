@@ -31,7 +31,7 @@ LANDING_ROOT = spark.conf.get("jira.landing_root")  # noqa: F821 - injected by t
 # issues and worklog landing tables reset with it. See docs/pipeline.md 5.5.
 raw_name = raw_namer(spark)  # noqa: F821
 
-# Envelope columns written by jira_lakehouse.landing.LandingWriter.
+# Envelope columns written by jira_lakehouse.extract.landing.LandingWriter.
 ENVELOPE = [
     "try_variant_get(rec, '$._entity', 'string')           AS _entity",
     "try_variant_get(rec, '$._op', 'string')               AS _op",

@@ -9,9 +9,10 @@
     the extractor ever landed - collapses consecutive payloads whose *tracked*
     columns are identical, and dates the survivors.
 
-Both carry the same columns, from the same definitions in `jira_lakehouse.silver`:
-Jira's system fields, the canonical custom fields named in `conf/<env>.yml`, and
-bronze's verbatim `payload` for everything neither of those named.
+Both carry the same columns, from the same definitions in
+`jira_lakehouse.silver.schema`: Jira's system fields, the canonical custom fields
+named in `conf/<env>.yml`, and bronze's verbatim `payload` for everything neither
+of those named.
 
 What the SCD2 table is, and is not
 ----------------------------------
@@ -46,8 +47,8 @@ leave a hole in front of every issue where "as of" queries return nothing.
 
 from pyspark import pipelines as dp
 
-from jira_lakehouse import silver as S
 from jira_lakehouse.naming import curated_namer, raw_namer, silver_namer
+from jira_lakehouse.silver import schema as S
 
 table_name = curated_namer(spark)  # noqa: F821
 raw_name = raw_namer(spark)  # noqa: F821

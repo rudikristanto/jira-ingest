@@ -19,7 +19,7 @@ import tempfile
 
 sys.path.insert(0, "src")
 
-from jira_lakehouse.fieldmap import (
+from jira_lakehouse.silver.fieldmap import (
     SEVERITY_ERROR,
     SEVERITY_INFO,
     SEVERITY_WARNING,
@@ -28,7 +28,7 @@ from jira_lakehouse.fieldmap import (
     resolve,
     resolve_field_map_path,
 )
-from jira_lakehouse.silver import (
+from jira_lakehouse.silver.schema import (
     PAYLOAD_COLUMN,
     SYSTEM_COLUMN_NAMES,
     build_config,
@@ -394,7 +394,8 @@ print("structural failures: bad entries are dropped and reported, an empty file 
 # Path resolution and determinism
 # ===========================================================================
 
-module = os.path.join(HERE, "..", "pipelines", "silver", "10_issue_tables.py")
+PIPELINES = os.path.join(HERE, "..", "src", "jira_lakehouse", "pipelines")
+module = os.path.join(PIPELINES, "silver", "10_issue_tables.py")
 # The pipeline passes the directory; the loader completes it with the environment.
 assert os.path.samefile(resolve_field_map_path(CONF, "dev", module), os.path.join(CONF, "dev.yml"))
 # Naming the file directly also works.

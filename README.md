@@ -70,7 +70,7 @@ semantics, and what is safe to prune.
                         │        ├─ latest-snapshot MVs ─► children│
                         │        └─ latest-run MVs ─► reference    │
                         │                  │                       │
-                        │  conf/<env>.yml  ▼   pipelines/silver/   │
+                        │  conf/<env>.yml  ▼   the silver layer    │
                         │   custom field ─► silver_issue_current   │
                         │   mapping        silver_issue_scd2       │
                         │                  + facts and dimensions  │
@@ -116,32 +116,36 @@ resources/
   jira_lakehouse.job.yml             hourly ingest job + daily reconcile job
   jira_lakehouse.pipeline.yml        serverless declarative pipeline
 
-src/jira_lakehouse/                  ← the wheel, used by jobs AND the pipeline
-  config.py                          job params + secret resolution
-  client.py                          HTTP: auth, throttle, retry, both paginations
-  landing.py                         NDJSON envelope + staged writes to the Volume
-  state.py                           watermark table, JQL timestamp rendering
-  specs.py                           declarative registry of the 22 reference tables
+src/jira_lakehouse/                  ← everything Python, one package
   naming.py                          {prefix}_<entity>_{suffix} table names
-  fieldmap.py                        conf/<env>.yml: loading, precedence, SQL grammar
-  silver.py                          the silver column vocabulary and change hash
-  extract_full.py                    walks that registry
-  extract_incremental.py             issues, children, changelog, worklogs
-  reconcile.py                       delete detection
-  main.py                            jira-extract / jira-reconcile entrypoints
+  specs.py                           declarative registry of the 22 reference tables
 
-pipelines/bronze/                    ← the declarative pipeline, layer 1
-  00_raw.py                          Auto Loader → raw_* streaming tables
-  10_issues.py                       AUTO CDC SCD1 → bronze.issues
-  20_issue_children.py               comments, links, watchers, field values,
+  extract/                           ← the wheel's job side: Jira → the Volume
+    cli.py                           jira-extract / jira-reconcile entrypoints
+    settings.py                      job params + secret resolution
+    client.py                        HTTP: auth, throttle, retry, both paginations
+    landing.py                       NDJSON envelope + staged writes to the Volume
+    state.py                         watermark table, JQL timestamp rendering
+    incremental.py                   issues, children, changelog, worklogs
+    full.py                          walks the reference registry
+    reconcile.py                     delete detection
+
+  silver/                            ← the silver vocabulary, importable, no spark
+    fieldmap.py                      conf/<env>.yml: loading, precedence, SQL grammar
+    schema.py                        the silver column set and the SCD2 change hash
+
+  pipelines/bronze/                  ← the declarative pipeline, layer 1
+    00_raw.py                        Auto Loader → raw_* streaming tables
+    10_issues.py                     AUTO CDC SCD1 → bronze.issues
+    20_issue_children.py             comments, links, watchers, field values,
                                      changelog, worklogs
-  30_reference.py                    the 22 lookup tables
+    30_reference.py                  the 22 lookup tables
 
-pipelines/silver/                    ← the same pipeline, layer 2
-  00_field_map.py                    resolved mapping + mapping-error tables
-  10_issue_tables.py                 issue_current (snapshot) + issue_scd2 (history)
-  20_issue_facts.py                  changes, links, worklogs
-  30_dimensions.py                   22 dimension views + a de-fanned sprint view
+  pipelines/silver/                  ← the same pipeline, layer 2
+    00_field_map.py                  resolved mapping + mapping-error tables
+    10_issue_tables.py               issue_current (snapshot) + issue_scd2 (history)
+    20_issue_facts.py                changes, links, worklogs
+    30_dimensions.py                 22 dimension views + a de-fanned sprint view
 
 docs/
   pipeline.md                        how the declarative pipeline works, in depth
@@ -156,8 +160,22 @@ tests/                               pure-Python, no Databricks or Jira needed
   test_registry_and_landing.py       reference coverage, timezones, envelope
   test_reference_projection.py       reference projections, stamps, key types
   test_fieldmap.py                   mapping precedence, extract grammar, conf files
-  test_table_naming.py               prefix/suffix across all nine pipeline modules
+  test_table_naming.py               prefix/suffix across all eight pipeline modules
 ```
+
+> **`pipelines/` is in the package but not in the wheel.** Those eight files are
+> *executed* by the pipeline runtime as notebooks — `spark` is injected, there is
+> no `__file__`, and the leading digits mean `import` could not reach them anyway.
+> They live under `src/jira_lakehouse/` so all the Python is in one place, and
+> `pyproject.toml` excludes them from the wheel so site-packages never holds a
+> second, stale copy; `resources/jira_lakehouse.pipeline.yml` points the pipeline
+> at the workspace files a deploy syncs. The wheel is installed into that same
+> pipeline environment, which is how these files import `jira_lakehouse.naming`,
+> `jira_lakehouse.specs` and `jira_lakehouse.silver.*` and keep the entity
+> registry and the naming rules defined exactly once. Anything worth
+> unit-testing therefore belongs in the wheel rather than here — which is the
+> whole reason `naming.py`, `silver/fieldmap.py` and `silver/schema.py` exist as
+> importable modules.
 
 > **Files renamed, resource identifiers not.** The paths above are all
 > `jira_lakehouse` / `bronze`, but inside the YAML the bundle resource *keys* are

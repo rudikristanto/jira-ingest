@@ -24,13 +24,13 @@ The reference block is a fixed cost paid every hour. The daily sweep is
 **1. Stop refreshing reference data hourly.** It is the biggest fixed cost and it
 changes daily at most. Add `--full-refresh-reference=false` to the hourly job's
 parameters and create a third job that runs `jira-extract` with
-`--full-refresh-reference=true` once a day. (`extract_incremental` and
-`extract_full` are already independent.)
+`--full-refresh-reference=true` once a day. (`extract/incremental.py` and
+`extract/full.py` are already independent.)
 
 **2. Drop watchers.** One request per watched issue is the worst ratio in the whole
 extractor and watchers are rarely analysed. Remove `issue_watchers` from `CHILDREN`
 in `20_issue_children.py` and the `_emit_watchers(...)` call in
-`extract_incremental._emit_issue`.
+`extract/incremental.py`'s `_emit_issue`.
 
 **3. Trim the fields you request.** `*all` is convenient and expensive. If you know
 which custom fields matter, replace `ISSUE_FIELDS` with an explicit list — payload

@@ -16,13 +16,13 @@ from datetime import UTC, datetime, timedelta
 
 sys.path.insert(0, "src")
 
-from jira_lakehouse.config import Settings
-from jira_lakehouse.extract_incremental import (
+from jira_lakehouse.extract.incremental import (
     DEFAULT_BACKFILL_FROM,
     IncrementalExtractor,
     plan_windows,
 )
-from jira_lakehouse.landing import LandingWriter
+from jira_lakehouse.extract.landing import LandingWriter
+from jira_lakehouse.extract.settings import Settings
 
 # --------------------------------------------------------------------------
 # 1. plan_windows

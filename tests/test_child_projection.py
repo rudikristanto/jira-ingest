@@ -18,7 +18,8 @@ import sys
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MODULE = os.path.join(HERE, "..", "pipelines", "bronze", "20_issue_children.py")
+PIPELINES = os.path.join(HERE, "..", "src", "jira_lakehouse", "pipelines")
+MODULE = os.path.join(PIPELINES, "bronze", "20_issue_children.py")
 
 
 def _install_stubs() -> None:

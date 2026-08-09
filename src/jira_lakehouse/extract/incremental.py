@@ -40,8 +40,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .client import JiraClient
-from .config import Settings
 from .landing import LandingWriter
+from .settings import Settings
 from .state import SyncState, floor_to_minute, jql_timestamp, window_start
 
 log = logging.getLogger(__name__)

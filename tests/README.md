@@ -30,4 +30,11 @@ cannot silently regress normal incremental runs.
 delete a whole project when a permission scheme changes. Test 1 is exactly that
 scenario and asserts zero tombstones; the rest cover the per-project ratio guard,
 quarantine across runs, cross-project moves, and a failed sweep. Run it after any
-change to `reconcile.py`.
+change to `jira_lakehouse/extract/reconcile.py`.
+
+`test_table_naming.py`, `test_reference_projection.py` and
+`test_child_projection.py` are the three that reach into
+`src/jira_lakehouse/pipelines/`. They stub `spark` and `pyspark.pipelines` and
+execute those sources for real, which is the only way to exercise a file the
+pipeline runtime loads as a notebook. If you move or rename a pipeline source,
+these are what will tell you.

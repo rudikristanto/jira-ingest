@@ -30,11 +30,11 @@ from jira_lakehouse.naming import (
     SILVER_SUFFIX_KEY,
     compose,
 )
-from jira_lakehouse.silver import SILVER_FACTS, dimension_entities
+from jira_lakehouse.silver.schema import SILVER_FACTS, dimension_entities
 from jira_lakehouse.specs import ALL_ENTITIES, FULL_REFRESH_ENTITIES
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PIPELINES = os.path.join(HERE, "..", "pipelines")
+PIPELINES = os.path.join(HERE, "..", "src", "jira_lakehouse", "pipelines")
 LAYER_DIRS = ("bronze", "silver")
 
 CHILDREN = [

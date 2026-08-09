@@ -1,3 +1,28 @@
-"""Jira Cloud -> Databricks bronze ingestion (REST API, not Lakeflow Connect)."""
+"""Jira Cloud -> Databricks ingestion (REST API, not Lakeflow Connect).
+
+Two runtimes share this package, which is why it is laid out the way it is:
+
+``extract/``
+    The wheel's job side. Pulls Jira over REST and lands gzipped NDJSON in a
+    Unity Catalog Volume. Plain Python - no Spark at import time except in
+    `state`, which owns the watermark table. `extract.cli` holds the
+    `jira-extract` / `jira-reconcile` entry points.
+
+``silver/``
+    The silver layer's vocabulary: `conf/<env>.yml` parsing and precedence
+    (`silver.fieldmap`) and the standardised column set (`silver.schema`).
+    Importable without a `spark`, which is what makes it unit-testable.
+
+``pipelines/``
+    Lakeflow declarative pipeline sources - bronze and silver. These are
+    *executed* by the pipeline as notebooks, never imported, and are excluded
+    from the wheel. See `pipelines/README.md`.
+
+``naming`` and ``specs``
+    The contract both runtimes read. `naming` composes every table name;
+    `specs` is the registry of Jira entities the extractor pulls and the
+    pipeline publishes. They sit at the top level because neither side owns
+    them - a change to either moves the extractor and the pipeline together.
+"""
 
 __version__ = "1.0.0"

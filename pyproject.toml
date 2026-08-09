@@ -23,10 +23,10 @@ dev = [
 [project.scripts]
 # Both spellings are registered so python_wheel_task.entry_point works whichever
 # convention you reach for.
-jira-extract = "jira_lakehouse.main:extract"
-jira-reconcile = "jira_lakehouse.main:reconcile"
-jira_extract = "jira_lakehouse.main:extract"
-jira_reconcile = "jira_lakehouse.main:reconcile"
+jira-extract = "jira_lakehouse.extract.cli:extract"
+jira-reconcile = "jira_lakehouse.extract.cli:reconcile"
+jira_extract = "jira_lakehouse.extract.cli:extract"
+jira_reconcile = "jira_lakehouse.extract.cli:reconcile"
 
 [build-system]
 requires = ["setuptools>=70", "wheel"]
@@ -34,6 +34,13 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+# The Lakeflow pipeline sources live under the package for one-place-for-the-code
+# reasons, but they are not importable modules: the pipeline executes them as
+# notebooks, reading them from the workspace files a bundle deploy syncs (see
+# resources/jira_lakehouse.pipeline.yml). Shipping them in the wheel as well
+# would put a second, stale copy in site-packages. Excluded explicitly rather
+# than by the absent __init__.py, so setuptools does not warn about it either.
+exclude = ["jira_lakehouse.pipelines*"]
 
 [tool.ruff]
 line-length = 100

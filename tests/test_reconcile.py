@@ -16,10 +16,10 @@ from datetime import UTC, datetime
 
 sys.path.insert(0, "src")
 
-from jira_lakehouse import config as config_mod
-from jira_lakehouse.config import Settings
-from jira_lakehouse.landing import LandingWriter
-from jira_lakehouse.reconcile import reconcile_deletes
+from jira_lakehouse.extract import settings as settings_mod
+from jira_lakehouse.extract.landing import LandingWriter
+from jira_lakehouse.extract.reconcile import reconcile_deletes
+from jira_lakehouse.extract.settings import Settings
 
 # --------------------------------------------------------------------------
 # Fakes
@@ -48,7 +48,7 @@ class FakeClient:
         key = jql.split('"')[1]
         self.sweeps.append(key)
         if key in self.fail_sweep_for:
-            from jira_lakehouse.client import JiraError
+            from jira_lakehouse.extract.client import JiraError
 
             raise JiraError(500, path, "boom")
         for iid in sorted(self.issues.get(key, set())):
@@ -390,12 +390,12 @@ print("   PASS - 'could not look' is no longer reported as 'nothing to delete'\n
 
 # build_settings reads the API token from a Databricks secret scope, which does
 # not exist off-platform. Everything else about it is pure argument parsing.
-config_mod._secret = lambda scope, key: "not-a-real-token"
+settings_mod._secret = lambda scope, key: "not-a-real-token"
 ARGV = ["--site-url=https://acme.atlassian.net", "--secret-scope=s", "--catalog=main"]
 
-assert config_mod.build_settings(ARGV).issues_table == "main.bronze.issues"
+assert settings_mod.build_settings(ARGV).issues_table == "main.bronze.issues"
 assert (
-    config_mod.build_settings(
+    settings_mod.build_settings(
         [*ARGV, "--bronze-table-prefix=bronze", "--bronze-table-suffix=v2"]
     ).issues_table
     == "main.bronze.bronze_issues_v2"

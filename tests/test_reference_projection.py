@@ -19,7 +19,8 @@ sys.path.insert(0, "src")
 from jira_lakehouse.specs import SPECS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MODULE = os.path.join(HERE, "..", "pipelines", "bronze", "30_reference.py")
+PIPELINES = os.path.join(HERE, "..", "src", "jira_lakehouse", "pipelines")
+MODULE = os.path.join(PIPELINES, "bronze", "30_reference.py")
 
 PUBLISHED = [s.entity for s in SPECS if not s.entity.startswith("_")]
 

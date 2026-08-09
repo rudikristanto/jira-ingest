@@ -1,13 +1,15 @@
 # How the transformation pipeline works
 
-Everything under `pipelines/bronze/`. This is the half of the system that
-turns files in a Volume into the tables people query. It never talks to Jira.
+Everything under `src/jira_lakehouse/pipelines/bronze/`. This is the half of the
+system that turns files in a Volume into the tables people query. It never talks
+to Jira.
 
 If you only read one thing: there are **three curated table patterns**, and which
 one an entity uses is decided entirely by *how Jira tells us that something was
 deleted*. That single question explains every other design choice here.
 
-> The same pipeline also builds the silver layer, from `pipelines/silver/`. It is
+> The same pipeline also builds the silver layer, from the sibling
+> `pipelines/silver/` directory. It is
 > a separate concern with its own document — [silver.md](silver.md) — and the only
 > thing you need from here is that silver reads bronze tables, so the engine
 > derives the ordering per table and refreshes bronze first. Everything below is
@@ -17,7 +19,7 @@ deleted*. That single question explains every other design choice here.
 
 ## 1. What the pipeline is and is not responsible for
 
-| | Extractor (`src/jira_lakehouse/`) | Pipeline (`pipelines/bronze/`) |
+| | Extractor (`jira_lakehouse.extract`) | Pipeline (`jira_lakehouse/pipelines/bronze/`) |
 |---|---|---|
 | Talks to Jira | yes | never |
 | Holds a watermark | yes (`jira_sync_state`) | no |
@@ -520,7 +522,7 @@ RAW_ISSUES = raw_name("issues")              # -> landing_issues_hist
 CURRENT    = silver_name("issue_current")    # -> slv_issue_current_v3
 ```
 
-`tests/test_table_naming.py` executes all nine transformation modules against a
+`tests/test_table_naming.py` executes all eight transformation modules against a
 stubbed `spark`, *calls every flow body* (module-level execution alone never
 reaches the reads), and across nine configurations asserts that each knob moves
 only its own layer, that the defaults still produce today's names, that
@@ -699,7 +701,7 @@ deploy, full-refresh `issues`. It rebuilds from `raw_issues`; no Jira calls.
 `30_reference.py` both iterate the registry, so the raw streaming table and the
 curated MV appear on the next deploy.
 
-**Add a per-issue child** — emit it in `extract_incremental._emit_issue`, then add
+**Add a per-issue child** — emit it in `extract/incremental.py`'s `_emit_issue`, then add
 a `CHILDREN` entry in `20_issue_children.py`. It inherits snapshot child deletes
 and cascade deletes automatically.
 

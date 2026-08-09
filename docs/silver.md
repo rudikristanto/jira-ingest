@@ -1,6 +1,7 @@
 # The silver layer
 
-Everything under `pipelines/silver/`. Bronze answers *what did Jira say*; silver
+Everything under `src/jira_lakehouse/pipelines/silver/`, plus the vocabulary it
+imports from `jira_lakehouse.silver`. Bronze answers *what did Jira say*; silver
 answers *what does the business mean*. It never talks to Jira either — it reads
 bronze and nothing else.
 
@@ -31,12 +32,21 @@ to own, and they belong in gold, in one place, where they can be argued with. Se
 Same Lakeflow pipeline as bronze, second folder:
 
 ```
-pipelines/
-  bronze/   00_raw  10_issues  20_issue_children  30_reference
-  silver/   00_field_map  10_issue_tables  20_issue_facts  30_dimensions
+src/jira_lakehouse/
+  silver/               fieldmap  schema        ← imported from the wheel
+  pipelines/
+    bronze/   00_raw  10_issues  20_issue_children  30_reference
+    silver/   00_field_map  10_issue_tables  20_issue_facts  30_dimensions
 ```
 
-`resources/jira_lakehouse.pipeline.yml` globs `../pipelines/**`, so both layers
+The split matters when you go looking for something. The four files under
+`pipelines/silver/` decide *what to publish* and need a live `spark`; the two
+modules under `jira_lakehouse/silver/` decide *what the columns are* and are
+plain importable Python, which is what lets `tests/test_fieldmap.py` check the
+mapping precedence and the SQL grammar without Databricks.
+
+`resources/jira_lakehouse.pipeline.yml` globs
+`../src/jira_lakehouse/pipelines/**/*.py`, so both layers
 build one graph. **That is the whole answer to "should silver run after bronze".**
 Silver reads bronze tables, the reads create dependency edges, and the engine
 refreshes `issues` before `silver_issue_current` before `silver_issue_change`.
@@ -270,7 +280,7 @@ ORDER  BY check_name;
 ## 4. The two issue tables
 
 Both carry the same columns, from the same definitions in
-`jira_lakehouse.silver`: Jira's system fields, the canonical custom fields, and
+`jira_lakehouse.silver.schema`: Jira's system fields, the canonical custom fields, and
 bronze's verbatim `payload` (§2.4).
 
 ### `silver_issue_current` — one row per issue id

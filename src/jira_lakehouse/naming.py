@@ -1,7 +1,9 @@
 """Table-name composition: `{prefix}_<entity>_{suffix}`.
 
-Lives in the wheel rather than in `pipelines/` so it can be unit-tested: the
-pipeline modules need a live `spark` at import time, this does not.
+An importable module rather than a helper beside the pipeline sources, so it can
+be unit-tested: those sources need a live `spark` at import time, this does not.
+The extractor reads the curated pair too - `reconcile` has to find the issues
+table the pipeline publishes - so this is shared ground either way.
 
 Three independent namespaces
 ----------------------------

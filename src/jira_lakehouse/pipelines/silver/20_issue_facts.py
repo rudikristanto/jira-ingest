@@ -31,8 +31,8 @@ correctly whether it is `customfield_11020` or `customfield_10560`.
 
 from pyspark import pipelines as dp
 
-from jira_lakehouse import silver as S
 from jira_lakehouse.naming import curated_namer, silver_namer
+from jira_lakehouse.silver import schema as S
 
 table_name = curated_namer(spark)  # noqa: F821
 silver_name = silver_namer(spark)  # noqa: F821

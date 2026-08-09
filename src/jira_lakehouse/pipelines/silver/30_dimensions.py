@@ -6,8 +6,8 @@ to reach across layers to name a status or a project lead, and so that a future
 gold model has one place to point at.
 
 They are deliberately thin. Bronze already gives each of these 22 entities its own
-projection (`pipelines/bronze/30_reference.py`), so re-projecting here would be a
-second copy of the same decisions, drifting from the first. `payload` and the
+projection (`../bronze/30_reference.py`), so re-projecting here would be a second
+copy of the same decisions, drifting from the first. `payload` and the
 extraction stamps come through too: silver is not where audit columns get dropped,
 and a NULL column is much easier to explain when the payload it came from is one
 join away.
@@ -27,8 +27,8 @@ liberty - see below.
 from pyspark import pipelines as dp
 from pyspark.sql import functions as F
 
-from jira_lakehouse import silver as S
 from jira_lakehouse.naming import curated_namer, silver_namer
+from jira_lakehouse.silver import schema as S
 
 table_name = curated_namer(spark)  # noqa: F821
 silver_name = silver_namer(spark)  # noqa: F821
@@ -50,8 +50,8 @@ def define_dimension(entity: str) -> None:
         name=silver_name(entity),
         comment=(
             f"Silver dimension over bronze `{entity}`: same grain, same columns. "
-            "Thin by design - the projection lives in pipelines/bronze/30_reference.py "
-            "so there is only one copy of it."
+            "Thin by design - the projection lives in the bronze layer's "
+            "30_reference.py so there is only one copy of it."
         ),
     )
     def _dimension(source: str = entity):

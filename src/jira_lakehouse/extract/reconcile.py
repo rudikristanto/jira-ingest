@@ -57,8 +57,8 @@ import logging
 from datetime import UTC, datetime
 
 from .client import JiraClient, JiraError
-from .config import Settings
 from .landing import LandingWriter
+from .settings import Settings
 from .state import SyncState
 
 log = logging.getLogger(__name__)

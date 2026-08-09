@@ -5,9 +5,9 @@ mean" - one column set, the same in every environment, with the per-site custom
 field numbers resolved out of the way by `conf/<env>.yml` (see `fieldmap.py`).
 
 Everything here is either a string of SQL or a small DataFrame recipe, and the
-whole module is importable without a `spark` - the same reason `naming.py` lives
-in the wheel. The pipeline modules in `pipelines/silver/` are thin: they decide
-what to publish, this decides what the columns are.
+whole module is importable without a `spark` - the same reason `jira_lakehouse
+.naming` lives in the wheel. The pipeline sources in `..pipelines.silver` are
+thin: they decide what to publish, this decides what the columns are.
 
 Three column groups
 -------------------
@@ -53,6 +53,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..specs import FULL_REFRESH_ENTITIES
 from .fieldmap import (
     SEVERITY_ERROR,
     SEVERITY_WARNING,
@@ -106,8 +107,6 @@ def dimension_entities() -> tuple[str, ...]:
     `FullSpec` gains a silver dimension on the next deploy exactly as it gains a
     bronze table - one dict entry, still.
     """
-    from .specs import FULL_REFRESH_ENTITIES  # noqa: PLC0415 - avoids an import cycle
-
     return FULL_REFRESH_ENTITIES
 
 

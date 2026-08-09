@@ -12,9 +12,9 @@ import logging
 from collections import Counter
 from typing import Any
 
+from ..specs import SPECS, FullSpec
 from .client import JiraClient, JiraError
 from .landing import LandingWriter
-from .specs import SPECS, FullSpec
 
 log = logging.getLogger(__name__)
 

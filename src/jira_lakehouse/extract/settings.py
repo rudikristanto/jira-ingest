@@ -11,7 +11,7 @@ import argparse
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from .naming import compose
+from ..naming import compose
 
 
 def _secret(scope: str, key: str) -> str:

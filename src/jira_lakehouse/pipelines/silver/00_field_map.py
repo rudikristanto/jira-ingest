@@ -25,13 +25,13 @@ list of what broke - not a pipeline that refused to start and explained nothing.
 
 from pyspark import pipelines as dp
 
-from jira_lakehouse import silver as S
-from jira_lakehouse.fieldmap import (
+from jira_lakehouse.naming import curated_namer, silver_namer
+from jira_lakehouse.silver import schema as S
+from jira_lakehouse.silver.fieldmap import (
     mapping_catalogue_rows,
     mapping_override_rows,
     referenced_field_ids,
 )
-from jira_lakehouse.naming import curated_namer, silver_namer
 
 table_name = curated_namer(spark)  # noqa: F821 - bronze, which silver reads
 silver_name = silver_namer(spark)  # noqa: F821 - what this module publishes
@@ -44,6 +44,8 @@ ISSUE_FIELD_VALUES = table_name("issue_field_values")
 ISSUE_FIELDS = table_name("issue_fields")
 PROJECTS = table_name("projects")
 
+# `S.FIELD_MAPPING` is the entity name; `FIELD_MAPPING` is what it is called in
+# this deployment. The `S.` prefix is what keeps the two apart in these modules.
 FIELD_MAPPING = silver_name(S.FIELD_MAPPING)
 
 CATALOGUE_SCHEMA = (

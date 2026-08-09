@@ -1,4 +1,9 @@
-"""Entrypoints referenced by resources/*.job.yml as python_wheel_task."""
+"""Entrypoints referenced by resources/*.job.yml as python_wheel_task.
+
+Registered as `jira-extract` and `jira-reconcile` in pyproject.toml, both
+spellings each, so `python_wheel_task.entry_point` works whichever convention
+the job definition reaches for.
+"""
 
 from __future__ import annotations
 
@@ -6,12 +11,14 @@ import logging
 import sys
 
 from .client import JiraClient
-from .config import build_settings
-from .extract_full import extract_full
-from .extract_incremental import extract_incremental
+from .full import extract_full
+from .incremental import extract_incremental
 from .landing import LandingWriter
 from .reconcile import reconcile_deletes
+from .settings import build_settings
 from .state import SyncState
+
+log = logging.getLogger(__name__)
 
 
 def _setup_logging() -> None:
@@ -27,7 +34,6 @@ def _setup_logging() -> None:
 def extract(argv: list[str] | None = None) -> None:
     """Hourly task: incremental issue family + full refresh of reference data."""
     _setup_logging()
-    log = logging.getLogger("jira_lakehouse.extract")
 
     cfg = build_settings(argv)
     client = JiraClient(
@@ -51,7 +57,6 @@ def extract(argv: list[str] | None = None) -> None:
 def reconcile(argv: list[str] | None = None) -> None:
     """Daily task: find and tombstone deleted issues."""
     _setup_logging()
-    log = logging.getLogger("jira_lakehouse.reconcile")
 
     cfg = build_settings(argv)
     client = JiraClient(

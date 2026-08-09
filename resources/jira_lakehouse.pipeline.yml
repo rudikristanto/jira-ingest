@@ -8,9 +8,12 @@ resources:
       channel: CURRENT
       continuous: false
 
-      # root_path makes the folder importable, so transformations can share
-      # helper modules if you add any.
-      root_path: ../pipelines
+      # The sources sit under the package, next to the code they import, but they
+      # are excluded from the wheel - the pipeline reads them from the workspace
+      # files instead. root_path points at that directory and nothing above it:
+      # it goes on sys.path, and pointing it at `../src` would shadow the
+      # installed `jira_lakehouse` with the source tree.
+      root_path: ../src/jira_lakehouse/pipelines
       libraries:
         # Bronze and silver in one graph. Silver reads bronze tables, so the
         # engine derives the ordering per table from the reads themselves -
@@ -19,8 +22,10 @@ resources:
         # second job to keep in step. A separate silver pipeline would isolate
         # failures better; it would also need its own trigger, and would run
         # against whatever bronze happened to have published last.
+        # `**/*.py` rather than `**`: the directory also holds a README, and the
+        # glob feeds the pipeline's source list rather than a file copy.
         - glob:
-            include: ../pipelines/**
+            include: ../src/jira_lakehouse/pipelines/**/*.py
 
       # The extractor wheel is installed into the pipeline too - the
       # transformations import jira_lakehouse.specs so the entity list is defined

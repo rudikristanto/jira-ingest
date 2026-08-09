@@ -5,8 +5,8 @@ in two different ways. Knowing which is which saves a lot of confused deploys.
 
 ## The extractor: run it locally
 
-`client.py`, `landing.py`, `specs.py` and `state.py` have no Spark dependency
-except `SyncState`, so most of the extractor runs on your laptop.
+Everything under `jira_lakehouse.extract` has no Spark dependency except
+`state.SyncState`, so most of the extractor runs on your laptop.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
@@ -19,13 +19,13 @@ python tests/test_registry_and_landing.py    # registry + envelope
 ```
 
 To hit your real Jira site but write to a local directory instead of a Volume,
-drive the pieces directly rather than going through `main.extract` (which expects
-Databricks secrets and a Spark session):
+drive the pieces directly rather than going through `extract.cli.extract` (which
+expects Databricks secrets and a Spark session):
 
 ```python
-from jira_lakehouse.client import JiraClient
-from jira_lakehouse.landing import LandingWriter
-from jira_lakehouse.extract_full import extract_full
+from jira_lakehouse.extract.client import JiraClient
+from jira_lakehouse.extract.landing import LandingWriter
+from jira_lakehouse.extract.full import extract_full
 
 client = JiraClient("https://acme.atlassian.net", "svc@example.com", "ATATT...",
                     requests_per_second=2)          # be gentle against prod Jira
@@ -87,7 +87,7 @@ Get the expression right in a SQL editor, then paste it into the projection.
 
 ```bash
 rm -rf build dist src/*.egg-info          # see below before you skip this
-ruff check src tests pipelines
+ruff check src tests                      # the pipeline sources live under src/ too
 python tests/test_client.py && python tests/test_registry_and_landing.py
 python tests/test_reference_projection.py && python tests/test_fieldmap.py
 python tests/test_table_naming.py
@@ -146,7 +146,7 @@ table comment; promote the fields you actually use by adding a `REFERENCE` entry
 in `30_reference.py`, using the edit loop above to get the paths right first.
 
 A new per-issue child needs two edits: emit it in
-`extract_incremental._emit_issue`, then add a `CHILDREN` entry in
+`extract/incremental.py`'s `_emit_issue`, then add a `CHILDREN` entry in
 `20_issue_children.py`. It inherits snapshot-based child deletes and cascade
 deletes automatically. Silver's `30_dimensions.py` also iterates `specs.py`, so a
 new reference entity gains its dimension view on the same deploy.

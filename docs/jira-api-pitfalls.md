@@ -5,15 +5,15 @@ Quick index — details below.
 | # | Pitfall | Mitigation | Where |
 |---|---|---|---|
 | 1 | `/rest/api/3/search` removed (`410`) | use `/search/jql`, cursor pagination | `client.paginate_token` |
-| 2 | `/search/jql` returns only `id` by default | explicit `fields: ["*all"]` | `extract_incremental.ISSUE_FIELDS` |
+| 2 | `/search/jql` returns only `id` by default | explicit `fields: ["*all"]` | `extract/incremental.py` ISSUE_FIELDS |
 | 3 | No `total`, cursor can loop | detect repeated / empty pages and stop | `client.paginate_token` |
 | 4 | Per-second burst rate limits per endpoint | client-side token bucket + `Retry-After` | `client._TokenBucket`, `client.request` |
 | 5 | Points-based hourly quota (apps only) | N/A for API tokens, but documented | below |
-| 6 | Eventually consistent search index | closed window + 90 min re-read overlap | `extract_incremental` |
+| 6 | Eventually consistent search index | closed window + 90 min re-read overlap | `extract/incremental.py` |
 | 7 | JQL dates use the *token owner's* timezone | render watermarks in that zone | `state.jql_timestamp` |
 | 8 | JQL has minute resolution | floor watermarks, never round up | `state.floor_to_minute` |
 | 9 | Payload timestamps are offset-local | parse with `...SSSZ`, store instants | `10_issues.JIRA_TS` |
-| 10 | Unstable pagination when sorting by `updated` | `ORDER BY created ASC` | `extract_incremental` |
+| 10 | Unstable pagination when sorting by `updated` | `ORDER BY created ASC` | `extract/incremental.py` |
 | 11 | Issue keys change on move | key everything on numeric `id` | all tables |
 | 12 | No delete feed for issues | reconciliation + per-issue verification | `reconcile.py` |
 | 13 | **404 means "deleted" OR "no permission"** | per-project scope + guardrail + quarantine | `reconcile.py` |
