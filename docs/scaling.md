@@ -196,6 +196,20 @@ order:
 3. **Prune `raw_issues`.** Do not. It is read with `spark.readStream`, so deleting
    from it breaks the stream, per the section above.
 
+**`silver_issue_scd2_changelog`.** The other point-in-time table, and it scales
+along a different axis: it stores no `payload`, so it is far smaller on disk, and
+it grows with the number of *changes* rather than with ingestion history — running
+for another year does not make it more expensive on its own. What it spends is
+compute: one `groupBy` collapsing changelog items into transactions, then a single
+window pass carrying about three expressions per published column over every
+transaction of every issue. Two of its frames are unbounded in both directions, so
+one issue's whole transaction history sits in memory at a time. The issue edited
+four hundred times is fine; if an update starts spilling, that is the first thing
+to look at. Narrowing `scd2.tracked_columns` helps here too — it cuts the output
+rows, though as above not the scan — and deleting
+`15_issue_scd2_changelog.py` removes the table outright. Nothing else in silver
+reads it.
+
 Everything else in silver is small: the facts are proportional to the changelog
 you already pay for, and the 22 dimension views are thin projections over tables
 that are themselves the newest run's rows.

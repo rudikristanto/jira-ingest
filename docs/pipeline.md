@@ -705,10 +705,13 @@ curated MV appear on the next deploy.
 a `CHILDREN` entry in `20_issue_children.py`. It inherits snapshot child deletes
 and cascade deletes automatically.
 
-**Get SCD2 history on issues** — it is already there, as `silver_issue_scd2`,
-with a configurable tracked-column set ([silver.md §4](silver.md)). It is built
-from `raw_issues`, so history is reconstructed retroactively for everything
-already landed — a nice property of keeping the raw layer. Bronze stays SCD1
+**Get SCD2 history on issues** — it is already there twice, both with the same
+configurable tracked-column set ([silver.md §4](silver.md)). `silver_issue_scd2`
+is built from `raw_issues`, so history is reconstructed retroactively for
+everything already landed — a nice property of keeping the raw layer — but only
+at the granularity the extractor ran at. `silver_issue_scd2_changelog` replays
+`raw_issue_changelog` into the same shape and does not have that gap, at the cost
+of publishing only the columns Jira keeps history for. Bronze stays SCD1
 deliberately: `issues` is what every child table semi-joins for cascade deletes
 and what `reconcile.py` compares against, and neither wants a table with two rows
 per key.

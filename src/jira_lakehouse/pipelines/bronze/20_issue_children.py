@@ -24,6 +24,11 @@ from pyspark.sql.functions import max as sql_max
 
 from jira_lakehouse.naming import curated_namer, raw_namer
 
+# `v`, `vv` and the changelog's timestamp parser are shared with the silver
+# changelog reconstruction, which reads the same landing table. See
+# jira_lakehouse.variant for why those three and not the rest.
+from jira_lakehouse.variant import JIRA_TS, ts_epoch_or_iso, v, vv
+
 # Two independent prefix/suffix pairs - curated and raw - all four empty by
 # default. Every read below goes through one of them, so the cascade-delete
 # semi-join keeps pointing at the issues table whatever it is called.
@@ -33,46 +38,9 @@ ISSUES = table_name("issues")
 WORKLOGS_SCD = table_name("issue_worklogs_scd")
 RAW_WORKLOGS = raw_name("issue_worklogs")
 
-JIRA_TS = "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
-
-
-def v(path: str, typ: str = "string") -> str:
-    return f"try_variant_get(payload, '$.{path}', '{typ}')"
-
-
-def vv(path: str) -> str:
-    """Extract a sub-object and keep it as VARIANT (no lossy string cast)."""
-    return f"try_variant_get(payload, '$.{path}')"
-
 
 def ts(path: str) -> str:
     return f'to_timestamp({v(path)}, "{JIRA_TS}")'
-
-
-def ts_epoch_or_iso(path: str) -> str:
-    """Parse a timestamp that arrives as a *number*, falling back to JIRA_TS.
-
-    `/rest/api/3/changelog/bulkfetch` is the one endpoint we call that dates a
-    record with epoch milliseconds - `"created": 1785828935909` - rather than the
-    `2026-08-05T09:15:22.123+0800` string every other Jira endpoint returns. Sent
-    through JIRA_TS that yields NULL on every row, and a NULL `changed_at` does
-    not read as a parse failure: it reads as a transition with no date, which is
-    also what the whole silver change history is built on.
-
-    The per-issue `/issue/{id}/changelog` endpoint spells the same field as ISO,
-    so both forms are handled and switching endpoints stays a non-event.
-    """
-    number = f"try_variant_get(payload, '$.{path}', 'bigint')"
-    text = v(path)
-    return (
-        f"CASE WHEN {number} IS NULL "
-        f"     THEN coalesce(try_to_timestamp({text}, \"{JIRA_TS}\"), try_to_timestamp({text})) "
-        # Atlassian's own bulkfetch example shows a 10-digit `created`, i.e.
-        # seconds. Real responses are milliseconds. Guessing wrong dates every
-        # change to 1970, so decide on the magnitude rather than on the docs.
-        f"     WHEN abs({number}) >= 100000000000 THEN timestamp_millis({number}) "
-        f"     ELSE timestamp_seconds({number}) END"
-    )
 
 
 COMMON_TAIL = ["payload", "_seq", "_extracted_at", "_run_id"]

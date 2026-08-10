@@ -1,4 +1,4 @@
-"""The two issue tables silver exists to publish.
+"""The two issue tables built from the payloads we landed.
 
 ``silver_issue_current`` - one row per issue id
     The standardised current state. Reads `bronze.issues`, so it inherits bronze's
@@ -21,14 +21,18 @@ changed twice between two hourly runs, only the later value was ever visible to
 us, and the table shows one version rather than two. That is a property of
 snapshot-based history and no amount of window function fixes it.
 
-So the two histories are for different questions, and it is worth being blunt
-about which is which:
+So the histories silver publishes are for different questions, and it is worth
+being blunt about which is which:
 
 * "what did this issue look like on 3 March" - `silver_issue_scd2`. It carries
-  every column, so you can reconstruct a whole row at a point in time.
+  every column, including `payload`, so you can reconstruct a whole row at a
+  point in time - as far as we ever saw it.
+* "what did it look like on 3 March, *exactly*" - `silver_issue_scd2_changelog`
+  (`15_issue_scd2_changelog.py`). Same shape, replayed from Jira's changelog
+  instead, so the runs we did not make do not matter. It publishes fewer columns,
+  because the changelog covers fewer.
 * "when exactly did the due date move, and who moved it" - `silver_issue_change`,
-  built from Jira's own changelog. It sees every transition, including the ones
-  between our runs, but only for the fields Jira records history for.
+  built from the same changelog at transaction grain rather than state grain.
 
 Deletes are the end of an interval, not a state. A tombstone carries no payload,
 so treating it as a version would publish a row where every business column is

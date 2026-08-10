@@ -148,6 +148,12 @@ declare the *same canonical names with the same types and different field ids*.
 A canonical name in one file and not another is a silver column that appears and
 disappears with the deploy target.
 
+It also covers `silver_issue_scd2_changelog`'s vocabulary: that every system
+column is accounted for exactly once (replayed, omitted, immutable, derived or
+computed — an unclassified one would be published as *today's* value on a
+historical row), and the multi-value fold, including the churn case where naive
+set arithmetic gives the wrong answer.
+
 None of them can check that the VARIANT paths match Jira's payloads.
 
 `bundle validate` catches YAML and variable-interpolation mistakes, which are the
@@ -197,8 +203,8 @@ FROM   main.bronze.issue_fields
 WHERE  is_custom AND field_name ILIKE '%acceptance%';
 ```
 
-Then `python tests/test_fieldmap.py`, deploy, and full-refresh
-`silver_issue_current` and `silver_issue_scd2`. Until you do, the field is
+Then `python tests/test_fieldmap.py`, deploy, and full-refresh the three issue
+tables. Until you do, the field is
 already reachable — `silver_issue_current.payload:fields.customfield_10105` works
 today — and `check_name = 'unmapped_common_field'` in
 `silver_field_mapping_error` is the list of candidates worth promoting. Mapping it

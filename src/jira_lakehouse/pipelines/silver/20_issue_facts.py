@@ -16,17 +16,23 @@ what counts as delivered, which ancestor is "the epic" - and a definition that
 half the business disagrees with does not belong in the layer everybody reads.
 Silver stops at "what happened, in plain columns"; gold decides what it means.
 
-`silver_issue_change` is the load-bearing one, and it is worth saying why it is
-preferred over the SCD2 table. Jira records a history item for every field change,
-with the exact time and the person who made it, whether or not our extractor was
-running. `silver_issue_scd2` sees only what a snapshot every hour can see. So:
-**changelog for "when did it change", SCD2 for "what did it look like"**.
+`silver_issue_change` is the load-bearing one, and it is worth saying why. Jira
+records a history item for every field change, with the exact time and the person
+who made it, whether or not our extractor was running. `silver_issue_scd2` sees
+only what a snapshot every hour can see. So: **changelog for "when did it
+change", SCD2 for "what did it look like"**.
 
 The changelog's limitation is the mirror image. It records what changed, not what
 the issue was - and Jira names fields in the changelog by *display name*, which is
 localised and renameable. That is what `canonical_name` is for here: it is joined
 on from the mapping before anything is classified, so "the sprint field" resolves
 correctly whether it is `customfield_11020` or `customfield_10560`.
+
+`15_issue_scd2_changelog.py` is the other half of that trade: it reads the same
+changelog and replays it into whole rows, so "what did it look like" gets an
+answer at the changelog's granularity too. This table stays at transaction grain,
+which is what you want for "who", "how often" and "how long between", and it is
+the one to read when the question is about the change rather than the state.
 """
 
 from pyspark import pipelines as dp

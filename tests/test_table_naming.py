@@ -235,11 +235,18 @@ print(
     "unchanged",
 )
 
-# Silver publishes both issue flavours and every dimension, under the prefix.
-for name in ("silver_issue_current", "silver_issue_scd2", "silver_issue_change",
-             "silver_field_mapping", "silver_field_mapping_error", "silver_projects",
-             "silver_sprints"):
+# Silver publishes all three issue flavours and every dimension, under the prefix.
+for name in ("silver_issue_current", "silver_issue_scd2", "silver_issue_scd2_changelog",
+             "silver_issue_change", "silver_field_mapping", "silver_field_mapping_error",
+             "silver_projects", "silver_sprints"):
     assert name in rec.tables, f"{name} is not published"
+
+# The changelog-derived table spans all three namespaces, which is unusual enough
+# to state: the landing tables for the payloads and the changelog - bronze has
+# cascaded deleted issues out of its copy - and bronze's reference projections for
+# the status category and the issue-type attributes.
+for name in ("raw_issues", "raw_issue_changelog", "status", "issue_types"):
+    assert name in rec.reads, f"the changelog reconstruction does not read {name}"
 
 # --- the three knobs move their own layer, and only their own -------------
 # This is the property the separate pairs exist for: namespacing what people
@@ -363,6 +370,12 @@ assert "landing_projects_hist" in rec.reads, "a reference read did not follow"
 # Silver reads all three namespaces: bronze curated for the spine and the
 # dimensions, the landing table for SCD2 history, and itself for the facts.
 assert "landing_issues_hist" in rec.reads, "silver SCD2 did not follow the raw rename"
+assert "landing_issue_changelog_hist" in rec.reads, (
+    "the changelog reconstruction did not follow the raw rename"
+)
+assert "bronze_status_v2" in rec.reads, (
+    "the changelog reconstruction's reference join did not follow the curated rename"
+)
 assert "bronze_issue_changelog_v2" in rec.reads, "silver did not follow the curated rename"
 assert "slv_issue_current_v3" in rec.reads, "a silver fact did not follow the silver rename"
 assert "slv_field_mapping_v3" in rec.reads, "issue_change did not read the silver mapping"

@@ -29,9 +29,16 @@ from jira_lakehouse.silver.fieldmap import (
     resolve_field_map_path,
 )
 from jira_lakehouse.silver.schema import (
+    CHANGELOG_COMPUTED_COLUMNS,
+    CHANGELOG_DERIVED_COLUMNS,
+    CHANGELOG_IMMUTABLE_COLUMNS,
+    CHANGELOG_OMITTED_COLUMNS,
+    CHANGELOG_UNTRACKABLE_COLUMNS,
     PAYLOAD_COLUMN,
+    SYSTEM_CHANGELOG_SOURCES,
     SYSTEM_COLUMN_NAMES,
     build_config,
+    changelog_field_id_sql,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -328,6 +335,243 @@ assert "CAST(status_name AS STRING)" in digest
 assert "array_sort(labels)" in dev.state_hash_sql, "an array column is hashed unsorted"
 assert "coalesce(" in digest, "NULL and empty string would hash alike"
 print("tracked columns: '*' expands, names are validated, arrays hash order-free")
+
+
+# ===========================================================================
+# The changelog-derived issue table
+# ===========================================================================
+
+# Every system column is accounted for exactly once - replayed, omitted,
+# immutable, derived or computed. `schema.py` raises on import if not, so
+# importing it at all is most of this check; what is asserted here is that the
+# five groups partition the column set rather than merely covering it, because a
+# column claimed twice resolves to whichever branch the pipeline reaches first.
+GROUPS = {
+    "sourced": {s.column for s in SYSTEM_CHANGELOG_SOURCES},
+    "omitted": set(CHANGELOG_OMITTED_COLUMNS) - {PAYLOAD_COLUMN},
+    "immutable": set(CHANGELOG_IMMUTABLE_COLUMNS),
+    "derived": set(CHANGELOG_DERIVED_COLUMNS),
+    "computed": set(CHANGELOG_COMPUTED_COLUMNS),
+}
+covered = set()
+for group, columns in GROUPS.items():
+    overlap = covered & columns
+    assert not overlap, f"{group} also claims {overlap}"
+    covered |= columns
+assert covered == set(SYSTEM_COLUMN_NAMES), (
+    f"unaccounted system columns: {set(SYSTEM_COLUMN_NAMES) ^ covered}"
+)
+
+# The published set is the SCD2 one minus what Jira keeps no history for. The
+# order matters as much as the membership: the whole point of dropping columns
+# rather than NULLing them is that a query moved across from silver_issue_scd2
+# either works or names a column that is not there.
+published = dev.changelog_columns
+assert PAYLOAD_COLUMN not in published, "the verbatim payload cannot be reconstructed"
+for absent in ("comment_count", "watch_count", "vote_count", "subtask_count",
+               "project_name", "aggregate_time_spent_seconds"):
+    assert absent not in published, f"{absent} has no changelog history to replay"
+assert published == tuple(
+    c for c in dev.standard_columns if c not in CHANGELOG_OMITTED_COLUMNS
+), "the changelog table reordered the columns"
+
+# Nothing is published without a way to fill it. For dev every column is either
+# replayed or one of the four small explicit groups, so the fall-through list -
+# which carries the anchor's value, correct only for a column that never moves -
+# must be empty.
+accounted = (
+    set(dev.changelog_recovered_columns)
+    | set(CHANGELOG_IMMUTABLE_COLUMNS)
+    | set(CHANGELOG_DERIVED_COLUMNS)
+    | set(CHANGELOG_COMPUTED_COLUMNS)
+)
+assert not set(published) - accounted, f"nothing fills {set(published) - accounted}"
+
+# Both halves of a Jira item become columns, and the id half is chosen by the
+# same `extract` that chooses it on the payload: sprint_ids reads $[*].id and so
+# wants the item's `to`, sprint_names reads $[*].name and wants `toString`.
+side = {s.column: s.side for s in dev.changelog_site_sources}
+assert side["status_id"] == "id" and side["status_name"] == "text"
+assert side["sprint_ids"] == "id" and side["sprint_names"] == "text"
+# The time fields carry raw seconds in from/to and '1d 2h' in the *String pair.
+assert side["time_spent_seconds"] == "id"
+
+# Only the multi-value system fields are folded; a multi-value *custom* field is
+# logged as one comma-separated string, so it is an ordinary lookup with a split.
+mode = {s.column: s.mode for s in dev.changelog_site_sources}
+assert mode["component_ids"] == "set" and mode["fix_version_names"] == "set"
+assert mode["sprint_ids"] == "scalar", "a custom multi-value field is not add/remove"
+assert mode["labels"] == "scalar", "labels are logged as one space-separated list"
+
+# Shadowing has to reach the replay too, or an OPS T-shirt size gets parsed into
+# story_points as a double. The project rules *replace* the site rule for their
+# (project, field id) rather than adding to it - see changelog_project_sources.
+overrides = {(p, s.field_id): s.column for p, s in dev.changelog_project_sources}
+assert overrides[("OPS", "customfield_11016")] == "tshirt_size"
+assert overrides[("IOS", "customfield_11230")] == "story_points"
+assert ("OPS", "customfield_11016") in overrides and not any(
+    s.column == "story_points" and s.field_id == "customfield_11016"
+    for p, s in dev.changelog_project_sources if p == "OPS"
+)
+
+# Recovered values are display text, so every cast is a `try_`: a date Jira
+# rendered in the site's locale becomes NULL, never a wrong date.
+typed = {s.column: s.typed_sql("x") for s in dev.changelog_site_sources}
+assert typed["due_date"] == "try_to_date(x)"
+assert typed["story_points"] == "try_cast(x AS DOUBLE)"
+assert typed["time_spent_seconds"] == "try_cast(x AS BIGINT)"
+assert typed["status_name"] == "x", "a string column needs no cast"
+assert "split(x, ',')" in typed["sprint_ids"] and "BIGINT" in typed["sprint_ids"]
+assert "split(coalesce(x, ''), ' ')" in typed["labels"], "labels are space separated"
+
+# Jira leaves `fieldId` off the item a project move produces, and that item is
+# the only record of an issue being renamed.
+fallback = changelog_field_id_sql("field_id", "field_name")
+assert fallback.startswith("coalesce(field_id, CASE lower(trim(field_name))")
+assert "WHEN 'key' THEN 'Key'" in fallback
+
+# One setting, two tables. `*` resolves to every column *this* table publishes -
+# minus `updated_at`, which moves on every single changelog entry and would put a
+# version on all of them.
+assert dev.field_map.tracks_everything
+assert set(dev.changelog_tracked_columns) == set(published) - set(
+    CHANGELOG_UNTRACKABLE_COLUMNS
+)
+assert "updated_at" not in dev.changelog_tracked_columns
+assert "status_id" in dev.changelog_tracked_columns
+assert dev.changelog_state_hash_sql.startswith("sha2(concat_ws(")
+assert "array_sort(labels)" in dev.changelog_state_hash_sql, "an array hashed unsorted"
+
+# A column that is *derived* rather than replayed can be tracked on its own, and
+# this is the case that decides how the version boundary is implemented. No
+# changelog item is ever named `status_category_key` - the category moves because
+# the status did, and it is `status_id` Jira logs - so a boundary tested against
+# the names the changelog used would match nothing here and publish one row per
+# issue, which looks exactly like a working table. The boundary is the digest
+# instead, so what matters is that the derived column is in it.
+derived_only = build_config(
+    load_field_map(
+        write(
+            """
+mapping_version: 1
+scd2:
+  tracked_columns: [status_category_key]
+canonical_fields:
+  - name: alpha
+    type: string
+    sources: [{projects: ["*"], field_id: customfield_1}]
+"""
+        )
+    )
+)
+assert derived_only.changelog_tracked_columns == ("status_category_key",)
+assert "status_category_key" in CHANGELOG_DERIVED_COLUMNS
+assert "CAST(status_category_key AS STRING)" in derived_only.changelog_state_hash_sql
+assert not problems(derived_only, "unreconstructible_tracked_column"), (
+    "a derived column is reconstructible - it follows the id it is derived from"
+)
+
+# An explicit list is shared with the SCD2 table, so it will name columns this
+# one cannot honour. That is reported, not treated as an error - it is a
+# perfectly good SCD2 tracked column.
+shared = build_config(
+    load_field_map(
+        write(
+            """
+mapping_version: 1
+scd2:
+  tracked_columns: [status_name, comment_count, updated_at, story_points]
+canonical_fields:
+  - name: story_points
+    type: double
+    sources: [{projects: ["*"], field_id: customfield_1}]
+"""
+        )
+    )
+)
+assert shared.tracked_columns == ("status_name", "comment_count", "updated_at", "story_points")
+assert shared.changelog_tracked_columns == ("status_name", "story_points")
+no_history = problems(shared, "unreconstructible_tracked_column")
+assert no_history and no_history[0].canonical_name == "comment_count"
+assert no_history[0].severity == SEVERITY_INFO, "a valid SCD2 column is not an error here"
+untrackable = problems(shared, "untrackable_changelog_column")
+assert untrackable and untrackable[0].canonical_name == "updated_at"
+assert untrackable[0].severity == SEVERITY_INFO
+
+# And a list where nothing survives the narrowing falls back to everything, for
+# the same reason the SCD2 one does: a history keyed on nothing collapses every
+# issue to one row and looks like it is working.
+nothing_left = build_config(
+    load_field_map(
+        write(
+            """
+mapping_version: 1
+scd2:
+  tracked_columns: [comment_count, vote_count]
+canonical_fields:
+  - name: alpha
+    type: string
+    sources: [{projects: ["*"], field_id: customfield_1}]
+"""
+        )
+    )
+)
+assert set(nothing_left.changelog_tracked_columns) == set(
+    nothing_left.changelog_trackable_columns
+)
+assert problems(nothing_left, "empty_changelog_tracked_columns")[0].severity == SEVERITY_WARNING
+print(
+    "changelog table:", len(published), "columns published,",
+    len(dev.changelog_recovered_columns), "replayed,",
+    len(dev.changelog_tracked_columns), "tracked",
+)
+
+
+# ===========================================================================
+# The multi-value fold
+# ===========================================================================
+
+# `components` and friends are logged one element at a time, so they cannot be
+# looked up - only folded. This mirrors `set_value_sql` in
+# pipelines/silver/15_issue_scd2_changelog.py: un-apply every item backwards
+# from the current value to recover the starting set, then re-apply forwards.
+
+
+def _backwards(events, anchor):
+    state = set(anchor)
+    for element, is_add in reversed(events):
+        state = (state - {element}) if is_add else (state | {element})
+    return state
+
+
+def _forwards(prefix, initial):
+    state = set(initial)
+    for element, is_add in prefix:
+        state = (state | {element}) if is_add else (state - {element})
+    return state
+
+
+def replay(anchor, events):
+    """Every state the set passed through: before the first item, then after each."""
+    initial = _backwards(events, anchor)
+    return [initial] + [_forwards(events[: n + 1], initial) for n in range(len(events))]
+
+
+assert replay({"A"}, [("A", True)]) == [set(), {"A"}]
+assert replay(set(), [("A", False)]) == [{"A"}, set()]
+
+# The case that rules out set algebra, and the reason this is a fold. An element
+# added and then removed *after* the instant being asked about cancels out under
+# union/except, so the naive "anchor minus later adds plus later removes" reports
+# B as present at a time it had not been added yet.
+churn = replay({"A"}, [("B", True), ("B", False)])
+assert churn == [{"A"}, {"A", "B"}, {"A"}], churn
+naive = ({"A"} - {"B"}) | {"B"}
+assert naive == {"A", "B"} and naive != churn[0], "set algebra was supposed to be wrong here"
+
+# An element removed and re-added still resolves to "present at the start".
+assert replay({"A"}, [("A", False), ("A", True)]) == [{"A"}, set(), {"A"}]
+print("multi-value fold: ordered replay, where set algebra gives the wrong answer")
 
 
 # ===========================================================================

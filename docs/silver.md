@@ -36,10 +36,11 @@ src/jira_lakehouse/
   silver/               fieldmap  schema        ← imported from the wheel
   pipelines/
     bronze/   00_raw  10_issues  20_issue_children  30_reference
-    silver/   00_field_map  10_issue_tables  20_issue_facts  30_dimensions
+    silver/   00_field_map  10_issue_tables  15_issue_scd2_changelog
+              20_issue_facts  30_dimensions
 ```
 
-The split matters when you go looking for something. The four files under
+The split matters when you go looking for something. The five files under
 `pipelines/silver/` decide *what to publish* and need a live `spark`; the two
 modules under `jira_lakehouse/silver/` decide *what the columns are* and are
 plain importable Python, which is what lets `tests/test_fieldmap.py` check the
@@ -63,6 +64,11 @@ the silver modules do not care.
             │                                 │ (full landed history)
             ▼                                 ▼
    bronze.issues ─────────────► silver_issue_current    silver_issue_scd2
+                                                        ▲
+       raw_issue_changelog ─────────────────────────────┤
+       raw_issues ──────────────────────────────────────┴► silver_issue_scd2_changelog
+                                                            ▲ (bronze.status,
+                                                            │  bronze.issue_types)
    bronze.issue_changelog ────► silver_issue_change
    bronze.issue_links ────────► silver_issue_link
    bronze.issue_worklogs ─────► silver_issue_worklog
@@ -74,6 +80,13 @@ the silver modules do not care.
 Every fact also joins `silver_issue_current` for its spine, and
 `silver_issue_change` joins `silver_field_mapping` to resolve field names. The
 graph is otherwise flat: nothing in silver is built on top of another silver fact.
+
+`silver_issue_scd2_changelog` reads the *landing* tables rather than bronze's
+projections of them, which is unusual enough to say why: bronze cascades issue
+deletes into the child tables, so `bronze.issue_changelog` holds nothing at all
+for a deleted issue. Reading it would give every deleted issue a single version
+claiming it looked that way from creation. Reading raw is what makes its delete
+semantics identical to `silver_issue_scd2`'s — see [§4](#4-the-three-issue-tables).
 
 ---
 
@@ -163,9 +176,13 @@ because it is *consistently* wrong, looks fine.
 
 ### 2.3 `scd2.tracked_columns`
 
-Which columns make a new row in `silver_issue_scd2`. `["*"]` — the default —
-means every standardised column, system and canonical. An explicit list narrows
-it:
+Which columns make a new row in **both** history tables — `silver_issue_scd2`
+and `silver_issue_scd2_changelog`. One setting, because "which columns are worth
+a version" is a statement about the business rather than about how the history
+was reconstructed, and two lists kept in step by hand is how they drift.
+
+`["*"]` — the default — means every standardised column, system and canonical. An
+explicit list narrows it:
 
 ```yaml
 scd2:
@@ -174,7 +191,7 @@ scd2:
 
 Names are validated against the columns silver actually publishes, so a typo
 becomes a mapping-error row rather than a column that silently never triggers a
-version. Two behaviours worth knowing:
+version. Four behaviours worth knowing:
 
 - **`payload` cannot be tracked.** It holds every field Jira returned, including
   rollups like `aggregatetimespent` that move whenever a nearby issue does, so
@@ -183,6 +200,15 @@ version. Two behaviours worth knowing:
   rather than silently doing nothing.
 - **A list where nothing resolves falls back to `*`.** Hashing an empty column
   list would collapse every issue to one row and look like it was working.
+- **The two tables resolve the same list differently, and say so.** `*` means
+  every standardised column on the SCD2 table and every column the changelog
+  table *publishes* on that one — a smaller set (§4). A name the changelog table
+  cannot honour, such as `comment_count`, gets an `info` row
+  (`unreconstructible_tracked_column`) saying it still versions `silver_issue_scd2`.
+- **`updated_at` cannot open a version on the changelog table.** It is that row's
+  own timestamp, so every changelog entry moves it and tracking it would put a
+  version on all of them. Naming it produces `untrackable_changelog_column` —
+  `info`, not `error`, because it is a perfectly reasonable SCD2 tracked column.
 
 ### 2.4 What `payload` is for
 
@@ -267,6 +293,7 @@ Empty is the healthy state. Six checks, three severities:
 | `ambiguous_claim` | warning | two canonical names read the same sub-path of the same field |
 | `shadowed_by_project_rule` | info | rule 2 fired — records *why* a column is NULL in one project |
 | `unmapped_common_field` | info | a custom field with values in **every** project that nobody has standardised yet: the to-do list for the mapping |
+| `unreconstructible_tracked_column`, `untrackable_changelog_column` | info | a tracked column `silver_issue_scd2_changelog` cannot version on; it still versions `silver_issue_scd2` (§2.3) |
 
 ```sql
 SELECT severity, check_name, canonical_name, project_key, field_id, message
@@ -277,11 +304,17 @@ ORDER  BY check_name;
 
 ---
 
-## 4. The two issue tables
+## 4. The three issue tables
 
-Both carry the same columns, from the same definitions in
+| | grain | built from | columns |
+|---|---|---|---|
+| `silver_issue_current` | one row per issue | `bronze.issues` | all |
+| `silver_issue_scd2` | one row per state we **observed** | `raw_issues` | all |
+| `silver_issue_scd2_changelog` | one row per state Jira **recorded** | `raw_issues` + `raw_issue_changelog` | fewer (§4.1) |
+
+The first two carry the same columns, from the same definitions in
 `jira_lakehouse.silver.schema`: Jira's system fields, the canonical custom fields, and
-bronze's verbatim `payload` (§2.4).
+bronze's verbatim `payload` (§2.4). The third carries a subset, in the same order.
 
 ### `silver_issue_current` — one row per issue id
 
@@ -308,14 +341,8 @@ Three things are worth being blunt about.
 
 **It is *observed* state history, at extraction granularity.** If a tracked
 column changed twice between two hourly runs, only the later value was ever
-visible to us, and the table shows one version. No window function fixes that.
-So the two histories answer different questions:
-
-- *"what did this issue look like on 3 March"* → `silver_issue_scd2`. Whole rows,
-  point in time.
-- *"when exactly did the due date move, and who moved it"* →
-  `silver_issue_change`, built from Jira's own changelog. It sees every
-  transition, including the ones between our runs.
+visible to us, and the table shows one version. No window function fixes that —
+which is why `silver_issue_scd2_changelog` exists (§4.1).
 
 **Version 1 starts at `created_at`, not at the payload's `updated`.** During a
 backfill those differ by however long the issue existed before ingestion started,
@@ -336,6 +363,115 @@ does in bronze.
 SELECT * FROM main.bronze.silver_issue_scd2
 WHERE  valid_from_at <= '2026-03-31'
   AND (valid_to_at   >  '2026-03-31' OR valid_to_at IS NULL);
+```
+
+### 4.1 `silver_issue_scd2_changelog` — the same history, without the gap
+
+Same shape, same `version_number` / `valid_from_at` / `valid_to_at` /
+`is_current` / `is_deleted` / `state_hash`, and the same query above works
+against it unchanged. The difference is where the states come from: Jira's
+changelog rather than the payloads we happened to land. **A change that happened
+between two runs is a version here and is invisible on the SCD2 table.** If the
+job runs hourly and somebody moves an issue through three statuses in ten
+minutes, this table has three rows and the SCD2 table has one.
+
+It carries four columns the SCD2 table does not, all from the changelog itself:
+
+| Column | |
+|---|---|
+| `changed_columns` | every column Jira logged a change for since the previous version, tracked or not — empty on version 1, and never naming a derived column, since the changelog names `status_id` rather than `status_category_key` |
+| `changed_by_account_id`, `changed_by_display_name` | who made the change that opened it |
+| `change_history_id` | Jira's `historyId` for that transaction; NULL on version 1 |
+
+A version opens where the **digest of the tracked columns** moves, not where a
+changelog item happens to name a tracked column. That distinction is load-bearing
+for the four derived columns: nothing in the changelog is ever called
+`status_category_key`, so `tracked_columns: [status_category_key]` tested by name
+would match nothing and publish one row per issue — which looks exactly like a
+working table. It also means Jira's occasional no-op item, changing a field to
+the value it already held, is correctly not a state.
+
+**Untracked columns are replayed, but do not open a version.** This is the
+behaviour to have straight before using it. Every column below is reconstructed
+at every instant; only a change to a *tracked* column creates a row, and the
+untracked changes that happened since the previous version are carried into it.
+Two consequences, both of which look like bugs and are not:
+
+- **A change to untracked columns alone produces no row at all.** If the last
+  thing that happened to an issue was an untracked change, the `is_current` row
+  predates it and does not show it. `silver_issue_current` is what answers "what
+  does it look like now".
+- **The row set is not the SCD2 table's row set.** Same issues, different
+  boundaries, usually many more of them.
+
+**Which columns survive, and why the rest are gone.** Jira keeps history for the
+fields it keeps history for, and that is the whole constraint. These are **not
+published here** — not NULL, absent:
+
+```
+payload   project_name   comment_count   watch_count   vote_count
+subtask_count   aggregate_time_spent_seconds   aggregate_original_estimate_seconds
+```
+
+The only value a reconstructed row could carry for any of them is *today's*,
+dated to last March, with nothing in the row to say so. Dropping them makes a
+query that needs one fail loudly instead; `silver_issue_scd2` observed them
+honestly and is the table to read. Everything else is published, in the same
+order, filled from one of four places:
+
+| | |
+|---|---|
+| replayed from the changelog | the 30 system fields Jira logs, plus every canonical field the mapping resolves |
+| `created_at`, `creator_account_id` | cannot move, so the current payload is right at every instant |
+| `status_category_key`, `status_category_name`, `is_subtask`, `issue_type_hierarchy_level` | joined to `bronze.status` / `bronze.issue_types` on the **reconstructed** id, so they follow the replay |
+| `updated_at`, `status_changed_at` | read off the version's own position in the timeline |
+
+`jira_lakehouse.silver.schema` names all four groups and **raises on import** if a
+system column belongs to none of them — a column nobody classified would be
+carried from the current payload and published as today's value on a historical
+row, which is exactly what this table exists not to do.
+
+**How the replay works.** A changelog item carries the whole prior value as well
+as the new one, so this is a lookup rather than a delta replay: a scalar column's
+value at any instant is the newest item at or before it, falling back to the
+`from` of the earliest item after it, falling back to the current payload for a
+column that never changed. Nothing accumulates, so nothing drifts.
+
+`components`, `fixVersions` and `versions` are the exception — Jira logs those
+one element at a time, as an add or a remove, never as a snapshot. Those are
+folded: un-apply every item backwards from the current value to recover the
+starting set, then re-apply forwards. It has to be an ordered fold rather than
+set arithmetic, because an element added *and then removed* after the instant
+being asked about cancels out under union/except and must not.
+`tests/test_fieldmap.py` pins that case.
+
+**Deletes work exactly as they do on the SCD2 table**, which is the reason this
+one reads `raw_issues` and `raw_issue_changelog` rather than their bronze
+projections: bronze has already cascaded issue deletes into the child tables, so
+`bronze.issue_changelog` holds nothing for a deleted issue. The tombstone closes
+the last interval and sets `is_deleted`, the history in front of it survives, and
+a false-positive tombstone self-heals.
+
+**Three limits, all properties of the changelog rather than of the code.**
+
+1. **Values are display text.** Every cast is a `try_`, so a date Jira rendered in
+   the site's locale (`30/Jul/26`) recovers as NULL rather than as a wrong date.
+   System fields are ISO and unaffected; a custom date field on a site with a
+   non-ISO display format is the case to watch.
+2. **Custom fields are resolved against the issue's project *today*.** An issue
+   moved between projects has its custom fields replayed through the destination
+   project's rules. `silver_issue_change` makes the same approximation.
+3. **The reference joins are against current reference data.** A status
+   re-categorised in the workflow since then reports its category as it is now.
+
+```sql
+-- Time in each status, at Jira's granularity rather than the job's.
+SELECT issue_key, status_name, valid_from_at,
+       timestampdiff(HOUR, valid_from_at, coalesce(valid_to_at, current_timestamp()))
+         AS hours_in_status
+FROM   main.bronze.silver_issue_scd2_changelog
+WHERE  array_contains(changed_columns, 'status_id')
+ORDER  BY issue_key, version_number;
 ```
 
 ---
@@ -437,24 +573,36 @@ repeat. It is still a rename: the pipeline drops tables it no longer defines.
 
 ## 8. Cost
 
-One thing dominates, and it is recompute rather than incremental update:
+Two things dominate, and both are recompute rather than incremental update:
 
 **`silver_issue_scd2`.** A window over the whole of `raw_issues` — every payload
 ever landed, not just the current ones. It grows with ingestion history, not with
 the issue count, and it stores one `payload` per distinct state, which puts it in
 the same size class as a deduplicated `raw_issues`.
 
+**`silver_issue_scd2_changelog`.** A different shape of expensive. It stores no
+`payload` at all, so it is far smaller on disk, but the compute is heavier: one
+`groupBy` to collapse changelog items into transactions, then a single window
+pass carrying roughly three expressions per published column over every
+transaction of every issue. It grows with the number of *changes*, not with
+ingestion history, so unlike the SCD2 table it does not get more expensive just
+by running for longer. Two of its window frames are unbounded in both directions,
+which holds one issue's transactions in memory at a time — fine for the issue
+that has been edited four hundred times, and the thing to look at first if an
+update starts spilling.
+
 `silver_issue_current` is cheap by comparison: standardisation is two `selectExpr`
 passes with no join and no shuffle, so it costs about a scan of `bronze.issues`.
 Carrying `payload` costs storage, not compute — VARIANT is shredded columnar, so a
 query that touches no payload path does not read it.
 
-The SCD2 table follows the same rule as bronze's `issue_field_values` and
+Both history tables follow the same rule as bronze's `issue_field_values` and
 `issue_changelog`: fine at hundreds of thousands of issues, worth revisiting
-beyond that. See
-[scaling.md](scaling.md). If SCD2 history is not needed at all, deleting
-`issue_scd2` from `10_issue_tables.py` removes the expensive half of the layer —
-and, per §7, removes the table from the schema on the next update.
+beyond that. See [scaling.md](scaling.md). Neither is load-bearing for the rest of
+the layer — nothing in silver reads either one — so deleting `issue_scd2` from
+`10_issue_tables.py`, or the whole of `15_issue_scd2_changelog.py`, removes that
+cost outright and, per §7, removes the table from the schema on the next update.
+Narrowing `scd2.tracked_columns` is the cheaper first move, and it helps both.
 
 ---
 
@@ -488,8 +636,8 @@ project has never used it.
    that appears and disappears with the deploy target, which is the problem the
    layer exists to solve. `tests/test_fieldmap.py` enforces it.
 2. `python tests/test_fieldmap.py && python tests/test_table_naming.py`
-3. Deploy, then full-refresh `silver_issue_current` and `silver_issue_scd2`.
-   They rebuild from bronze — no Jira calls.
+3. Deploy, then full-refresh the three issue tables. They rebuild from bronze and
+   the landing tables — no Jira calls.
 4. Check `silver_field_mapping_error`.
 
 **The SCD2 table has one row per issue and nothing else**
@@ -502,6 +650,29 @@ Check for `unknown_tracked_column` and `empty_tracked_columns` in the error tabl
 Something in the tracked set changes every time Jira is read. With `["*"]` the
 usual culprits are aggregate rollups (`aggregate_time_spent_seconds`) on a busy
 parent issue. Narrow `tracked_columns` to the columns you actually reason about.
+Note that those rollups are not published on `silver_issue_scd2_changelog` at all
+(§4.1), so this symptom is specific to the observed-history table.
+
+**A column on `silver_issue_scd2_changelog` is NULL before some date and fine after**
+
+The replay ran out of changelog. Check the column is one Jira logs at all —
+
+```sql
+SELECT count(*) FROM main.bronze.silver_issue_change
+WHERE  issue_id = '10042' AND canonical_name = 'story_points';
+```
+
+— and if it is, that the value is not simply unparseable display text (limit 1 in
+§4.1): `silver_issue_change.to_value` is the raw string the replay was handed.
+
+**`silver_issue_scd2_changelog` disagrees with `silver_issue_current`**
+
+Expected, on untracked columns. Only a tracked change opens a row, so the newest
+row here is as of the last *tracked* change and does not carry untracked changes
+made since. `changed_columns` on that row says what it did absorb. If the
+disagreement is on a *tracked* column, that is a real problem — start with
+`silver_issue_change` for the issue and compare its transitions against the
+versions.
 
 **Promoting a mapping change to production**
 
@@ -518,18 +689,24 @@ happened, in plain columns", because that is the last point at which the facts
 are unambiguous. Everything past it needs a definition somebody owns, and a
 definition living in the layer everybody reads is a definition nobody can change.
 
-So gold is where these go, each built off `silver_issue_change` and the spine:
+So gold is where these go, each built off `silver_issue_change` or
+`silver_issue_scd2_changelog` and the spine:
 
-- **status history and cycle time** — replay `change_category = 'status'` into one
-  row per status with dwell time, joining `silver_status` for the category, and
-  decide there whether the clock starts at creation or at first `indeterminate`,
-  and whether "delivered" means `resolved_at` or first entry into `done`. Both
-  need a synthetic opening row from `created_at`, or every backlog item loses most
-  of its life;
+- **status history and cycle time** — `silver_issue_scd2_changelog` already is
+  this, near enough: consecutive versions where `status_id` changed, with the
+  interval as dwell time and `status_category_key` joined on, and version 1
+  already opening at `created_at` rather than needing a synthetic row. What is
+  left for gold is the definitions — whether the clock starts at creation or at
+  first `indeterminate`, and whether "delivered" means `resolved_at` or first
+  entry into `done`. Track `[status_id]` alone and the table is one row per
+  status transition and nothing else;
 - **sprint membership and commitment** — `change_category = 'sprint'` diffed set
   against set, backstopped by the issue's current `sprint_ids` for issues created
   straight into a sprint, joined to `silver_sprints`. Committed-at-start versus
-  injected-after-start is the pair worth having;
+  injected-after-start is the pair worth having. `silver_issue_scd2_changelog`
+  carries `sprint_ids` as a reconstructed array per version, which is the diff
+  already done — at the cost of the versions being wherever the tracked columns
+  put them rather than one per sprint change;
 - **the hierarchy rollup** — climb `parent_issue_id`, or the `epic_key` canonical
   column in company-managed projects, and decide there which ancestor level counts
   as "the epic". Check first whether `parent_issue_key` already covers what

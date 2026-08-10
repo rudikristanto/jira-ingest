@@ -15,6 +15,8 @@
 mapping_version: 1
 environment: uat
 
+# Drives both history tables -- silver_issue_scd2 and
+# silver_issue_scd2_changelog. See conf/dev.yml for how each resolves it.
 scd2:
   tracked_columns: ["*"]
 

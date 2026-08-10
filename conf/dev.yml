@@ -29,10 +29,21 @@
 mapping_version: 1
 environment: dev
 
-# Which columns make a new row in silver_issue_scd2. "*" -- every standardised
-# column, system and canonical -- is the default and the answer that cannot
-# silently lose history. Narrow it once you know what you care about; a mapping
-# error row appears if a name here is not a real silver column.
+# Which columns make a new row in the two history tables -- silver_issue_scd2
+# and silver_issue_scd2_changelog. One setting for both, because "which columns
+# are worth a version" is a statement about the business, not about how the
+# history was reconstructed; two lists kept in step by hand is how they drift.
+#
+# "*" -- every standardised column, system and canonical -- is the default and
+# the answer that cannot silently lose history. Narrow it once you know what you
+# care about; a mapping error row appears if a name here is not a real silver
+# column.
+#
+# The two tables resolve it differently, and say so in silver_field_mapping_error
+# rather than leaving you to work it out. silver_issue_scd2_changelog can only
+# version on what Jira keeps a changelog for, so a name like comment_count is
+# honoured there by an `info` row explaining that it still versions the SCD2
+# table, and updated_at is refused outright -- it moves on every changelog entry.
 scd2:
   tracked_columns: ["*"]
 

@@ -73,6 +73,8 @@ semantics, and what is safe to prune.
                         │  conf/<env>.yml  ▼   the silver layer    │
                         │   custom field ─► silver_issue_current   │
                         │   mapping        silver_issue_scd2       │
+                        │                  silver_issue_scd2_      │
+                        │                            changelog     │
                         │                  + facts and dimensions  │
                         └──────────────────────────────────────────┘
 
@@ -144,12 +146,13 @@ src/jira_lakehouse/                  ← everything Python, one package
   pipelines/silver/                  ← the same pipeline, layer 2
     00_field_map.py                  resolved mapping + mapping-error tables
     10_issue_tables.py               issue_current (snapshot) + issue_scd2 (history)
+    15_issue_scd2_changelog.py       the same history replayed from Jira's changelog
     20_issue_facts.py                changes, links, worklogs
     30_dimensions.py                 22 dimension views + a de-fanned sprint view
 
 docs/
   pipeline.md                        how the declarative pipeline works, in depth
-  silver.md                          the mapping file, the two issue tables, the facts
+  silver.md                          the mapping file, the three issue tables, the facts
   jira-api-pitfalls.md               rate limits, consistency, timezones, gotchas
   queries.md                         how to query VARIANT + monitoring SQL
   local-dev.md                       edit loop, adding a table, before-PR checks
@@ -286,7 +289,7 @@ without calling Jira again.
 | `issue_worklogs` | SCD1 + cascade | real deletes from `/worklog/deleted` |
 | `projects`, `boards`, `sprints`, `project_board`, `project_components`, `version`, `project_categories`, `project_roles`, `project_role_actor`, `project_permissions`, `permission_schemes`, `security_schemes`, `security_level`, `issue_fields`, `issue_types`, `status`, `status_category`, `priority`, `resolutions`, `users`, `user_group`, `application_roles` | full refresh, latest run wins | 22 tables from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
 
-**`silver_*` (29 tables)** — standardised and reshaped for querying. Custom field
+**`silver_*` (30 tables)** — standardised and reshaped for querying. Custom field
 numbers are resolved out of the way by `conf/<env>.yml`, so a query written
 against UAT still works in production. Silver stops at "one row per thing that
 happened": aggregation and the definitions it needs are gold's job.
@@ -294,7 +297,8 @@ happened": aggregation and the definitions it needs are gold's job.
 | Table | Grain | |
 |---|---|---|
 | `silver_issue_current` | one row per issue | system fields + canonical custom fields + bronze's verbatim `payload` |
-| `silver_issue_scd2` | one row per distinct tracked state | which columns count as a change is configurable, `*` for all |
+| `silver_issue_scd2` | one row per distinct tracked state we **observed** | which columns count as a change is configurable, `*` for all |
+| `silver_issue_scd2_changelog` | one row per distinct tracked state Jira **recorded** | the same shape, replayed from the changelog, so changes between runs are versions too; fewer columns, because the changelog covers fewer |
 | `silver_issue_change` | one changelog item | classified, with dates and numbers parsed — status transitions, sprint moves and scope changes all live here |
 | `silver_issue_link` | one directed link | `relationship` reads as a sentence, with the issue as subject |
 | `silver_issue_worklog` | one worklog entry | logged effort with the issue's dimensions on it |
@@ -323,10 +327,14 @@ the setting.
 Plus `jira_sync_state` — the extractor's watermark table. Owned by the extractor,
 not the pipeline, so a pipeline full refresh does not silently trigger a backfill.
 
-SCD2 history on issues is `silver_issue_scd2`, with a configurable tracked-column
-set — see [docs/silver.md §4](docs/silver.md). Bronze deliberately stays SCD1:
-one current row per issue is what every child table semi-joins for cascade
-deletes, and what `reconcile.py` compares against.
+SCD2 history on issues comes in two flavours, both driven by the same
+configurable tracked-column set — see [docs/silver.md §4](docs/silver.md).
+`silver_issue_scd2` is what we observed, at extraction granularity;
+`silver_issue_scd2_changelog` replays Jira's own changelog into the same shape,
+so a change that happened between two runs is a version there and is invisible on
+the first. Bronze deliberately stays SCD1: one current row per issue is what every
+child table semi-joins for cascade deletes, and what `reconcile.py` compares
+against.
 
 ---
 
@@ -537,9 +545,8 @@ the name of the canonical field that claimed the id. Full triage in
 
 **Adding a custom field to silver**
 One entry in **all three** `conf/*.yml`, each with that environment's own field
-id. Then `python tests/test_fieldmap.py`, deploy, and full-refresh
-`silver_issue_current` and `silver_issue_scd2` — they rebuild from bronze with no
-Jira calls. The names must match across the three files, and the test enforces
+id. Then `python tests/test_fieldmap.py`, deploy, and full-refresh the three issue
+tables — they rebuild from bronze and the landing tables with no Jira calls. The names must match across the three files, and the test enforces
 that: a canonical name in one and not another is a column that appears and
 disappears with the deploy target.
 
@@ -630,8 +637,11 @@ second without a workspace.
   search index is eventually consistent. Hourly is the honest target.
 - **`silver_issue_scd2` is *observed* state history**, at extraction granularity.
   Two changes to a tracked column between hourly runs produce one version, not
-  two. Use `silver_issue_change` — built from Jira's own changelog — when you need
-  exact transition times.
+  two. `silver_issue_scd2_changelog` is the same shape replayed from Jira's own
+  changelog and does show both, at the cost of publishing only the columns Jira
+  keeps history for — no `payload`, no comment/watch/vote counts, no rollups. Use
+  `silver_issue_change` when the question is about the change rather than the
+  state.
 - **No gold layer yet.** Silver stops at "one row per thing that happened", which
   is the last point at which the facts are unambiguous. Cycle time, sprint
   commitment and epic rollups each need a definition somebody owns, so they go in

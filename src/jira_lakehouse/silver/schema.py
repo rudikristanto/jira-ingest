@@ -55,11 +55,16 @@ from typing import Any
 
 from ..specs import FULL_REFRESH_ENTITIES
 from .fieldmap import (
+    JIRA_TS,
+    SCALAR_TYPES,
     SEVERITY_ERROR,
+    SEVERITY_INFO,
     SEVERITY_WARNING,
+    CanonicalField,
     FieldMap,
     MappingProblem,
     Resolution,
+    ResolvedSource,
     column_sql,
     load_field_map,
     read_sql,
@@ -71,9 +76,10 @@ from .fieldmap import (
 # Dataset names
 # ---------------------------------------------------------------------------
 
-#: The issue tables, in the two flavours the layer exists to provide.
+#: The issue tables, in the three flavours the layer exists to provide.
 ISSUE_CURRENT = "issue_current"
 ISSUE_SCD2 = "issue_scd2"
+ISSUE_SCD2_CHANGELOG = "issue_scd2_changelog"
 
 #: The facts around the issue spine, at transaction grain. Each is a *reshaping*
 #: of one bronze table - the changelog, the links, the worklogs - into the grain
@@ -94,6 +100,7 @@ SILVER_FACTS = (
     FIELD_MAPPING_ERROR,
     ISSUE_CURRENT,
     ISSUE_SCD2,
+    ISSUE_SCD2_CHANGELOG,
     ISSUE_CHANGE,
     ISSUE_LINK,
     ISSUE_WORKLOG,
@@ -215,6 +222,302 @@ PAYLOAD_COLUMN = "payload"
 
 
 # ---------------------------------------------------------------------------
+# Recovering a column from Jira's changelog (used by issue_scd2_changelog)
+# ---------------------------------------------------------------------------
+#
+# `issue_scd2` reconstructs state from the payloads we happened to land, so it
+# sees a change only if a run fell between the two states. Jira's changelog does
+# not have that gap: it records every transition whether or not we were running.
+# What it does have is a narrower vocabulary - it covers the fields Jira keeps
+# history for, in display form - so the two tables trade completeness of columns
+# against completeness of time. This block is the vocabulary half of that trade.
+
+#: The two halves of a changelog item. Jira writes the machine value in
+#: `from`/`to` and the display value in `fromString`/`toString`; which one a
+#: column wants is a property of the column. `status_id` is the first,
+#: `status_name` the second, and both come off the same item.
+SIDE_ID = "id"
+SIDE_TEXT = "text"
+
+#: How a field's history is *spelled*, which decides how it is replayed.
+#:
+#: `scalar` - the item carries the whole new value, so the value at any instant
+#: is the newest item at or before it. No accumulation, and therefore no drift.
+#:
+#: `set` - Jira logs the multi-value system fields one element at a time, as an
+#: add (`to` set, `from` null) or a remove (the reverse). There is no snapshot to
+#: look up, so these have to be folded: un-apply every item backwards from the
+#: current value to get the starting set, then re-apply forwards. Set algebra is
+#: not enough - an element added and then removed after the instant you are
+#: asking about cancels out under union/except but not under an ordered fold.
+MODE_SCALAR = "scalar"
+MODE_SET = "set"
+
+#: `{value}` templates that turn a recovered *string* into the column's declared
+#: type. The changelog is display text, so every one of these is a `try_`: a
+#: value Jira rendered in the site's locale (`30/Jul/26`) recovers as NULL rather
+#: than failing the update.
+_TEXT = "{value}"
+_BIGINT = "try_cast({value} AS BIGINT)"
+_DATE = "try_to_date({value})"
+_TIMESTAMP = (
+    f'coalesce(try_to_timestamp({{value}}, "{JIRA_TS}"), try_to_timestamp({{value}}))'
+)
+#: Labels are the one system field logged as a whole *list*: a single
+#: space-separated string, empty when the last label is removed.
+_WORDS = "filter(split(coalesce({value}, ''), ' '), w -> w <> '')"
+
+
+@dataclass(frozen=True)
+class ChangelogSource:
+    """How one silver column is recovered from one Jira changelog field."""
+
+    column: str
+    field_id: str
+    side: str
+    mode: str
+    finish: str
+
+    @property
+    def is_set(self) -> bool:
+        return self.mode == MODE_SET
+
+    def typed_sql(self, recovered: str) -> str:
+        """The recovered string expression, cast to the column's type."""
+        return self.finish.format(value=recovered)
+
+
+#: The system columns Jira keeps history for. Everything not named here either
+#: cannot move (`created_at`), is derived from something that can
+#: (`status_category_key`), or has no history at all - see the three tuples
+#: below, which between them have to account for every published column.
+SYSTEM_CHANGELOG_SOURCES: tuple[ChangelogSource, ...] = (
+    # A project move renames the issue, and Jira logs the two halves separately.
+    ChangelogSource("issue_key", "Key", SIDE_TEXT, MODE_SCALAR, _TEXT),
+    ChangelogSource("project_id", "project", SIDE_ID, MODE_SCALAR, _TEXT),
+    ChangelogSource("project_key", "project", SIDE_TEXT, MODE_SCALAR, _TEXT),
+    ChangelogSource("issue_type_id", "issuetype", SIDE_ID, MODE_SCALAR, _TEXT),
+    ChangelogSource("issue_type_name", "issuetype", SIDE_TEXT, MODE_SCALAR, _TEXT),
+    ChangelogSource("parent_issue_id", "parent", SIDE_ID, MODE_SCALAR, _TEXT),
+    ChangelogSource("parent_issue_key", "parent", SIDE_TEXT, MODE_SCALAR, _TEXT),
+    ChangelogSource("summary", "summary", SIDE_TEXT, MODE_SCALAR, _TEXT),
+    ChangelogSource("status_id", "status", SIDE_ID, MODE_SCALAR, _TEXT),
+    ChangelogSource("status_name", "status", SIDE_TEXT, MODE_SCALAR, _TEXT),
+    ChangelogSource("priority_id", "priority", SIDE_ID, MODE_SCALAR, _TEXT),
+    ChangelogSource("priority_name", "priority", SIDE_TEXT, MODE_SCALAR, _TEXT),
+    ChangelogSource("resolution_id", "resolution", SIDE_ID, MODE_SCALAR, _TEXT),
+    ChangelogSource("resolution_name", "resolution", SIDE_TEXT, MODE_SCALAR, _TEXT),
+    ChangelogSource("assignee_account_id", "assignee", SIDE_ID, MODE_SCALAR, _TEXT),
+    ChangelogSource("assignee_display_name", "assignee", SIDE_TEXT, MODE_SCALAR, _TEXT),
+    ChangelogSource("reporter_account_id", "reporter", SIDE_ID, MODE_SCALAR, _TEXT),
+    ChangelogSource("reporter_display_name", "reporter", SIDE_TEXT, MODE_SCALAR, _TEXT),
+    ChangelogSource("security_level_id", "security", SIDE_ID, MODE_SCALAR, _TEXT),
+    ChangelogSource("labels", "labels", SIDE_TEXT, MODE_SCALAR, _WORDS),
+    ChangelogSource("component_ids", "components", SIDE_ID, MODE_SET, _TEXT),
+    ChangelogSource("component_names", "components", SIDE_TEXT, MODE_SET, _TEXT),
+    ChangelogSource("fix_version_ids", "fixVersions", SIDE_ID, MODE_SET, _TEXT),
+    ChangelogSource("fix_version_names", "fixVersions", SIDE_TEXT, MODE_SET, _TEXT),
+    ChangelogSource("affects_version_names", "versions", SIDE_TEXT, MODE_SET, _TEXT),
+    ChangelogSource("resolved_at", "resolutiondate", SIDE_TEXT, MODE_SCALAR, _TIMESTAMP),
+    ChangelogSource("due_date", "duedate", SIDE_TEXT, MODE_SCALAR, _DATE),
+    # The time fields put raw seconds in `from`/`to` and a workday-aware display
+    # string ('1d 2h') in the *String halves. Read the machine side.
+    ChangelogSource(
+        "original_estimate_seconds", "timeoriginalestimate", SIDE_ID, MODE_SCALAR, _BIGINT
+    ),
+    ChangelogSource("remaining_estimate_seconds", "timeestimate", SIDE_ID, MODE_SCALAR, _BIGINT),
+    ChangelogSource("time_spent_seconds", "timespent", SIDE_ID, MODE_SCALAR, _BIGINT),
+)
+
+#: Published on the other two issue tables, absent from this one. Jira records no
+#: history for any of them, so a reconstructed row could only ever repeat today's
+#: value - a comment count dated last March that is really this morning's is
+#: worse than no column, because nothing in the row says so. `payload` is the same
+#: problem at the widest possible scale. Read `silver_issue_scd2` when the
+#: question needs them at a point in time.
+CHANGELOG_OMITTED_COLUMNS: tuple[str, ...] = (
+    "project_name",
+    "aggregate_time_spent_seconds",
+    "aggregate_original_estimate_seconds",
+    "watch_count",
+    "comment_count",
+    "vote_count",
+    "subtask_count",
+    PAYLOAD_COLUMN,
+)
+
+#: No changelog entry, and none needed: these do not move over an issue's life,
+#: so the anchor payload's value is correct at every instant, not a compromise.
+CHANGELOG_IMMUTABLE_COLUMNS: tuple[str, ...] = ("created_at", "creator_account_id")
+
+#: Recovered by joining a bronze reference table to a *reconstructed* id, so they
+#: track their parent through history: `status_category_key` follows the
+#: `status_id` this row replayed, not the issue's status today.
+CHANGELOG_DERIVED_COLUMNS: tuple[str, ...] = (
+    "issue_type_hierarchy_level",
+    "is_subtask",
+    "status_category_key",
+    "status_category_name",
+)
+
+#: Computed from the version's own position in history rather than looked up.
+#: `updated_at` is the timestamp of the newest change this row reflects, and
+#: `status_changed_at` the last time the status *category* moved at or before it.
+CHANGELOG_COMPUTED_COLUMNS: tuple[str, ...] = ("updated_at", "status_changed_at")
+
+#: Real columns that may not open a version. `updated_at` moves on every single
+#: transaction - it is this row's own timestamp - so tracking it would put a
+#: version on every changelog entry and make the tracked list mean nothing. Same
+#: argument as `payload` on the SCD2 table, one level down.
+CHANGELOG_UNTRACKABLE_COLUMNS: tuple[str, ...] = ("updated_at",)
+
+
+def _changelog_provenance() -> dict[str, list[str]]:
+    """`system column -> the tuples that claim it`. Every column needs exactly one.
+
+    A canonical column needs no entry: it is replayed if the mapping resolves it
+    and published as the same typed NULL it is everywhere else if it does not.
+    The system columns are the ones a person has to decide about, and the
+    decision is invisible at the call site - a column nobody classified would be
+    carried from the anchor payload and published as *today's* value on a row
+    dated last March, which is precisely the thing the changelog table exists to
+    not do.
+    """
+    groups = {
+        "SYSTEM_CHANGELOG_SOURCES": [s.column for s in SYSTEM_CHANGELOG_SOURCES],
+        "CHANGELOG_OMITTED_COLUMNS": list(CHANGELOG_OMITTED_COLUMNS),
+        "CHANGELOG_IMMUTABLE_COLUMNS": list(CHANGELOG_IMMUTABLE_COLUMNS),
+        "CHANGELOG_DERIVED_COLUMNS": list(CHANGELOG_DERIVED_COLUMNS),
+        "CHANGELOG_COMPUTED_COLUMNS": list(CHANGELOG_COMPUTED_COLUMNS),
+    }
+    claims: dict[str, list[str]] = {name: [] for name in SYSTEM_COLUMN_NAMES}
+    for group, columns in groups.items():
+        for column in columns:
+            if column in claims and group not in claims[column]:
+                claims[column].append(group)
+    return claims
+
+
+_MISCLASSIFIED = {
+    column: groups
+    for column, groups in _changelog_provenance().items()
+    if len(groups) != 1
+}
+if _MISCLASSIFIED:
+    # Raised rather than reported, unlike everything driven by `conf/<env>.yml`:
+    # this is a mistake in the code above, not in somebody's configuration, and
+    # there is no degraded mode that is better than saying so. Same reasoning as
+    # the orphan check at the bottom of `pipelines/bronze/30_reference.py`.
+    raise ValueError(
+        "every system column must be accounted for exactly once when building "
+        f"{ISSUE_SCD2_CHANGELOG}, and these are not: "
+        + "; ".join(
+            f"{column} -> {groups or 'nothing claims it'}"
+            for column, groups in sorted(_MISCLASSIFIED.items())
+        )
+        + ". Add it to SYSTEM_CHANGELOG_SOURCES if Jira logs a change for it, to "
+        "CHANGELOG_OMITTED_COLUMNS if it has no history and must not be published, "
+        "or to the immutable/derived/computed tuple that describes it."
+    )
+
+
+def _canonical_side(extract: str | None) -> str:
+    """Which half of the changelog item a canonical field wants.
+
+    Decided by the `extract` path, which already says the same thing about the
+    payload: `sprint_ids` reads `$[*].id` and therefore wants the item's `to`
+    (Jira writes the id list there), while `sprint_names` reads `$[*].name` and
+    wants `toString`. An option field's `$.value` is display text too, so
+    everything that is not explicitly an id read takes the string side.
+    """
+    return SIDE_ID if (extract or "").endswith(".id") else SIDE_TEXT
+
+
+def _element_cast(element_type: str) -> str:
+    """One comma-separated element, trimmed and cast. NULL means "drop it"."""
+    if element_type == "string":
+        return "nullif(trim(x), '')"
+    return f"try_cast(trim(x) AS {element_type.upper()})"
+
+
+def _canonical_finish(field: CanonicalField) -> str:
+    """The `{value}` template that types one canonical column's recovered string.
+
+    Multi-value custom fields - sprints, multi-selects - are logged as one
+    comma-separated string rather than element by element, which is why they are
+    `scalar` mode with a splitting finish rather than `set` mode.
+    """
+    element = field.element_type
+    if element is not None:
+        return (
+            f"filter(transform(split({{value}}, ','), x -> {_element_cast(element)}), "
+            "e -> e IS NOT NULL)"
+        )
+    if field.type == "date":
+        return _DATE
+    if field.type == "timestamp":
+        return _TIMESTAMP
+    if field.type == "string":
+        return _TEXT
+    if field.type in SCALAR_TYPES:
+        return f"try_cast({{value}} AS {field.type.upper()})"
+    return f"CAST(NULL AS {field.spark_type})"
+
+
+def _canonical_source(field: CanonicalField, source: ResolvedSource) -> ChangelogSource:
+    return ChangelogSource(
+        column=field.name,
+        field_id=source.field_id,
+        side=_canonical_side(source.extract),
+        mode=MODE_SCALAR,
+        finish=_canonical_finish(field),
+    )
+
+
+#: Display name -> field id, for the items Jira leaves `fieldId` off. English
+#: only, and deliberately: a site running a localised Jira gets `fieldId` on
+#: everything except `Key`, which Jira does not translate.
+CHANGELOG_FIELD_ID_BY_NAME: tuple[tuple[str, str], ...] = (
+    ("key", "Key"),
+    ("project", "project"),
+    ("issue type", "issuetype"),
+    ("parent", "parent"),
+    ("summary", "summary"),
+    ("status", "status"),
+    ("priority", "priority"),
+    ("resolution", "resolution"),
+    ("assignee", "assignee"),
+    ("reporter", "reporter"),
+    ("security", "security"),
+    ("security level", "security"),
+    ("labels", "labels"),
+    ("component", "components"),
+    ("fix version", "fixVersions"),
+    ("version", "versions"),
+    ("due date", "duedate"),
+    ("resolved", "resolutiondate"),
+    ("original estimate", "timeoriginalestimate"),
+    ("remaining estimate", "timeestimate"),
+    ("time spent", "timespent"),
+)
+
+
+def changelog_field_id_sql(field_id: str = "field_id", field_name: str = "field_name") -> str:
+    """`fieldId`, falling back to the display name when Jira did not send one.
+
+    The gap is real rather than theoretical: the issue-key change a project move
+    produces is logged with `field: "Key"` and no `fieldId` at all, so without
+    this the one transition that renames an issue is invisible. Only consulted
+    when `fieldId` is absent, so a site that populates it everywhere never reaches
+    the `CASE` and a localised display name costs nothing.
+    """
+    branches = " ".join(
+        f"WHEN '{name}' THEN '{resolved}'" for name, resolved in CHANGELOG_FIELD_ID_BY_NAME
+    )
+    return f"coalesce({field_id}, CASE lower(trim({field_name})) {branches} ELSE NULL END)"
+
+
+# ---------------------------------------------------------------------------
 # Change classification (used by issue_change)
 # ---------------------------------------------------------------------------
 
@@ -260,6 +563,7 @@ class SilverConfig:
     resolution: Resolution
     canonical_columns: tuple[tuple[str, str], ...]
     tracked_columns: tuple[str, ...]
+    changelog_tracked_columns: tuple[str, ...]
     problems: tuple[MappingProblem, ...]
 
     # ------------------------------------------------------------- vocabulary
@@ -298,7 +602,11 @@ class SilverConfig:
 
     @property
     def state_hash_sql(self) -> str:
-        """A digest of the tracked columns: the definition of "a distinct state".
+        """A digest of the tracked columns: the definition of "a distinct state"."""
+        return self.hash_sql(self.tracked_columns)
+
+    def hash_sql(self, columns: tuple[str, ...]) -> str:
+        """A digest over a column list, used by both history tables.
 
         Arrays are sorted first, so a reordered sprint list is not a new state.
         NULL is a value, and gets its own marker rather than collapsing into the
@@ -310,7 +618,7 @@ class SilverConfig:
         values can be re-cut into a different combination with the same digest.
         """
         parts = []
-        for name in self.tracked_columns:
+        for name in columns:
             kind = self._kind(name)
             value = f"array_sort({name})" if kind == "array" else name
             parts.append(f"coalesce(CAST({value} AS STRING), '\\u0001')")
@@ -322,6 +630,64 @@ class SilverConfig:
                 return kind
         field = next((f for f in self.field_map.fields if f.name == column), None)
         return "array" if field is not None and field.is_array else "scalar"
+
+    # -------------------------------------------------------- changelog scd2
+
+    @property
+    def changelog_columns(self) -> tuple[str, ...]:
+        """What `issue_scd2_changelog` publishes, in the other tables' order.
+
+        The same column set minus the ones Jira keeps no history for, so a query
+        written against `silver_issue_scd2` mostly moves across unchanged and the
+        columns that do not survive the move are missing rather than wrong.
+        """
+        return tuple(c for c in self.standard_columns if c not in CHANGELOG_OMITTED_COLUMNS)
+
+    @property
+    def changelog_site_sources(self) -> tuple[ChangelogSource, ...]:
+        """Field-id -> column, for every project: system fields and `*` rules."""
+        canonical = tuple(
+            _canonical_source(field, source)
+            for field in self.field_map.fields
+            if (source := self.resolution.site.get(field.name)) is not None
+        )
+        return SYSTEM_CHANGELOG_SOURCES + canonical
+
+    @property
+    def changelog_project_sources(self) -> tuple[tuple[str, ChangelogSource], ...]:
+        """`(project, source)` for the named-project rules.
+
+        These *replace* the site rules for their (project, field id) rather than
+        adding to them, which is how the shadowing rule reaches the changelog: in
+        a project where `tshirt_size` claims `customfield_11016`, an item on that
+        field must not also be replayed into `story_points`.
+        """
+        rows: list[tuple[str, ChangelogSource]] = []
+        by_name = {f.name: f for f in self.field_map.fields}
+        for project in sorted(self.resolution.by_project):
+            for name, source in sorted(self.resolution.by_project[project].items()):
+                field = by_name.get(name)
+                if field is not None:
+                    rows.append((project, _canonical_source(field, source)))
+        return tuple(rows)
+
+    @property
+    def changelog_recovered_columns(self) -> tuple[str, ...]:
+        """The columns some changelog field actually feeds, in publication order."""
+        recovered = {s.column for s in self.changelog_site_sources}
+        recovered.update(s.column for _project, s in self.changelog_project_sources)
+        return tuple(c for c in self.changelog_columns if c in recovered)
+
+    @property
+    def changelog_trackable_columns(self) -> tuple[str, ...]:
+        """Every published column that may open a version."""
+        return tuple(
+            c for c in self.changelog_columns if c not in CHANGELOG_UNTRACKABLE_COLUMNS
+        )
+
+    @property
+    def changelog_state_hash_sql(self) -> str:
+        return self.hash_sql(self.changelog_tracked_columns)
 
     # ------------------------------------------------------------ diagnostics
 
@@ -357,12 +723,26 @@ def build_config(field_map: FieldMap) -> SilverConfig:
         (field.name, column_sql(resolution, field)) for field in field_map.fields
     )
     tracked, problems = _resolve_tracked(field_map, tuple(name for name, _ in canonical))
+
+    # Two passes, because the changelog table's tracked list is the SCD2 one
+    # narrowed to what a changelog can actually reconstruct - and that narrowing
+    # needs a config to ask. Build one with the answer unset, then fill it in.
+    draft = SilverConfig(
+        field_map=field_map,
+        resolution=resolution,
+        canonical_columns=canonical,
+        tracked_columns=tracked,
+        changelog_tracked_columns=(),
+        problems=(),
+    )
+    changelog_tracked, changelog_problems = _resolve_changelog_tracked(field_map, draft, tracked)
     return SilverConfig(
         field_map=field_map,
         resolution=resolution,
         canonical_columns=canonical,
         tracked_columns=tracked,
-        problems=tuple(resolution.problems) + tuple(problems),
+        changelog_tracked_columns=changelog_tracked,
+        problems=tuple(resolution.problems) + tuple(problems) + tuple(changelog_problems),
     )
 
 
@@ -428,6 +808,76 @@ def _resolve_tracked(
     return tuple(dict.fromkeys(kept)), problems
 
 
+def _resolve_changelog_tracked(
+    field_map: FieldMap, config: SilverConfig, scd2_tracked: tuple[str, ...]
+) -> tuple[tuple[str, ...], list[MappingProblem]]:
+    """`scd2.tracked_columns` again, narrowed to what a changelog can replay.
+
+    One setting drives both history tables, because "which columns are worth a
+    version" is a statement about the business rather than about how the history
+    was reconstructed - keeping two lists in step by hand is how they drift.
+    What the two tables cannot share is the *resolution*: `*` on the SCD2 table
+    means every standardised column, and here it can only mean every column this
+    table publishes.
+
+    Anything named that this table cannot honour is reported at `info`, not
+    `error`. It is a perfectly good SCD2 tracked column; the row exists so that
+    "why did `comment_count` never open a version here" has an answer other than
+    reading this function.
+    """
+    trackable = config.changelog_trackable_columns
+    if field_map.tracks_everything:
+        return trackable, []
+
+    allowed = set(trackable)
+    published = set(config.changelog_columns)
+    problems: list[MappingProblem] = []
+    kept: list[str] = []
+    for column in scd2_tracked:
+        if column in allowed:
+            kept.append(column)
+            continue
+        if column in published:
+            problems.append(
+                MappingProblem(
+                    SEVERITY_INFO,
+                    "untrackable_changelog_column",
+                    f"`scd2.tracked_columns` names {column!r}, which "
+                    f"{ISSUE_SCD2_CHANGELOG} publishes but cannot version on: it moves "
+                    "on every changelog entry, so a version per change would make the "
+                    f"tracked list meaningless. It still versions {ISSUE_SCD2}.",
+                    canonical_name=column,
+                )
+            )
+            continue
+        problems.append(
+            MappingProblem(
+                SEVERITY_INFO,
+                "unreconstructible_tracked_column",
+                f"`scd2.tracked_columns` names {column!r}, which Jira keeps no change "
+                f"history for, so {ISSUE_SCD2_CHANGELOG} neither publishes it nor opens "
+                f"a version when it moves. {ISSUE_SCD2} still tracks it - read that "
+                "table for this column at a point in time.",
+                canonical_name=column,
+            )
+        )
+
+    if not kept:
+        problems.append(
+            MappingProblem(
+                SEVERITY_WARNING,
+                "empty_changelog_tracked_columns",
+                "no column in `scd2.tracked_columns` can be replayed from the changelog, "
+                f"so {ISSUE_SCD2_CHANGELOG} tracks every column it publishes instead. A "
+                "history keyed on nothing would collapse every issue to one row and look "
+                "like the table was working.",
+            )
+        )
+        return trackable, problems
+
+    return tuple(dict.fromkeys(kept)), problems
+
+
 # ---------------------------------------------------------------------------
 # Entry point for the pipeline modules
 # ---------------------------------------------------------------------------
@@ -458,6 +908,11 @@ def silver_config(spark: Any, module_file: str | None = None) -> SilverConfig:
 
 __all__ = [
     "AUDIT_COLUMNS",
+    "CHANGELOG_COMPUTED_COLUMNS",
+    "CHANGELOG_DERIVED_COLUMNS",
+    "CHANGELOG_IMMUTABLE_COLUMNS",
+    "CHANGELOG_OMITTED_COLUMNS",
+    "CHANGELOG_UNTRACKABLE_COLUMNS",
     "CHANGE_CATEGORY_SQL",
     "FIELD_MAPPING",
     "FIELD_MAPPING_ERROR",
@@ -465,14 +920,20 @@ __all__ = [
     "ISSUE_CURRENT",
     "ISSUE_LINK",
     "ISSUE_SCD2",
+    "ISSUE_SCD2_CHANGELOG",
     "ISSUE_WORKLOG",
+    "MODE_SET",
     "PAYLOAD_COLUMN",
     "PROBLEM_SCHEMA",
+    "SIDE_ID",
     "SILVER_FACTS",
+    "SYSTEM_CHANGELOG_SOURCES",
     "SYSTEM_COLUMNS",
     "SYSTEM_COLUMN_NAMES",
+    "ChangelogSource",
     "SilverConfig",
     "build_config",
+    "changelog_field_id_sql",
     "dimension_entities",
     "silver_config",
 ]
