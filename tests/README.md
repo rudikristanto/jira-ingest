@@ -8,6 +8,7 @@ python tests/test_registry_and_landing.py   # SPECS registry, reference coverage
 python tests/test_client.py                 # mock Jira: auth, 429 retry, 410, pagination, loop guard
 python tests/test_backfill.py               # window planning, kill/crash resumption
 python tests/test_reconcile.py              # delete safety: permission loss, quarantine, moves
+python tests/test_audit_log.py              # audit log: windows, offset paging, refused token
 ```
 
 `test_client.py` stands up a local HTTP server and asserts the client's
@@ -31,6 +32,16 @@ delete a whole project when a permission scheme changes. Test 1 is exactly that
 scenario and asserts zero tombstones; the rest cover the per-project ratio guard,
 quarantine across runs, cross-project moves, and a failed sweep. Run it after any
 change to `jira_lakehouse/extract/reconcile.py`.
+
+`test_audit_log.py` covers the one feed that is allowed to come back empty. A token
+with Browse Projects but not *Administer Jira* is refused by
+`/rest/api/3/auditing/record`, which is the common case rather than a fault, so the
+test asserts that all three refusal codes are logged and skipped, that the run stays
+intact, that the watermark does not move, and that the landing directory exists
+anyway. It also proves offset pagination neither skips nor duplicates a record —
+which only holds because every read is bounded at `run_start`, since the feed grows
+at the head — and that the entity is registered raw-only, with no curated table and
+no dimension view.
 
 `test_table_naming.py`, `test_reference_projection.py` and
 `test_child_projection.py` are the three that reach into

@@ -16,7 +16,7 @@ reasons and at very different cost:
   tables. Renaming them is cheap: they are materialized views and streaming
   targets that rebuild from the raw layer with no Jira calls.
 * **Raw** (`jira.raw_table_prefix` / `_suffix`, defaulting to `raw` and empty)
-  covers the 29 landing tables. Renaming these is not cheap. A rename drops the
+  covers the 30 landing tables. Renaming these is not cheap. A rename drops the
   old streaming table and creates a new one with a fresh Auto Loader checkpoint,
   so it re-reads every file in the Volume - and the AUTO CDC flows that consume
   the raw issues and worklog tables by stream reset with it. It is correct, and

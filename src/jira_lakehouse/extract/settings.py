@@ -51,6 +51,19 @@ class Settings:
     full_refresh_reference: bool = True
     initial_load_from: str | None = None  # ISO date, e.g. "2020-01-01"; None = all history
 
+    # --- Audit log ---
+    # Best-effort side feed, landed to raw_audit_log and published no further; see
+    # extract/audit.py. On by default because it costs one request per window and
+    # degrades to a log line when the token is refused. Turn it off for a site
+    # where the records are unwanted rather than unavailable - they carry author
+    # identity and originating IP addresses, which is a privacy decision, not a
+    # technical one.
+    audit_log: bool = True
+    # How far back the *first* audit-log run reaches. Not the start of history:
+    # Jira Cloud retains audit records for a plan-dependent period measured in
+    # months, so a longer reach only buys empty windows.
+    audit_log_initial_days: int = 365
+
     # --- Curated table naming ---
     # Must match the pipeline's jira.bronze_table_{prefix,suffix}. Only reconcile
     # reads a curated table, but it reads it to decide what to *delete*, so a
@@ -115,6 +128,23 @@ def build_settings(argv: list[str] | None = None) -> Settings:
     p.add_argument("--initial-load-from", default=None)
     p.add_argument("--full-refresh-reference", default="true")
     p.add_argument(
+        "--audit-log",
+        default="true",
+        help="Land /rest/api/3/auditing/record into raw_audit_log. On by default: it "
+        "costs one request per window and a token without the Administer Jira global "
+        "permission is refused, logged and skipped rather than failing the run. Pass "
+        "false for a site where the records are unwanted rather than unavailable - they "
+        "carry author identity and originating IP addresses.",
+    )
+    p.add_argument(
+        "--audit-log-initial-days",
+        type=int,
+        default=365,
+        help="How far back the first audit-log run reaches. Jira Cloud retains audit "
+        "records for a plan-dependent period measured in months, so a larger value only "
+        "buys windows that come back empty.",
+    )
+    p.add_argument(
         "--bronze-table-prefix",
         default="",
         help="Must match the pipeline's jira.bronze_table_prefix. Only reconcile "
@@ -147,6 +177,8 @@ def build_settings(argv: list[str] | None = None) -> Settings:
         requests_per_second=args.requests_per_second,
         initial_load_from=args.initial_load_from or None,
         full_refresh_reference=str(args.full_refresh_reference).lower() == "true",
+        audit_log=str(args.audit_log).lower() == "true",
+        audit_log_initial_days=args.audit_log_initial_days,
         max_deletes_per_run=args.max_deletes_per_run,
         delete_confirm_runs=args.delete_confirm_runs,
         bronze_table_prefix=args.bronze_table_prefix,

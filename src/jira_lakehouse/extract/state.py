@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 log = logging.getLogger(__name__)
@@ -101,6 +102,25 @@ class SyncState:
 
 
 # --------------------------------------------------------------------- time
+
+
+def parse_iso(value: Any) -> datetime | None:
+    """Parse an ISO-8601 string into an aware UTC instant, or None.
+
+    Used for both the values Jira sends (`created`, `updated`) and the ones
+    operators type into a job parameter (`initial_load_from`), so it has to accept
+    everything ISO-8601 allows: an offset, a `Z`, or a bare `2020-01-01` with no
+    time at all. `fromisoformat` handles all three on 3.11+. A naive value is read
+    as UTC rather than inheriting whatever timezone the container happens to have
+    - a container's local zone is not a fact about the data.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).astimezone(UTC)
 
 
 def floor_to_minute(dt: datetime) -> datetime:

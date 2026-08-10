@@ -42,7 +42,7 @@ from typing import Any
 from .client import JiraClient
 from .landing import LandingWriter
 from .settings import Settings
-from .state import SyncState, floor_to_minute, jql_timestamp, window_start
+from .state import SyncState, floor_to_minute, jql_timestamp, parse_iso, window_start
 
 log = logging.getLogger(__name__)
 
@@ -58,18 +58,6 @@ CHILD_FIELDS = {"comment", "worklog", "issuelinks", "attachment"}
 S_ISSUES = "issues"
 S_WORKLOGS = "issue_worklogs"
 S_WORKLOGS_DELETED = "issue_worklogs_deleted"
-
-
-def _iso(value: Any) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    # A bare date like "2020-01-01" is naive; treat it as UTC rather than
-    # inheriting whatever timezone the container happens to have.
-    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).astimezone(UTC)
 
 
 def plan_windows(
@@ -140,7 +128,7 @@ class IncrementalExtractor:
         if not issues:
             log.info("origin discovery: no issues visible, using %s", DEFAULT_BACKFILL_FROM.date())
             return DEFAULT_BACKFILL_FROM
-        created = _iso(((issues[0].get("fields") or {}).get("created")))
+        created = parse_iso((issues[0].get("fields") or {}).get("created"))
         if created is None:
             return DEFAULT_BACKFILL_FROM
         # Back off a day: `created` is offset-local and we would rather start
@@ -155,7 +143,7 @@ class IncrementalExtractor:
     def extract_issues(self) -> None:
         wm = self.state.watermark(S_ISSUES)
         if self.cfg.initial_load_from:
-            fallback = _iso(self.cfg.initial_load_from) or DEFAULT_BACKFILL_FROM
+            fallback = parse_iso(self.cfg.initial_load_from) or DEFAULT_BACKFILL_FROM
         elif wm is None:
             fallback = self._discover_origin()
         else:
@@ -356,7 +344,7 @@ class IncrementalExtractor:
         self._sync_worklog_deletes()
 
     def _worklog_since_ms(self, state_key: str) -> int:
-        fallback = _iso(self.cfg.initial_load_from) or DEFAULT_BACKFILL_FROM
+        fallback = parse_iso(self.cfg.initial_load_from) or DEFAULT_BACKFILL_FROM
         wm = self.state.watermark(state_key)
         start = window_start(wm, self.cfg.lookback, fallback)
         return max(int(start.timestamp() * 1000), 0)

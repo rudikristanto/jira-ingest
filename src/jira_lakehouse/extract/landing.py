@@ -93,6 +93,19 @@ class LandingWriter:
     ) -> None:
         self.write(entity, key, None, op="D", parent_key=parent_key)
 
+    def ensure_entity_dir(self, entity: str) -> None:
+        """Create `<root>/<entity>/` even though nothing may ever be written to it.
+
+        The pipeline gives every entity an Auto Loader stream over exactly this
+        directory, and a directory that has never received a file does not exist.
+        Entities that always land something never notice; one that may land
+        nothing at all - the audit log, refused on any site whose token lacks
+        *Administer Jira* - would otherwise point the stream at a path that is not
+        there. An empty directory is the honest version of the same fact, and it
+        reads as an empty table.
+        """
+        os.makedirs(f"{self.root}/{entity}", exist_ok=True)
+
     def flush(self) -> None:
         """Force every buffered record out into the entity directories.
 

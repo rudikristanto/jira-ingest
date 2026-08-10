@@ -26,6 +26,7 @@ Quick index — details below.
 | 20 | Concurrent runs corrupt watermarks | `max_concurrent_runs: 1` + `MERGE` | job YAML, `state.advance` |
 | 21 | Worklog feeds hide the last minute of changes | covered by the lookback overlap | `_worklog_feed` |
 | 22 | `/changelog/bulkfetch` dates history in epoch millis | parse the number, keep an ISO fallback | `20_issue_children.ts_epoch_or_iso` |
+| 23 | The audit log needs a permission nothing else does, pages by `offset`, and expires | best-effort feed, closed windows, retention-shaped floor | `extract/audit.py` |
 
 ---
 
@@ -257,6 +258,43 @@ wrong without anything failing.
 `ts_epoch_or_iso` decides on the value: a number is an epoch (milliseconds or,
 per Atlassian's own example, seconds - told apart by magnitude, since guessing
 wrong dates every change to 1970), anything else goes through the ISO parse.
+
+## 23. The audit log breaks three of the rules above at once
+
+`GET /rest/api/3/auditing/record` is the one endpoint here that is not like the
+others, in four ways:
+
+**It needs `ADMINISTER` global.** Everything else in this extractor is satisfied by
+Browse Projects, which is what §16 says the service account should have. This
+endpoint answers `403` to exactly that account. So a refusal here is the *expected*
+answer on a lot of sites rather than a fault, and `extract_audit_log` treats it
+that way: it logs a warning naming the permission and returns, and the run goes on
+to publish issues. Any other failure - a 5xx that outlives the client's retries,
+anything unforeseen - is logged as an error and skipped for the same reason. A side
+feed nothing joins to must not cost an hour of issue ingestion.
+
+**It pages by `offset`/`limit`, not `startAt`/`maxResults`.** Every other list
+endpoint in this codebase uses the latter, which is why `client.paginate_offset`
+does not fit and `audit.py` has its own loop.
+
+**And it grows at the head.** Records come back newest first, so an unbounded read
+shifts every row one place *down* as the site is used - the one movement an offset
+cursor cannot detect, and §10's problem arriving through a third door. Each read is
+therefore bounded at `run_start`, exactly as the issue windows are: a window that
+ends in the past cannot gain rows while we page it.
+
+**Records expire.** Jira Cloud keeps audit records for a plan-dependent retention
+period measured in months, then discards them. That makes a from-the-beginning
+backfill meaningless - windows before retention cost a request each to prove they
+are empty - so the first run's floor is `--audit-log-initial-days` (365) rather
+than the origin of the site. It is a ceiling on *effort*, not a claim about what
+Jira still holds.
+
+One more thing worth knowing before you ship this to a regulated site: audit
+records carry the actor's account id and the **originating IP address**
+(`remoteAddress`). That is a privacy decision as much as a technical one, which is
+why `--audit-log=false` exists for sites where the records are unwanted rather than
+unavailable.
 
 ## 20. Concurrency
 

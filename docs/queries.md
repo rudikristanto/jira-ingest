@@ -115,6 +115,40 @@ Other things the changelog unlocks cheaply: reopen counts
 (`field_name = 'status' AND to_value = 'Reopened'`), assignee churn, sprint
 scope-change (`field_name = 'Sprint'`), and estimate revisions.
 
+### `raw_audit_log`: the one table with no curated version
+
+Jira's own audit log — who changed a scheme, a permission, a user — is landed
+incrementally and published no further than the landing layer, so querying it means
+reading the envelope as well as the payload. Two things follow from that. **Take the
+newest row per `_key`**: every run re-reads a lookback overlap, so the same record id
+lands more than once, and the highest `_seq` is current. And **de-nest what you
+need** rather than expecting columns:
+
+```sql
+WITH current_records AS (
+  SELECT *, row_number() OVER (PARTITION BY _key ORDER BY _seq DESC) AS rn
+  FROM   main.bronze.raw_audit_log
+)
+SELECT payload:created::timestamp      AS created_at,
+       payload:category::string        AS category,
+       payload:summary::string         AS summary,
+       payload:authorAccountId::string AS author_account_id,
+       payload:objectItem.typeName::string AS object_type,
+       payload:objectItem.name::string     AS object_name,
+       payload:changedValues           AS changed_values   -- array, explode it
+FROM   current_records
+WHERE  rn = 1
+  AND  created_at > current_timestamp() - INTERVAL 30 DAYS
+ORDER  BY created_at DESC;
+```
+
+Empty is a legitimate answer: the endpoint needs the *Administer Jira* global
+permission, and a token without it is refused, logged and skipped rather than
+failing the run — see [Refused requests](#refused-requests) below and
+[jira-api-pitfalls.md §23](jira-api-pitfalls.md). Jira also discards audit records
+after a plan-dependent retention period, so this is a rolling window, not a history
+of the site.
+
 ---
 
 ## Part 2 — Monitoring
@@ -185,6 +219,21 @@ you can spot in the data.
 SELECT max(_extracted_at) AS last_landed, count(DISTINCT _run_id) AS runs
 FROM   main.bronze.raw_security_schemes
 WHERE  _extracted_at > current_timestamp() - INTERVAL 7 DAYS;
+```
+
+The audit log reports refusals the same way, and it is the one most likely to:
+
+```
+WARNING audit log: 403 from /rest/api/3/auditing/record - this token cannot read it …
+```
+
+There the WARNING is expected rather than alarming — the endpoint needs *Administer
+Jira*, which nothing else in the extractor does. The watermark is the corroboration,
+because a refusal never advances it while an empty window does:
+
+```sql
+SELECT watermark_utc, rows_landed, notes FROM main.bronze.jira_sync_state
+WHERE  entity = 'audit_log';
 ```
 
 ### Day-one sanity checks

@@ -114,7 +114,7 @@ rm -rf build dist src/*.egg-info          # see below before you skip this
 ruff check src tests                      # the pipeline sources live under src/ too
 python tests/test_client.py && python tests/test_registry_and_landing.py
 python tests/test_reference_projection.py && python tests/test_fieldmap.py
-python tests/test_table_naming.py
+python tests/test_table_naming.py && python tests/test_audit_log.py
 databricks bundle validate -t dev
 ```
 
@@ -180,6 +180,15 @@ A new per-issue child needs two edits: emit it in
 `20_issue_children.py`. It inherits snapshot-based child deletes and cascade
 deletes automatically. Silver's `30_dimensions.py` also iterates `specs.py`, so a
 new reference entity gains its dimension view on the same deploy.
+
+A **landing-only** entity — something worth archiving that nothing should join to,
+like the audit log — is a name in `RAW_ONLY_ENTITIES` plus the code that lands it.
+`00_raw.py` iterates `ALL_ENTITIES`, so the streaming table appears; `30_reference.py`
+and `30_dimensions.py` iterate `SPECS` and `FULL_REFRESH_ENTITIES`, so no curated
+table or dimension view is created and nothing downstream can come to depend on it.
+Land it with `LandingWriter.write` under the same envelope as everything else, and
+call `ensure_entity_dir` if the feed may legitimately land nothing at all — Auto
+Loader over a directory that has never existed is a broken path, not an empty table.
 
 ## Adding a custom field to silver
 

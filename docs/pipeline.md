@@ -75,7 +75,7 @@ tie, and AUTO CDC would pick one arbitrarily.
                      │
                      │  00_raw.py — Auto Loader, text + parse_json
                      ▼
-        bronze.raw_<entity>          29 append-only streaming tables
+        bronze.raw_<entity>          30 append-only streaming tables
         ┌──────────────────────┐     every payload ever landed, VARIANT
         │ _key _op _seq payload│     this is the replay buffer
         └──────────┬───────────┘
@@ -100,11 +100,14 @@ Curated child tables read `bronze.issues`, which creates a dependency edge — t
 engine refreshes `issues` first, then the children. You get that ordering for
 free; there is no scheduling to write.
 
+One of the 30 has no branch out of the diagram at all: `raw_audit_log` is landed and
+published no further, deliberately — see *Which entity uses what* in §5.
+
 ---
 
 ## 4. Layer 1 — `raw_*` (`00_raw.py`)
 
-One streaming table per entity, append-only, 29 of them, all with the identical
+One streaming table per entity, append-only, 30 of them, all with the identical
 schema.
 
 ### Why text + `parse_json` and not `cloudFiles.format=json`
@@ -394,6 +397,15 @@ raw_issue_worklogs → AUTO CDC SCD1 → issue_worklogs_scd → MV semi-join iss
 | A + B | `issue_worklogs` | `/worklog/deleted` + cascade |
 | B — snapshot per parent | `issue_comments`, `issue_links`, `issue_watchers`, `issue_field_values`, `issue_changelog` | absence from newest parent snapshot + cascade |
 | C — latest run | the other 22 | absence from newest full refresh |
+| none — landing only | `audit_log` (`raw_audit_log` and nothing further) | n/a; append-only, records are never deleted in Jira |
+
+`audit_log` is the one entity with no layer 2 at all — `RAW_ONLY_ENTITIES` in
+`specs.py`, with the reasoning. It is also the one landing table that may legitimately
+never receive a file, since its endpoint needs a permission the rest of the extractor
+does not, so the extractor creates the directory whether or not it can read the feed
+(`LandingWriter.ensure_entity_dir`). Auto Loader over a directory that has never
+existed is a broken source path; over an empty one it is an empty table, which is
+the honest answer.
 
 ---
 
@@ -405,7 +417,7 @@ same rule, from **three independent pairs** of bundle variables:
 | Layer | Variables | Defaults | Covers |
 |---|---|---|---|
 | Curated | `bronze_table_prefix` / `bronze_table_suffix` | `` / `` | `issues`, the five per-issue children, `issue_worklogs` (+ internal `issue_worklogs_scd`), the 22 reference tables |
-| Landing | `raw_table_prefix` / `raw_table_suffix` | `raw` / `` | the 29 streaming tables |
+| Landing | `raw_table_prefix` / `raw_table_suffix` | `raw` / `` | the 30 streaming tables |
 | Silver | `silver_table_prefix` / `silver_table_suffix` | `silver` / `` | the 11 silver facts and the 22 dimension views |
 
 Empty parts drop out with their separator. **There is no hardcoded `raw_` or
@@ -634,7 +646,7 @@ for _entity in ALL_ENTITIES:
 Decorating inside a bare loop closes over the loop variable, so every table ends up
 reading whichever entity happened to be last. The factory plus the default-argument
 binding gives each closure its own value. This is a documented LDP footgun and it
-fails silently — 29 tables, all containing the same data.
+fails silently — 30 tables, all containing the same data.
 
 Silver's `30_dimensions.py` iterates the same registry, for the same reason and
 with the same factory.

@@ -49,6 +49,16 @@ resources:
               - --backfill-chunk-days=${var.backfill_chunk_days}
               - --requests-per-second=${var.requests_per_second}
               - --initial-load-from=${var.initial_load_from}
+              # The audit log rides along on this task, landing raw_audit_log and
+              # nothing further. Both knobs default in the wheel, so these two lines
+              # are documentation rather than configuration - uncomment to change
+              # them. A token without the *Administer Jira* global permission is
+              # refused, logged and skipped; the run does not fail and the table
+              # stays empty. Set --audit-log=false for a site where the records are
+              # unwanted rather than unavailable: they carry the actor's identity and
+              # originating IP address.
+              # - --audit-log=true
+              # - --audit-log-initial-days=365
           environment_key: default
           # Transient Jira 5xx that outlive the client's own retries.
           max_retries: 2

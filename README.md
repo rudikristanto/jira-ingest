@@ -14,7 +14,7 @@ family into plain, queryable columns.
 | Auth | Basic auth with an unscoped API token (`email:token`) |
 | Transform | Lakeflow Declarative Pipelines, Python 3.12 |
 | Deploy | Declarative Automation Bundle via the VS Code extension |
-| Target | `<catalog>.bronze.*` — 29 raw + 30 curated + 33 `silver_*` |
+| Target | `<catalog>.bronze.*` — 30 raw + 30 curated + 33 `silver_*` |
 
 ---
 
@@ -53,6 +53,7 @@ semantics, and what is safe to prune.
                         │      • /changelog/bulkfetch              │
                         │      • /worklog/{updated,deleted,list}   │
                         │      • 22 reference endpoints            │
+                        │      • /auditing/record  (best effort)   │
                         │            │                             │
                         │            ▼  gzipped NDJSON             │
                         │   /Volumes/<cat>/bronze/jira_raw/<entity>│
@@ -130,6 +131,7 @@ src/jira_lakehouse/                  ← everything Python, one package
     state.py                         watermark table, JQL timestamp rendering
     incremental.py                   issues, children, changelog, worklogs
     full.py                          walks the reference registry
+    audit.py                         the audit log: best effort, raw table only
     reconcile.py                     delete detection
 
   silver/                            ← the silver vocabulary, importable, no spark
@@ -161,6 +163,7 @@ docs/
 tests/                               pure-Python, no Databricks or Jira needed
   test_client.py                     mock Jira: auth, 429 retry, 410, pagination
   test_registry_and_landing.py       reference coverage, timezones, envelope
+  test_audit_log.py                  windows, offset paging, and a refused token
   test_reference_projection.py       reference projections, stamps, key types
   test_fieldmap.py                   mapping precedence, extract grammar, conf files
   test_table_naming.py               prefix/suffix across all eight pipeline modules
@@ -271,7 +274,7 @@ pipeline cross-checks it.
 
 Three tiers, all in `bronze` as required, told apart by name.
 
-**`raw_<entity>` (29 streaming tables)** — append-only, every payload ever
+**`raw_<entity>` (30 streaming tables)** — append-only, every payload ever
 landed, `VARIANT` + envelope. This is your replay buffer and your audit trail.
 Never truncate it casually: it is what lets you re-derive every curated table
 without calling Jira again.
@@ -324,6 +327,32 @@ so clearing `silver_table_prefix`, or `raw_table_prefix` without setting a curat
 prefix, would publish two datasets under one name. The pipeline says so, naming
 the setting.
 
+**`raw_audit_log` — landing layer only.** One entity is deliberately published no
+further: Jira's own audit log, `/rest/api/3/auditing/record`, landed incrementally
+into `raw_audit_log` with no curated table and no silver view. Three reasons. It
+needs the **Administer Jira** global permission, which nothing else here does, so
+on a lot of sites it is legitimately empty — and a curated table nobody can fill
+invites queries that silently return nothing. Nothing joins to it: audit records
+are about configuration and people, not issues. And the questions people bring to
+it are ad-hoc — "who changed this permission scheme, and when" — rather than a
+projection worth freezing into columns. Query the payload, newest row per record:
+
+```sql
+SELECT payload:created::timestamp          AS created_at,
+       payload:summary::string             AS summary,
+       payload:authorAccountId::string     AS author_account_id,
+       payload:objectItem.name::string     AS object_name,
+       payload:changedValues               AS changed_values
+FROM   (SELECT *, row_number() OVER (PARTITION BY _key ORDER BY _seq DESC) AS rn
+        FROM   main.bronze.raw_audit_log)
+WHERE  rn = 1
+ORDER  BY created_at DESC;
+```
+
+A token without the permission is logged and skipped — the run carries on and
+publishes issues as usual, and the table stays empty rather than the job failing.
+See [§9](#9-runbook) for how to tell "empty" from "refused".
+
 Plus `jira_sync_state` — the extractor's watermark table. Owned by the extractor,
 not the pipeline, so a pipeline full refresh does not silently trigger a backfill.
 
@@ -371,6 +400,14 @@ Worklogs are the exception: `/worklog/updated` and `/worklog/deleted` take an
 epoch-millis `since`, so they get their own watermarks and their own real delete
 feed. Both are check-pointed **per page**, and they run *before* issues so a huge
 issue backfill cannot starve them.
+
+The audit log uses the same closed windows and its own watermark, for a different
+reason: that endpoint pages by `offset` and answers newest first, so an open-ended
+read shifts every row down as records arrive. Its *first* run reaches back
+`--audit-log-initial-days` (365) rather than to the beginning of history, because
+Jira Cloud discards audit records after a plan-dependent retention period measured
+in months and older windows can only come back empty. It also runs before issues,
+and it cannot fail the run.
 
 ### Backfill
 
@@ -570,6 +607,26 @@ reconcile task was not given the matching `--bronze-table-prefix` /
 this only bites hand-rolled job definitions. The error message quotes the name it
 resolved; compare it with what is actually in the schema.
 
+**`raw_audit_log` is empty**
+Two different situations, and the run log tells them apart in one line. A
+`WARNING` naming `401`/`403`/`404` means the token was **refused**: the endpoint
+needs the *Administer Jira* global permission, which nothing else in the extractor
+does, so grant it to the service account (or pass `--audit-log=false` in the job
+task to stop asking). No warning and `audit log: 0 record(s)` means the site
+genuinely logged nothing in the window. The watermark tells you the feed is alive
+either way — a refusal never advances it:
+
+```sql
+SELECT watermark_utc, rows_landed, notes FROM main.bronze.jira_sync_state
+WHERE entity = 'audit_log';
+```
+
+Nothing here can fail the job: audit records are a side feed, so a refusal, a 5xx
+or anything unforeseen is logged and skipped while issue ingestion continues. That
+is also why the table is not curated — see [§5](#5-what-lands-in-bronze). Records
+older than your plan's audit retention were never available; raising
+`--audit-log-initial-days` buys empty windows, not history.
+
 **Something is stuck in the delete quarantine**
 ```sql
 SELECT * FROM main.bronze.jira_delete_quarantine ORDER BY consecutive_misses DESC;
@@ -635,6 +692,10 @@ second without a workspace.
   more comments than the search response returned (typically >20).
 - **Sub-minute freshness is not achievable** — JQL has minute resolution and the
   search index is eventually consistent. Hourly is the honest target.
+- **The audit log is only as complete as the token and the plan allow.** Without
+  *Administer Jira* it is empty, and Jira Cloud discards audit records after a
+  plan-dependent retention period, so it can never be a full history of the site.
+  It also stops at `raw_audit_log` on purpose — no curated table, no silver view.
 - **`silver_issue_scd2` is *observed* state history**, at extraction granularity.
   Two changes to a tracked column between hourly runs produce one version, not
   two. `silver_issue_scd2_changelog` is the same shape replayed from Jira's own

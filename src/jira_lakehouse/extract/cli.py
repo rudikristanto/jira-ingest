@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import sys
 
+from .audit import extract_audit_log
 from .client import JiraClient
 from .full import extract_full
 from .incremental import extract_incremental
@@ -32,7 +33,7 @@ def _setup_logging() -> None:
 
 
 def extract(argv: list[str] | None = None) -> None:
-    """Hourly task: incremental issue family + full refresh of reference data."""
+    """Hourly task: audit log + incremental issue family + reference full refresh."""
     _setup_logging()
 
     cfg = build_settings(argv)
@@ -46,6 +47,12 @@ def extract(argv: list[str] | None = None) -> None:
     state = SyncState(cfg.state_table)
     try:
         with LandingWriter(cfg.landing_root, cfg.run_id) as writer:
+            # First, for the same reason worklogs run before issues: it is cheap
+            # and bounded, so putting it ahead of a potentially enormous issue
+            # backfill guarantees it makes progress every run rather than
+            # starving for days. It also cannot fail - see extract/audit.py - so
+            # nothing after it is at risk.
+            extract_audit_log(client, writer, state, cfg)
             extract_incremental(client, writer, state, cfg)
             if cfg.full_refresh_reference:
                 extract_full(client, writer)

@@ -276,6 +276,23 @@ INCREMENTAL_ENTITIES = (
     "issue_worklogs",
 )
 
+#: entities the extractor lands but that are deliberately published no further
+#: than the landing layer: a `raw_*` streaming table and nothing else - no
+#: curated bronze table, no silver view.
+#:
+#: `audit_log` is here for three reasons. It needs a permission the rest of the
+#: extractor does not (*Administer Jira*), so it is best-effort and frequently
+#: empty - see `extract/audit.py`. Nothing joins to it: audit records are about
+#: configuration and people, not issues, so it is not part of the issue spine
+#: and not a dimension of it. And the questions people bring to it - "who
+#: changed this permission scheme, and when" - are queries against the payload
+#: rather than a projection worth freezing into columns.
+#:
+#: `00_raw.py` iterates ALL_ENTITIES, so a name listed here still gets its
+#: landing table; `30_reference.py` and silver's `30_dimensions.py` iterate
+#: SPECS and FULL_REFRESH_ENTITIES, so neither of them ever sees it.
+RAW_ONLY_ENTITIES = ("audit_log",)
+
 FULL_REFRESH_ENTITIES = tuple(s.entity for s in SPECS if s.entity not in INTERNAL_ENTITIES)
 
-ALL_ENTITIES = INCREMENTAL_ENTITIES + FULL_REFRESH_ENTITIES
+ALL_ENTITIES = INCREMENTAL_ENTITIES + FULL_REFRESH_ENTITIES + RAW_ONLY_ENTITIES
