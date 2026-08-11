@@ -4,9 +4,10 @@ Everything under `src/jira_lakehouse/pipelines/bronze/`. This is the half of the
 system that turns files in a Volume into the tables people query. It never talks
 to Jira.
 
-If you only read one thing: there are **three curated table patterns**, and which
+If you only read one thing: there are **four curated table patterns**, and which
 one an entity uses is decided entirely by *how Jira tells us that something was
-deleted*. That single question explains every other design choice here.
+deleted*. That single question explains every other design choice here — including
+the fourth pattern, which is what you get when the answer is "it never is".
 
 > The same pipeline also builds the silver layer, from the sibling
 > `pipelines/silver/` directory. It is
@@ -24,7 +25,7 @@ deleted*. That single question explains every other design choice here.
 | Talks to Jira | yes | never |
 | Holds a watermark | yes (`jira_sync_state`) | no |
 | Knows about rate limits | yes | no |
-| Decides what a delete means | yes (`reconcile.py`) | no |
+| Decides what a delete means | yes (`audit.py`) | no |
 | Owns table schemas | no | yes |
 | Reruns are safe | yes (idempotent) | yes (deterministic from raw) |
 
@@ -75,26 +76,32 @@ tie, and AUTO CDC would pick one arbitrarily.
                      │
                      │  00_raw.py — Auto Loader, text + parse_json
                      ▼
-        bronze.raw_<entity>          29 append-only streaming tables
+        bronze.raw_<entity>          30 append-only streaming tables
         ┌──────────────────────┐     every payload ever landed, VARIANT
         │ _key _op _seq payload│     this is the replay buffer
         └──────────┬───────────┘
                    │
-      ┌────────────┼─────────────────────┬──────────────────────┐
-      │            │                     │                      │
-      ▼            ▼                     ▼                      ▼
- 10_issues.py   20_issue_children.py   20_… (worklogs)     30_reference.py
- AUTO CDC SCD1  latest snapshot        AUTO CDC SCD1       latest run
-      │          per parent + semi      + semi join            │
-      ▼          join                        │                 ▼
- bronze.issues        │                      ▼          bronze.projects
-   (the spine)        ▼               bronze.issue_worklogs    boards
-              bronze.issue_comments                            status …
-                     issue_changelog                           (22 tables)
-                     issue_links
-                     issue_watchers
-                     issue_field_values
+      ┌────────────┼──────────────┬─────────────────┬─────────────────┐
+      │            │              │                 │                 │
+      ▼            ▼              ▼                 ▼                 ▼
+ 10_issues.py  20_issue_       20_… (worklogs)  30_reference.py   40_audit.py
+ AUTO CDC SCD1  children.py    AUTO CDC SCD1    latest run        newest per
+      │        latest snapshot + semi join           │            record id
+      ▼        per parent            │               ▼                 │
+ bronze.issues + semi join           ▼        bronze.projects          ▼
+   (the spine)      │        bronze.issue_worklogs   boards     bronze.audit_
+                    ▼                                status …          records
+           bronze.issue_comments                     (22 tables)
+                  issue_changelog
+                  issue_links
+                  issue_watchers
+                  issue_field_values
 ```
+
+`bronze.issues` is the only one of those with an arrow back into the extractor:
+the audit sweep reads it to turn the issue *key* an `ISSUE_DELETE` record names
+into the numeric id everything is keyed on. It is the one curated table whose
+*name* the extractor depends on — see §5.5.
 
 Curated child tables read `bronze.issues`, which creates a dependency edge — the
 engine refreshes `issues` first, then the children. You get that ordering for
@@ -104,7 +111,7 @@ free; there is no scheduling to write.
 
 ## 4. Layer 1 — `raw_*` (`00_raw.py`)
 
-One streaming table per entity, append-only, 29 of them, all with the identical
+One streaming table per entity, append-only, 30 of them, all with the identical
 schema.
 
 ### Why text + `parse_json` and not `cloudFiles.format=json`
@@ -160,13 +167,14 @@ Three things depend on it:
 1. **Replay.** Change a projection, full-refresh the curated table, and it
    rebuilds from raw with zero Jira calls.
 2. **Delete audit.** Tombstones are removed from `issues` but live forever in
-   `raw_issues` — the only record that a deletion happened. Pair it with
-   `bronze.jira_delete_quarantine` to see what is *pending* deletion.
+   `raw_issues` — the record that our side of a deletion happened. Pair it with
+   `bronze.audit_records WHERE is_issue_delete` for Jira's side: who deleted it,
+   when, and from which address.
 3. **Debugging.** When a column is null, you can see the payload it came from.
 
 ---
 
-## 5. Layer 2 — the three patterns
+## 5. Layer 2 — the four patterns
 
 ### The decision rule
 
@@ -175,6 +183,7 @@ Three things depend on it:
 > - *It has a delete feed, or we synthesise tombstones* → **Pattern A: AUTO CDC**
 > - *We re-fetch the parent's whole collection each time* → **Pattern B: latest snapshot per parent**
 > - *We re-read the entire entity every run* → **Pattern C: latest run**
+> - *It is never deleted at all* → **Pattern D: newest row per key**
 
 Everything else follows.
 
@@ -194,17 +203,25 @@ dp.create_auto_cdc_flow(
 )
 ```
 
-Used where a real delete signal exists: issues (tombstones from `reconcile.py`)
-and worklogs (`/worklog/deleted`). AUTO CDC keeps the row with the highest
-sequence per key, and `apply_as_deletes` turns a tombstone into an actual row
-removal rather than a soft-delete flag.
+Used where a real delete signal exists: issues (tombstones written by `audit.py`
+from the `ISSUE_DELETE` records in Jira's audit log) and worklogs
+(`/worklog/deleted`). AUTO CDC keeps the row with the highest sequence per key,
+and `apply_as_deletes` turns a tombstone into an actual row removal rather than a
+soft-delete flag.
 
 Three consequences worth internalising:
 
 - **Out-of-order arrival is fine.** The outcome is "highest sequence wins", so
   replaying the whole raw history in any order converges to the same state.
-- **A false-positive tombstone self-heals.** The next incremental run re-lands the
-  issue with a higher sequence and it reappears. No manual repair.
+- **A tombstone written in error self-heals.** The next incremental run re-lands
+  the issue with a higher sequence and it reappears. No manual repair. That is
+  also what restores an issue somebody pulled back out of the project trash.
+  The same rule read the other way is why the extractor runs the audit sweep
+  *after* the issue extraction: a stale search hit for a just-deleted issue would
+  otherwise land second and undo the tombstone.
+- **A tombstone for a key the table does not hold is a no-op.** Nothing matches,
+  nothing is deleted, no error. This is what happens when an issue is created and
+  deleted between two runs.
 - **`except_column_list=["_op"]`** keeps the control column out of the published
   table. `_seq`, `_row_seq` and `_extracted_at` are deliberately kept — they are
   how you answer "when did we last see this row".
@@ -386,14 +403,40 @@ raw_issue_worklogs → AUTO CDC SCD1 → issue_worklogs_scd → MV semi-join iss
 
 `issue_worklogs_scd` is internal plumbing; query `issue_worklogs`.
 
+### Pattern D — newest row per key (`bronze.audit_records`)
+
+```python
+return (
+    spark.read.table("raw_audit_records")
+    .selectExpr("*", "row_number() OVER (PARTITION BY _key "
+                     "ORDER BY _seq DESC, _row_seq DESC) AS _rn")
+    .where("_rn = 1")
+    .selectExpr(*AUDIT_COLS)
+)
+```
+
+The audit log is the one entity where the decision rule's question has no answer:
+records are immutable and Jira never deletes them — they age out of the retention
+window instead, and a record that has aged out is not "deleted", it is simply
+outside every window we will ever ask for.
+
+So there is no delete mechanism to build, and the only work left is
+de-duplication. The same record lands more than once by design: every run re-reads
+the `lookback` overlap, and a sweep that had to bisect a window shares the seam
+between the halves, so a record can arrive twice *within one run* as well as
+across runs. `_seq` is constant per run and `_row_seq` breaks ties inside it, so
+newest-wins on the pair collapses both cases. The rows are identical either way —
+what would otherwise break is `COUNT(*)`.
+
 ### Which entity uses what
 
 | Pattern | Tables | Delete mechanism |
 |---|---|---|
-| A — AUTO CDC SCD1 | `issues` | tombstones from the per-project reconcile sweep |
+| A — AUTO CDC SCD1 | `issues` | tombstones from `ISSUE_DELETE` audit records |
 | A + B | `issue_worklogs` | `/worklog/deleted` + cascade |
 | B — snapshot per parent | `issue_comments`, `issue_links`, `issue_watchers`, `issue_field_values`, `issue_changelog` | absence from newest parent snapshot + cascade |
-| C — latest run | the other 22 | absence from newest full refresh |
+| C — latest run | the 22 reference tables | absence from newest full refresh |
+| D — newest per key | `audit_records` | none; the records are immutable |
 
 ---
 
@@ -404,8 +447,8 @@ same rule, from **three independent pairs** of bundle variables:
 
 | Layer | Variables | Defaults | Covers |
 |---|---|---|---|
-| Curated | `bronze_table_prefix` / `bronze_table_suffix` | `` / `` | `issues`, the five per-issue children, `issue_worklogs` (+ internal `issue_worklogs_scd`), the 22 reference tables |
-| Landing | `raw_table_prefix` / `raw_table_suffix` | `raw` / `` | the 29 streaming tables |
+| Curated | `bronze_table_prefix` / `bronze_table_suffix` | `` / `` | `issues`, the five per-issue children, `issue_worklogs` (+ internal `issue_worklogs_scd`), `audit_records`, the 22 reference tables |
+| Landing | `raw_table_prefix` / `raw_table_suffix` | `raw` / `` | the 30 streaming tables |
 | Silver | `silver_table_prefix` / `silver_table_suffix` | `silver` / `` | the 11 silver facts and the 22 dimension views |
 
 Empty parts drop out with their separator. **There is no hardcoded `raw_` or
@@ -453,17 +496,18 @@ Two things stay out of both pairs:
 - **The temporary views** `issue_changes` and `worklog_changes` are not tables in
   the schema, so there is nothing to rename — and they stay the `source` of their
   `AUTO CDC` flows while the `target` follows.
-- **`jira_sync_state` and `jira_delete_quarantine`** belong to the extractor, not
-  the pipeline. Renaming them would orphan a watermark.
+- **`jira_sync_state`** belongs to the extractor, not the pipeline. Renaming it
+  would orphan every watermark.
 
 ### The one place a rename leaves the pipeline
 
-`reconcile.py` reads the curated `issues` table — it is how it learns which
-issues bronze believes exist — so it has to resolve the same name the pipeline
-published. It is a job task, not a pipeline flow, so it cannot see
-`jira.bronze_table_prefix`; it takes `--bronze-table-prefix` /
-`--bronze-table-suffix` instead, and `resources/jira_lakehouse.job.yml` feeds both
-from the **same bundle variables** the pipeline uses:
+The audit sweep in `extract/audit.py` reads the curated `issues` table. An
+`ISSUE_DELETE` audit record names the issue by **key**, and everything here is
+keyed on the numeric **id**, so that table is where the two are joined up. It is a
+job task, not a pipeline flow, so it cannot see `jira.bronze_table_prefix`; it
+takes `--bronze-table-prefix` / `--bronze-table-suffix` instead, and
+`resources/jira_lakehouse.job.yml` feeds both from the **same bundle variables**
+the pipeline uses:
 
 ```yaml
 - --bronze-table-prefix=${var.bronze_table_prefix}
@@ -471,15 +515,15 @@ from the **same bundle variables** the pipeline uses:
 ```
 
 So on a bundle deploy the two cannot drift. A hand-rolled job definition can
-still get it wrong, and that used to be a silent failure — reconcile logged a
-warning, found nothing to compare against, and reported a clean run with zero
-deletes while delete detection was simply not happening. It now refuses:
+still get it wrong, and it would be a silent failure — every delete becoming an
+unresolvable key, logged one line at a time, while the run reports success. It
+refuses instead:
 
 ```
 cannot read main.bronze.issues: [TABLE_OR_VIEW_NOT_FOUND] … The extractor has
 landed issues before, so this is not a first run and the table should exist.
-The usual cause is a naming mismatch … Reconciliation is refusing to continue
-rather than report zero deletes it never looked for.
+The usual cause is a naming mismatch … Delete detection is refusing to continue
+rather than drop deletes it could not look up.
 ```
 
 The `jira_sync_state` watermark is what separates that from a genuine first run,
@@ -522,13 +566,13 @@ RAW_ISSUES = raw_name("issues")              # -> landing_issues_hist
 CURRENT    = silver_name("issue_current")    # -> slv_issue_current_v3
 ```
 
-`tests/test_table_naming.py` executes all eight transformation modules against a
+`tests/test_table_naming.py` executes all nine transformation modules against a
 stubbed `spark`, *calls every flow body* (module-level execution alone never
 reaches the reads), and across nine configurations asserts that each knob moves
 only its own layer, that the defaults still produce today's names, that
 colliding namespaces are refused, and that **no read points at a table nobody
 defines**. That last check is the one that matters — it catches all three failure
-modes above, across all 65 tables.
+modes above, across all 91 tables.
 
 ---
 
@@ -553,10 +597,12 @@ step 2 re-lands the collection *without* `554`, so at step 4 it is not in the
 newest snapshot and vanishes from the curated table. The deletion propagated with
 zero API support.
 
-And if the **issue** is deleted: the daily reconcile confirms it is missing from
-its project's sweep on two consecutive runs, then writes
-`{_entity: issues, _key: "10042", _op: "D"}`. AUTO CDC removes it from
-`bronze.issues`, and at step 5 every one of its children fails the semi-join.
+And if the **issue** is deleted: the next run's audit sweep reads an
+`ISSUE_DELETE` record naming `ABC-7`, resolves that key to `10042` against
+`bronze.issues`, and writes `{_entity: issues, _key: "10042", _op: "D"}` — after
+the issue extraction in the same run, so nothing can outrank it. AUTO CDC removes
+it from `bronze.issues`, and at step 5 every one of its children fails the
+semi-join.
 
 ---
 
@@ -634,7 +680,7 @@ for _entity in ALL_ENTITIES:
 Decorating inside a bare loop closes over the loop variable, so every table ends up
 reading whichever entity happened to be last. The factory plus the default-argument
 binding gives each closure its own value. This is a documented LDP footgun and it
-fails silently — 29 tables, all containing the same data.
+fails silently — 30 tables, all containing the same data.
 
 Silver's `30_dimensions.py` iterates the same registry, for the same reason and
 with the same factory.
@@ -713,8 +759,8 @@ at the granularity the extractor ran at. `silver_issue_scd2_changelog` replays
 `raw_issue_changelog` into the same shape and does not have that gap, at the cost
 of publishing only the columns Jira keeps history for. Bronze stays SCD1
 deliberately: `issues` is what every child table semi-joins for cascade deletes
-and what `reconcile.py` compares against, and neither wants a table with two rows
-per key.
+and what the audit sweep resolves issue keys against, and neither wants a table
+with two rows per key.
 
 **Change a child's delete semantics** — that is a pattern change, not a column
 change. Re-read §5 first; the pattern encodes an assumption about how the

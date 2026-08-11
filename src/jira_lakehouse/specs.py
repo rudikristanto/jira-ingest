@@ -265,7 +265,10 @@ SPECS: list[FullSpec] = [
 #: entities whose rows are only needed for fan-out and are not published
 INTERNAL_ENTITIES = {"_groups", "_project_roles"}
 
-#: entities produced by the incremental extractor
+#: entities produced by the watermarked extractors: the issue family, and the
+#: audit log the issue deletes are read out of. Not a FullSpec between them -
+#: these have a "changed since" filter and a watermark, which is the whole
+#: distinction this registry draws.
 INCREMENTAL_ENTITIES = (
     "issues",
     "issue_field_values",
@@ -274,6 +277,7 @@ INCREMENTAL_ENTITIES = (
     "issue_links",
     "issue_watchers",
     "issue_worklogs",
+    "audit_records",
 )
 
 FULL_REFRESH_ENTITIES = tuple(s.entity for s in SPECS if s.entity not in INTERNAL_ENTITIES)

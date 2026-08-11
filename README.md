@@ -14,7 +14,7 @@ family into plain, queryable columns.
 | Auth | Basic auth with an unscoped API token (`email:token`) |
 | Transform | Lakeflow Declarative Pipelines, Python 3.12 |
 | Deploy | Declarative Automation Bundle via the VS Code extension |
-| Target | `<catalog>.bronze.*` — 29 raw + 30 curated + 33 `silver_*` |
+| Target | `<catalog>.bronze.*` — 30 raw + 31 curated + 30 `silver_*` |
 
 ---
 
@@ -52,6 +52,7 @@ semantics, and what is safe to prune.
         └──────────────►│      • /search/jql  (issues, closed win) │
                         │      • /changelog/bulkfetch              │
                         │      • /worklog/{updated,deleted,list}   │
+                        │      • /auditing/record  (deletes, last) │
                         │      • 22 reference endpoints            │
                         │            │                             │
                         │            ▼  gzipped NDJSON             │
@@ -68,7 +69,8 @@ semantics, and what is safe to prune.
                         │        │                                 │
                         │        ├─ AUTO CDC SCD1 ─► bronze.issues │
                         │        ├─ latest-snapshot MVs ─► children│
-                        │        └─ latest-run MVs ─► reference    │
+                        │        ├─ latest-run MVs ─► reference    │
+                        │        └─ newest-per-id ─► audit_records │
                         │                  │                       │
                         │  conf/<env>.yml  ▼   the silver layer    │
                         │   custom field ─► silver_issue_current   │
@@ -77,12 +79,12 @@ semantics, and what is safe to prune.
                         │                            changelog     │
                         │                  + facts and dimensions  │
                         └──────────────────────────────────────────┘
-
-  ┌──────────────────────────────────────────────────────────────┐
-  │  Lakeflow job: jira-bronze-reconcile (serverless, daily)      │
-  │  full id sweep → verify each suspect → write tombstones       │
-  └──────────────────────────────────────────────────────────────┘
 ```
+
+One job, not two. Issue deletes used to need a second, daily job that swept every
+project's live issue ids and diffed them against bronze; the audit log reports
+deletions directly, so that job is gone. [§7](#7-how-deletes-work) is the whole
+story, and it is worth reading before anything else here.
 
 Silver lives in the **same pipeline**, second folder. It reads bronze tables, so
 the reads create the dependency edges and the engine refreshes `issues` before
@@ -115,7 +117,7 @@ conf/                                ← the per-environment custom field mappin
   dev.yml  uat.yml  prd.yml          canonical names → customfield_NNNNN, per project
 
 resources/
-  jira_lakehouse.job.yml             hourly ingest job + daily reconcile job
+  jira_lakehouse.job.yml             the hourly ingest job
   jira_lakehouse.pipeline.yml        serverless declarative pipeline
 
 src/jira_lakehouse/                  ← everything Python, one package
@@ -123,14 +125,14 @@ src/jira_lakehouse/                  ← everything Python, one package
   specs.py                           declarative registry of the 22 reference tables
 
   extract/                           ← the wheel's job side: Jira → the Volume
-    cli.py                           jira-extract / jira-reconcile entrypoints
+    cli.py                           the jira-extract entrypoint
     settings.py                      job params + secret resolution
     client.py                        HTTP: auth, throttle, retry, both paginations
     landing.py                       NDJSON envelope + staged writes to the Volume
     state.py                         watermark table, JQL timestamp rendering
     incremental.py                   issues, children, changelog, worklogs
     full.py                          walks the reference registry
-    reconcile.py                     delete detection
+    audit.py                         the audit log, and the deletes read out of it
 
   silver/                            ← the silver vocabulary, importable, no spark
     fieldmap.py                      conf/<env>.yml: loading, precedence, SQL grammar
@@ -142,6 +144,7 @@ src/jira_lakehouse/                  ← everything Python, one package
     20_issue_children.py             comments, links, watchers, field values,
                                      changelog, worklogs
     30_reference.py                  the 22 lookup tables
+    40_audit.py                      the audit log, deduped per record id
 
   pipelines/silver/                  ← the same pipeline, layer 2
     00_field_map.py                  resolved mapping + mapping-error tables
@@ -163,10 +166,11 @@ tests/                               pure-Python, no Databricks or Jira needed
   test_registry_and_landing.py       reference coverage, timezones, envelope
   test_reference_projection.py       reference projections, stamps, key types
   test_fieldmap.py                   mapping precedence, extract grammar, conf files
-  test_table_naming.py               prefix/suffix across all eight pipeline modules
+  test_table_naming.py               prefix/suffix across all nine pipeline modules
+  test_audit.py                      the delete path: ceiling, key lookup, run order
 ```
 
-> **`pipelines/` is in the package but not in the wheel.** Those eight files are
+> **`pipelines/` is in the package but not in the wheel.** Those nine files are
 > *executed* by the pipeline runtime as notebooks — `spark` is injected, there is
 > no `__file__`, and the leading digits mean `import` could not reach them anyway.
 > They live under `src/jira_lakehouse/` so all the Python is in one place, and
@@ -189,7 +193,7 @@ tests/                               pure-Python, no Databricks or Jira needed
 
 > **Files renamed, resource identifiers not.** The paths above are all
 > `jira_lakehouse` / `bronze`, but inside the YAML the bundle resource *keys* are
-> still `jira_bronze_ingest`, `jira_bronze_reconcile` and `jira_bronze`, and the
+> still `jira_bronze_ingest` and `jira_bronze`, and the
 > deployed names are still `jira-bronze-*`. That asymmetry is deliberate, not a
 > half-finished rename. File names are local — `databricks.yml` includes
 > `resources/*.yml` by glob, so moving a file changes nothing. A resource *key*
@@ -207,6 +211,15 @@ tokens → Create API token*. Unscoped, so it inherits the creating user's
 permissions — that user's project visibility *is* your ingestion scope. Use a
 dedicated service account with Browse Projects on everything you want, not a
 person's account. If the token owner leaves, the pipeline stops.
+
+> **The account also needs the `Administer Jira` global permission.**
+> `/rest/api/3/auditing/record` requires it, and that endpoint is how issue
+> deletes are detected ([§7](#7-how-deletes-work)) — without it the run fails
+> rather than quietly stopping deleting. It is a real widening of what that token
+> can do, so it is worth deciding deliberately: grant it to a service account that
+> exists only for this, never to a person's token. Several reference endpoints
+> (`/issuesecurityschemes`, `/permissionscheme`, `/applicationrole`) want the same
+> permission and merely degrade without it.
 
 **b. Databricks secrets.**
 
@@ -271,16 +284,17 @@ pipeline cross-checks it.
 
 Three tiers, all in `bronze` as required, told apart by name.
 
-**`raw_<entity>` (29 streaming tables)** — append-only, every payload ever
+**`raw_<entity>` (30 streaming tables)** — append-only, every payload ever
 landed, `VARIANT` + envelope. This is your replay buffer and your audit trail.
 Never truncate it casually: it is what lets you re-derive every curated table
 without calling Jira again.
 
-**Curated tables (29)** — the ones you query.
+**Curated tables (31)** — the ones you query.
 
 | Table | Model | Notes |
 |---|---|---|
 | `issues` | SCD1 via `AUTO CDC` | keyed on numeric issue **id** |
+| `audit_records` | newest row per record id | the whole Jira audit log, every category. `is_issue_delete` is what tombstoned an issue — *extra vs. the managed connector* |
 | `issue_changelog` | latest snapshot per issue | one row per changed field per transition — *extra vs. the managed connector* |
 | `issue_comments` | latest snapshot per issue | body kept as ADF `VARIANT` |
 | `issue_field_values` | latest snapshot per issue | one row per populated system/custom field |
@@ -288,6 +302,12 @@ without calling Jira again.
 | `issue_watchers` | latest snapshot per issue | only fetched when `watchCount > 0` |
 | `issue_worklogs` | SCD1 + cascade | real deletes from `/worklog/deleted` |
 | `projects`, `boards`, `sprints`, `project_board`, `project_components`, `version`, `project_categories`, `project_roles`, `project_role_actor`, `project_permissions`, `permission_schemes`, `security_schemes`, `security_level`, `issue_fields`, `issue_types`, `status`, `status_category`, `priority`, `resolutions`, `users`, `user_group`, `application_roles` | full refresh, latest run wins | 22 tables from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
+
+`audit_records` is a genuinely useful table beyond the delete feed it was added
+for. Permission scheme edits, project configuration, role and group membership,
+user deactivation — none of that is visible anywhere else in the model, and it is
+usually the answer when somebody asks why a project's issue count moved without
+anyone touching an issue.
 
 **`silver_*` (30 tables)** — standardised and reshaped for querying. Custom field
 numbers are resolved out of the way by `conf/<env>.yml`, so a query written
@@ -333,8 +353,8 @@ configurable tracked-column set — see [docs/silver.md §4](docs/silver.md).
 `silver_issue_scd2_changelog` replays Jira's own changelog into the same shape,
 so a change that happened between two runs is a version there and is invisible on
 the first. Bronze deliberately stays SCD1: one current row per issue is what every
-child table semi-joins for cascade deletes, and what `reconcile.py` compares
-against.
+child table semi-joins for cascade deletes, and what the audit sweep resolves a
+deleted issue's key against.
 
 ---
 
@@ -367,10 +387,18 @@ Four decisions are packed into that, and each one is load-bearing:
   SELECT * FROM main.bronze.jira_sync_state ORDER BY entity;
   ```
 
-Worklogs are the exception: `/worklog/updated` and `/worklog/deleted` take an
-epoch-millis `since`, so they get their own watermarks and their own real delete
-feed. Both are check-pointed **per page**, and they run *before* issues so a huge
-issue backfill cannot starve them.
+Two entities do not use JQL and so do not use that window verbatim, but both keep
+its shape — a closed upper bound, their own watermark, a check-point per unit of
+work:
+
+- **Worklogs.** `/worklog/updated` and `/worklog/deleted` take an epoch-millis
+  `since`, so they get their own watermarks and their own real delete feed. Both
+  are check-pointed **per page**, and they run *before* issues so a huge issue
+  backfill cannot starve them.
+- **The audit log.** `/auditing/record` takes ISO-8601 `from`/`to`, so it needs
+  none of the JQL timezone or minute-resolution machinery. It is check-pointed per
+  window, and windows are bisected when they hold more records than the endpoint
+  will return. It runs *after* issues, which [§7](#7-how-deletes-work) explains.
 
 ### Backfill
 
@@ -405,14 +433,24 @@ Track it with `notes` in `jira_sync_state`, which carries `window=<from>..<to>
 
 This is the hardest part of the system, so it gets its own section.
 
-Jira Cloud has **no "issues deleted since X" endpoint**. Webhooks would solve it
-but need a public HTTPS receiver, which we do not have. So deletes are found by
-reconciliation — and reconciliation has one very sharp edge.
+Jira Cloud has **no "issues deleted since X" endpoint**, and webhooks would need a
+public HTTPS receiver we do not have. What it does have is an audit log, and the
+audit log records deletions:
 
-### Jira refuses to tell you *why* an issue is missing
+```json
+{ "id": 56466, "summary": "Deleted Jira issue", "category": "issue",
+  "created": "2026-08-06T07:48:49.976+0000",
+  "authorAccountId": "5b10a2844c20165700ede21g",
+  "objectItem": { "name": "UTS-3", "typeName": "ISSUE_DELETE" } }
+```
 
-`GET /rest/api/3/issue/{id}` returns **404 "Issue does not exist or you do not
-have permission to see it."** for all of:
+That is **positive evidence**, and it is the whole design. Everything below
+follows from having it rather than having to infer it.
+
+### Why not reconciliation, which is the obvious approach
+
+Because `GET /rest/api/3/issue/{id}` returns **404 "Issue does not exist or you do
+not have permission to see it."** for all of:
 
 - the issue was deleted;
 - the token lost Browse Projects on that project;
@@ -421,45 +459,76 @@ have permission to see it."** for all of:
 - it is a JSM issue and the account lost agent access.
 
 The conflation is deliberate — a 403 would leak the fact that the issue exists.
-**A per-issue probe therefore cannot distinguish deletion from permission loss.**
-Any design that treats 404 as "deleted" will erase a project's history the first
-time somebody edits a permission scheme, and will do it silently.
+**A per-issue probe cannot distinguish deletion from permission loss**, and
+neither can a sweep: an issue that stops coming back from a search looks identical
+either way. Any design that treats absence as deletion will erase a project's
+history the first time somebody edits a permission scheme.
 
-### So we decide at the project level, then wait
+This repository used to do exactly that, carefully — per-project sweeps, an 80%
+ratio floor per project, skipping projects it could not see, and a quarantine that
+held candidates for two consecutive runs before acting. All of that machinery
+existed to manage an ambiguity the audit log does not have. A permission change
+does not write an `ISSUE_DELETE` record. So the sweep, the guardrails, the
+quarantine table and `delete_confirm_runs` are gone, along with the second daily
+job that ran them.
 
-Permission changes happen at a granularity we *can* observe — a project, a role, a
-security scheme. Four layers:
+### What happens instead
 
-**1. Sweep per project.** `project = "ABC" ORDER BY created ASC` with
-`fields: ["id"]`, 1000 ids per page. Bounded JQL (which enhanced search wants
-anyway) and it tells us that project's live population.
+Once per hourly run, after the issue extraction:
 
-**2. Guard per project, not globally.** If a project's live count drops below 80%
-of what bronze holds, that is a permission or configuration change — skip it and
-alert. A global check cannot catch this: losing one project out of ten is a 10%
-drop, nowhere near any sane global threshold, and every issue in it would be
-tombstoned.
+**1. Read the window.** `GET /rest/api/3/auditing/record` bounded by `from`/`to`,
+the same closed-window, check-pointed shape the issue extractor uses, with its own
+watermark. **Every** record is landed, not just the issue ones — see
+`bronze.audit_records` in [§5](#5-what-lands-in-bronze).
 
-**3. Skip what we cannot see.** A project absent from `/project/search` is either
-deleted or hidden, and we cannot tell which, so we do nothing. Same for a sweep
-that errors — "I could not look" is never read as "there is nothing there".
+**2. Split when the window is too big.** The endpoint caps at 1000 records per
+query and has no cursor, so a window reporting more is bisected and re-read as two
+halves until each fits. `total` is honest, so this cannot silently truncate.
 
-**4. Quarantine.** An issue must be missing on `delete_confirm_runs` (default 2)
-*consecutive* runs before it is tombstoned. Index lag, an in-flight move and a
-brief permission blip all resolve within a run; a real deletion does not. This is
-what keeps the residual single-issue cases — an issue security level applied to
-one ticket — from being destructive.
+**3. Resolve the key.** `objectItem.name` is the issue **key**, and every table
+here is keyed on the numeric **id** because keys move between projects. The
+mapping comes from `bronze.issues`; `objectItem.id` is used instead when Jira
+populates it. A key that resolves to nothing, or to two ids, is counted and
+logged, never guessed at.
 
-Before tombstoning we also check the **global** live set: an issue missing from
-its recorded project has usually moved, not died, and we swept every project
-anyway so the check is free.
+**4. Tombstone.** One landed record with `_op = "D"`, and no waiting: the evidence
+is unambiguous, so there is nothing to confirm across runs.
+
+The ordering in step 1 is load-bearing. Jira's search index is eventually
+consistent and every run re-reads a 90-minute overlap, so a run can still see an
+issue that was deleted minutes ago. `AUTO CDC` sequences on `(_seq, _row_seq)`, so
+whichever landed *last* wins — write the tombstone first and that stale search hit
+resurrects the issue. `jira-extract` therefore runs the audit sweep after the
+issue extraction, always.
+
+### The three things this does not cover
+
+Stated plainly, because there is no longer a sweep behind it to catch them.
+
+**Audit retention.** Site retention is configurable at 1, 3 or 6 months. An
+ingestion outage longer than that loses those deletes permanently — the records
+expire before anything reads them. Treat a long outage as a correctness incident,
+not just a freshness one.
+
+**Project deletion.** Deleting a project is one administrative action, and there
+is no reason to expect one `ISSUE_DELETE` record per issue in it. Its issues stay
+in `bronze.issues`. The audit record is there in `bronze.audit_records` —
+[§9](#9-runbook) has the query and the fix.
+
+**Moved and then deleted between two runs.** The audit record names the key the
+issue had when it died; bronze still holds the one it had before the move, so the
+lookup misses. Rare, and it needs both events inside one hour.
 
 ### After that
 
 **Tombstones** are ordinary landed records with `_op = "D"`, so `apply_as_deletes`
 in `AUTO CDC` turns them into real row removals. Because the sequence is
-extraction order, a false positive **self-heals**: the next incremental run
-re-lands the issue with a higher sequence and it comes back.
+extraction order, a tombstone written in error **self-heals**: the next incremental
+run re-lands the issue with a higher sequence and it comes back. That is also what
+restores an issue somebody pulled back out of the project trash.
+
+A tombstone for an id the table does not hold is a **no-op** — nothing matches,
+nothing is deleted, no error.
 
 **Cascade deletes** are declarative. Every child table `leftsemi`-joins
 `bronze.issues`, so when an issue disappears its comments, links, watchers, field
@@ -473,6 +542,7 @@ snapshot.
 
 **Issue moves** are handled by not handling them. A move changes the key but keeps
 the numeric id, and every table is keyed on the id — so a move is just an update.
+The one place a move is visible at all is the audit sweep's key lookup, above.
 
 **Reference data deletes** are free: those entities are re-read in full every run,
 and the curated view is "the newest run's rows".
@@ -550,33 +620,74 @@ tables — they rebuild from bronze and the landing tables with no Jira calls. T
 that: a canonical name in one and not another is a column that appears and
 disappears with the deploy target.
 
-**Reconcile skipped projects**
-Expected and protective — check `notes` in `jira_sync_state` for
-`issues_reconcile`, which carries the full stat block. `projects_skipped_ratio`
-or `projects_skipped_invisible` above zero means the token's visibility changed.
-Check, in order: is the token still valid; did the service account lose Browse
-Projects; was an issue security scheme added; was a project archived (we pass
-`status=live,archived`, so archiving alone is not the cause). Nothing was deleted
-for those projects — fix the permission and the next run proceeds normally.
+**Audit the deletes**
+Every delete the pipeline applied has a record on both sides. Jira's:
 
-**Reconcile fails with "cannot read … this is not a first run"**
-It is refusing to reconcile against a table it cannot see, rather than reporting
-zero deletes it never looked for. Two causes. Either the pipeline has genuinely
-never published `issues` — check the pipeline ran at all — or the extractor and
-the pipeline disagree about the table's *name*, which happens when
-`bronze_table_prefix` / `bronze_table_suffix` are set in the pipeline but the
-reconcile task was not given the matching `--bronze-table-prefix` /
-`--bronze-table-suffix`. A bundle deploy wires both from the same variables, so
-this only bites hand-rolled job definitions. The error message quotes the name it
-resolved; compare it with what is actually in the schema.
-
-**Something is stuck in the delete quarantine**
 ```sql
-SELECT * FROM main.bronze.jira_delete_quarantine ORDER BY consecutive_misses DESC;
+SELECT created_at, object_item_name AS issue_key, author_account_id, remote_address
+FROM   main.bronze.audit_records
+WHERE  is_issue_delete
+ORDER  BY created_at DESC;
 ```
-Rows here are missing from their project's sweep but not yet confirmed deleted.
-A large, growing count with no tombstones usually means an issue security scheme
-is hiding issues one at a time rather than at project level.
+
+and ours — tombstones are gone from `issues` but live forever in `raw_issues`:
+
+```sql
+SELECT _key AS issue_id, _extracted_at, _run_id
+FROM   main.bronze.raw_issues WHERE _op = 'D'
+ORDER  BY _seq DESC;
+```
+
+A row in the first with no matching row in the second is a delete we saw and did
+not apply. Usually correct — the issue was never ingested — but check the run log
+for the reason; `unresolved` and `ambiguous` in the stat block are the two the
+sweep counts.
+
+**A whole project's issues are still in bronze after it was deleted**
+Deleting a project is a single administrative action, so there is no per-issue
+`ISSUE_DELETE` record to read and nothing tombstones those issues. Find it:
+
+```sql
+SELECT created_at, summary, object_item_name, object_item_type_name
+FROM   main.bronze.audit_records
+WHERE  lower(object_item_type_name) LIKE '%project%' AND lower(summary) LIKE '%delet%'
+ORDER  BY created_at DESC;
+```
+
+Confirm the project is genuinely gone rather than archived (archived projects
+still come back from `/project/search`, and `projects.is_archived` says so), then
+remove the issues explicitly. There is no automatic path for this by design: one
+audit record standing in for thousands of deletions is too much leverage to hand
+to a heuristic.
+
+**Delete detection stops with "cannot read … this is not a first run"**
+The audit sweep is refusing to resolve deleted issue keys against a table it
+cannot see, rather than logging every delete as unresolvable and reporting
+success. Two causes. Either the pipeline has genuinely never published `issues` —
+check it ran at all — or the extractor and the pipeline disagree about the table's
+*name*, which happens when `bronze_table_prefix` / `bronze_table_suffix` are set in
+the pipeline but the extract task was not given the matching
+`--bronze-table-prefix` / `--bronze-table-suffix`. A bundle deploy wires both from
+the same variables, so this only bites hand-rolled job definitions. The error
+message quotes the name it resolved; compare it with what is in the schema.
+
+**The run fails on `/rest/api/3/auditing/record` with a 403**
+The token lost the `Administer Jira` global permission ([§3](#3-one-time-setup)).
+This is deliberately fatal rather than tolerated — a 403 here means delete
+detection is not happening, and reporting a clean run would hide that. The sweep
+runs last, so the issue family for that run has already landed and check-pointed;
+restore the permission and the next run catches up through its watermark.
+
+**Deletes were missed while ingestion was down**
+If the outage exceeded the site's audit log retention (1, 3 or 6 months, under
+*Settings → System → Audit log*), those `ISSUE_DELETE` records expired before
+anything read them and there is nothing left to find. Bronze keeps rows for issues
+that no longer exist, and no future run will notice. Confirm the span:
+
+```sql
+SELECT watermark_utc, last_success_at FROM main.bronze.jira_sync_state
+WHERE entity = 'audit_records';
+```
 
 **Rate-limited (`429`) repeatedly**
 Lower `requests_per_second` in `databricks.yml`. The client already obeys
@@ -642,6 +753,14 @@ second without a workspace.
   keeps history for — no `payload`, no comment/watch/vote counts, no rollups. Use
   `silver_issue_change` when the question is about the change rather than the
   state.
+- **Delete detection inherits the audit log's limits.** Three of them, all in
+  [§7](#7-how-deletes-work): records expire after the site's retention setting, a
+  deleted *project* is one audit record rather than one per issue, and an issue
+  moved and then deleted inside a single hour is recorded under a key bronze does
+  not hold. There is no reconciliation sweep behind it to catch any of those.
+- **`bronze.audit_records` starts when ingestion does.** The first run reaches
+  `audit_initial_days` (default 30) back and no further, so the table is not a
+  historical audit archive — it becomes one from the day you deploy.
 - **No gold layer yet.** Silver stops at "one row per thing that happened", which
   is the last point at which the facts are unambiguous. Cycle time, sprint
   commitment and epic rollups each need a definition somebody owns, so they go in

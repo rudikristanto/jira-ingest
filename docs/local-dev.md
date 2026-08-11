@@ -50,7 +50,7 @@ usually faster.
 
 ## The pipeline: run it in the workspace
 
-The eight files under `src/jira_lakehouse/pipelines/` are **not importable Python
+The nine files under `src/jira_lakehouse/pipelines/` are **not importable Python
 modules**, even though they sit inside the package. The pipeline runtime executes
 them as notebooks — `spark` is injected, there is no `__file__`, and the leading
 digits mean `import` could not reach them anyway. The numeric prefixes are reading
@@ -134,7 +134,7 @@ forgotten, a duplicated column alias, an unbalanced paren, a key column typed
 BIGINT, and — the bug the old generic projection had on eighteen tables — a
 fan-out stamp read on an entity whose `FullSpec` never writes one.
 
-`test_table_naming.py` executes all eight modules — bronze and silver — *calls
+`test_table_naming.py` executes all nine modules — bronze and silver — *calls
 every flow body*, and asserts no read points at a table nobody defines. That is
 the check that catches a prefix/suffix rename landing on the table definitions
 but not on the cross-table reads, which builds cleanly and silently empties the

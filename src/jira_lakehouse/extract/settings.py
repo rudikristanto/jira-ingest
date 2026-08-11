@@ -47,14 +47,15 @@ class Settings:
     requests_per_second: float = 8.0  # client-side throttle (well under burst caps)
     max_retries: int = 6
     max_deletes_per_run: int = 5000  # safety cap on tombstones emitted per run
-    delete_confirm_runs: int = 2  # consecutive missing runs before tombstoning
+    audit_chunk_days: int = 1  # size of one audit window before bisection
+    audit_initial_days: int = 30  # how far back the audit sweep starts with no watermark
     full_refresh_reference: bool = True
     initial_load_from: str | None = None  # ISO date, e.g. "2020-01-01"; None = all history
 
     # --- Curated table naming ---
-    # Must match the pipeline's jira.bronze_table_{prefix,suffix}. Only reconcile
-    # reads a curated table, but it reads it to decide what to *delete*, so a
-    # mismatch here is not cosmetic. The bundle wires both from the same
+    # Must match the pipeline's jira.bronze_table_{prefix,suffix}. Only the audit
+    # sweep reads a curated table, but it reads it to decide what to *delete*, so
+    # a mismatch here is not cosmetic. The bundle wires both from the same
     # `bronze_table_prefix` / `bronze_table_suffix` variables, so they cannot
     # drift on a bundle deploy - only a hand-rolled job definition can break it.
     bronze_table_prefix: str = ""
@@ -74,11 +75,12 @@ class Settings:
     def issues_table(self) -> str:
         """The curated issues table, as the *pipeline* publishes it.
 
-        Pipeline-owned, so it moves with the naming knobs. `reconcile.py` reads
-        it to work out which issues bronze believes exist; pointed at a name that
-        does not exist, reconciliation finds nothing to compare against and
-        quietly stops detecting deletes. That failure mode is why this is a
-        parameter rather than a literal.
+        Pipeline-owned, so it moves with the naming knobs. `audit.py` reads it to
+        turn the issue *key* an `ISSUE_DELETE` record names into the numeric id
+        bronze is keyed on; pointed at a name that does not exist, every delete
+        becomes unresolvable and detection quietly stops. That failure mode is
+        why this is a parameter rather than a literal, and why the audit sweep
+        raises rather than shrugging when the table cannot be read.
         """
         table = compose(self.bronze_table_prefix, "issues", self.bronze_table_suffix)
         return f"{self.catalog}.{self.schema}.{table}"
@@ -117,19 +119,29 @@ def build_settings(argv: list[str] | None = None) -> Settings:
     p.add_argument(
         "--bronze-table-prefix",
         default="",
-        help="Must match the pipeline's jira.bronze_table_prefix. Only reconcile "
-        "uses it, to find the curated issues table. The bundle passes both from "
-        "the same variable, so they cannot drift on a bundle deploy.",
+        help="Must match the pipeline's jira.bronze_table_prefix. Only the audit "
+        "sweep uses it, to find the curated issues table. The bundle passes both "
+        "from the same variable, so they cannot drift on a bundle deploy.",
     )
     p.add_argument("--bronze-table-suffix", default="")
     p.add_argument("--max-deletes-per-run", type=int, default=5000)
     p.add_argument(
-        "--delete-confirm-runs",
+        "--audit-chunk-days",
         type=int,
-        default=2,
-        help="How many consecutive reconcile runs an issue must be missing before "
-        "it is tombstoned. Guards against index lag, in-flight moves and brief "
-        "permission blips.",
+        default=1,
+        help="Size of one audit-log window. The endpoint refuses to page past 1000 "
+        "records, so any window holding more is bisected until it fits; a smaller "
+        "chunk on a busy site means fewer of those splits. Steady state is one "
+        "window either way.",
+    )
+    p.add_argument(
+        "--audit-initial-days",
+        type=int,
+        default=30,
+        help="How far back the audit sweep starts when it has no watermark. Only "
+        "matters after the state table is cleared - on a genuine first run bronze "
+        "holds nothing an audit record could delete. Anything older than the "
+        "site's audit retention (1, 3 or 6 months) comes back empty regardless.",
     )
     args = p.parse_args(argv)
 
@@ -148,7 +160,8 @@ def build_settings(argv: list[str] | None = None) -> Settings:
         initial_load_from=args.initial_load_from or None,
         full_refresh_reference=str(args.full_refresh_reference).lower() == "true",
         max_deletes_per_run=args.max_deletes_per_run,
-        delete_confirm_runs=args.delete_confirm_runs,
+        audit_chunk_days=args.audit_chunk_days,
+        audit_initial_days=args.audit_initial_days,
         bronze_table_prefix=args.bronze_table_prefix,
         bronze_table_suffix=args.bronze_table_suffix,
     )

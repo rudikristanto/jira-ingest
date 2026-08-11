@@ -24,9 +24,7 @@ dev = [
 # Both spellings are registered so python_wheel_task.entry_point works whichever
 # convention you reach for.
 jira-extract = "jira_lakehouse.extract.cli:extract"
-jira-reconcile = "jira_lakehouse.extract.cli:reconcile"
 jira_extract = "jira_lakehouse.extract.cli:extract"
-jira_reconcile = "jira_lakehouse.extract.cli:reconcile"
 
 [build-system]
 requires = ["setuptools>=70", "wheel"]

@@ -15,8 +15,11 @@ Quick index — details below.
 | 9 | Payload timestamps are offset-local | parse with `...SSSZ`, store instants | `10_issues.JIRA_TS` |
 | 10 | Unstable pagination when sorting by `updated` | `ORDER BY created ASC` | `extract/incremental.py` |
 | 11 | Issue keys change on move | key everything on numeric `id` | all tables |
-| 12 | No delete feed for issues | reconciliation + per-issue verification | `reconcile.py` |
-| 13 | **404 means "deleted" OR "no permission"** | per-project scope + guardrail + quarantine | `reconcile.py` |
+| 12 | No delete feed for issues | read `ISSUE_DELETE` out of the audit log | `audit.py` |
+| 13 | **404 means "deleted" OR "no permission"** | never ask; the audit log says which | `audit.py` |
+| 23 | `/auditing/record` caps at 1000 and has no cursor | bounded windows, bisected on overflow | `audit._sweep` |
+| 24 | Audit records expire (1, 3 or 6 months) | an outage past retention loses those deletes | README §7 |
+| 25 | The audit log names the issue by *key* | resolve against `bronze.issues` | `audit._issue_id` |
 | 14 | Truncated child collections in search results | top up when `total` exceeds returned | `_emit_comments` |
 | 15 | Custom field schema drift | VARIANT, no inference | `00_raw.py` |
 | 16 | Token permissions define the dataset | dedicated service account, documented | README §3 |
@@ -144,9 +147,9 @@ delete plus an insert.
 
 ## 12–13. Deletes, and the 404 trap
 
-No delete feed exists, so deletion is inferred. The trap is that
-`GET /rest/api/3/issue/{id}` returns **404 for a deleted issue and for an issue
-you simply cannot see** — same status, same message
+There is no `issues deleted since X` endpoint. The trap in filling that gap
+yourself is that `GET /rest/api/3/issue/{id}` returns **404 for a deleted issue
+and for an issue you simply cannot see** — same status, same message
 ("Issue does not exist or you do not have permission to see it."). It is
 deliberate: a 403 would confirm the issue exists. Issue security schemes, a lost
 Browse Projects grant, a revoked token and missing JSM product access all produce
@@ -157,10 +160,16 @@ GET tells you nothing.** An implementation that probes each missing issue and
 tombstones the 404s looks careful and is not — it will delete a whole project the
 first time a permission scheme changes.
 
-What actually works is deciding at a granularity where the difference is
-observable. We scope every sweep to a project, guard per project, skip projects we
-cannot see or cannot sweep, and quarantine candidates for two consecutive runs
-before acting. Full reasoning in [README §7](../README.md#7-how-deletes-work).
+The way out is to stop inferring. `GET /rest/api/3/auditing/record` records an
+`ISSUE_DELETE` entry when somebody deletes an issue, which is *positive evidence*
+rather than an absence to be interpreted, and a permission change cannot forge
+one. So we read deletes instead of deducing them, and none of the guards a
+reconciler needs — per-project scoping, ratio floors, a quarantine — have anything
+left to protect against. Full reasoning in
+[README §7](../README.md#7-how-deletes-work).
+
+What the audit log costs, and it is not nothing: **`ADMINISTER` global permission**
+(§16), and everything §23–25 below describes.
 
 ## 14. Truncated child collections
 
@@ -191,12 +200,18 @@ An unscoped token inherits its creator's permissions exactly. That means:
 
 - your ingestion scope is "whatever that user can browse" — which is what you
   asked for, and it is also why `bronze` can silently shrink if their access
-  changes (hence the reconcile guardrail);
+  changes;
 - issue-level security can hide individual issues inside otherwise visible
-  projects;
+  projects. Nothing is deleted when that happens: the issues simply stop being
+  returned, and only an `ISSUE_DELETE` audit record removes a row;
 - some reference endpoints need `ADMINISTER GLOBAL` (see the managed connector's
   reference table). Without it those specs return `403` and are skipped rather
   than failing the run;
+- **`/auditing/record` needs `ADMINISTER` too, and is not optional.** It is the
+  delete feed, so a `403` there is a permission regression and not an empty
+  result. It is deliberately excluded from the tolerated-status machinery above
+  and fails the run instead. Running the sweep last means the issue family has
+  already landed and check-pointed when that happens;
 - **use a dedicated service account.** A personal token disappears when the person
   does, and their project access changes as they change teams.
 
@@ -212,8 +227,15 @@ degrades gracefully instead of failing the whole run.
 
 Archiving a project removes it from default `/project/search` results. Treated
 naively, archiving one project looks like every project and issue in it was
-deleted. We pass `status=live,archived` when listing projects. Issues in a
-*deleted* project genuinely are gone and will be tombstoned — correctly.
+deleted. We pass `status=live,archived` when listing projects, so an archived
+project keeps its row and its issues.
+
+A *deleted* project is the open edge. Its issues really are gone, but deleting a
+project is one administrative action, and the audit log records it as such — there
+is no reason to expect one `ISSUE_DELETE` record per issue in it. Nothing
+tombstones those issues, so they stay in `bronze.issues` until somebody notices.
+The record is in `bronze.audit_records`; see the runbook entry in
+[README §9](../README.md#9-runbook) for how to find it and what to do.
 
 ## 19. Rich text is a document
 
@@ -257,6 +279,72 @@ wrong without anything failing.
 `ts_epoch_or_iso` decides on the value: a number is an epoch (milliseconds or,
 per Atlassian's own example, seconds - told apart by magnitude, since guessing
 wrong dates every change to 1970), anything else goes through the ISO parse.
+
+## 23. The audit log will not page past 1000 records
+
+`GET /rest/api/3/auditing/record` takes `offset` and `limit` and reports a `total`
+— and then refuses to hand over more than **1000 records** for one query. There is
+no `nextPageToken` to fall back on. So `total: 4200` is not an invitation to page:
+it is the endpoint telling you that 3200 records are unreachable through that
+query and you must ask a different one.
+
+The only lever is the window. Every sweep is bounded by `from`/`to`, and a window
+whose `total` exceeds the ceiling is **bisected** and re-read as two halves, as
+many times as it takes. One wasted request per split, against the alternative of
+truncating a window and never knowing.
+
+A second, quieter version of the same trap: asking for `limit=1000` does not
+oblige Jira to send 1000. A page shorter than the limit is not the end of the
+window, so `_sweep` pages against `total` rather than against a short page — a
+server-side cap below what we asked for would otherwise silently return a
+fraction of a window that was never big enough to be split in the first place.
+
+The bisection halves share their seam, and both bounds are inclusive, so a record
+landing exactly on one is written twice. That is the safe direction:
+`bronze.audit_records` keeps the newest row per record id.
+
+## 24. Audit records expire
+
+Site audit log retention is a setting, and its options are **1, 3 or 6 months**.
+Older records are not archived somewhere slower — they are gone, and no query will
+find them.
+
+This is now the hard floor on delete detection. If ingestion stops for longer than
+the retention period, the `ISSUE_DELETE` records covering that gap expire before
+anything reads them, and those issues stay in `bronze.issues` forever. There is no
+sweep behind it any more to notice. Two consequences:
+
+- treat a long ingestion outage as a data-correctness incident, not just a
+  freshness one;
+- if your site is on the 1-month setting, consider raising it. The pipeline reads
+  a couple of days at a time, so retention is pure insurance.
+
+`audit_initial_days` (default 30) bounds how far back a sweep with no watermark
+reaches, which is what happens after `jira_sync_state` is cleared.
+
+## 25. The audit log names issues by key, not id
+
+`objectItem` on an `ISSUE_DELETE` record is `{"name": "UTS-3", "typeName":
+"ISSUE_DELETE"}` — the issue **key**. Everything in this model is keyed on the
+numeric **id** precisely because keys move (§11), so the two have to be joined up,
+and the only place that mapping exists is `bronze.issues`.
+
+`AssociatedItemBean` does document an `id` field, and it is used when present, but
+do not count on it: the observed shape for this event carries only the name.
+
+Three things follow, and all of them are "do nothing", correctly:
+
+- an issue **created and deleted between two runs** was never ingested, so the key
+  resolves to nothing and there is no row to delete;
+- an issue **moved and then deleted between two runs** is recorded under the key it
+  had when it died, while bronze still holds the one it had before the move. It
+  will not resolve, and it will not be deleted;
+- a key that resolves to **two** ids — one issue left the project, a later one took
+  the key it vacated — is refused rather than guessed at.
+
+The first is benign. The second and third are counted in the run's stats and
+logged; they are also the reason `objectItem.id` is preferred whenever Jira sends
+it, since it sidesteps all three.
 
 ## 20. Concurrency
 

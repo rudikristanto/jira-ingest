@@ -4,10 +4,14 @@ SCD Type 1 via `AUTO CDC`, keyed on the numeric issue **id**, never the key.
 Jira issue keys change when an issue is moved between projects; ids do not. Every
 child table joins on the id for the same reason.
 
-Deletes arrive as tombstone rows (`_op = 'D'`) written by the reconcile job, and
+Deletes arrive as tombstone rows (`_op = 'D'`) written by the audit sweep in
+`extract/audit.py`, off the `ISSUE_DELETE` records in Jira's own audit log, and
 `apply_as_deletes` turns them into real row removals. Because the sequence is the
-extraction order, a false-positive tombstone self-heals: the next incremental run
-re-lands the issue with a higher sequence and AUTO CDC re-inserts it.
+extraction order, a tombstone written in error still heals itself: the next
+incremental run re-lands the issue with a higher sequence and AUTO CDC re-inserts
+it. That is also why the audit sweep runs *after* the issue extraction within a
+run - see `extract.cli.extract` - so a stale search hit can never outrank the
+tombstone for the same issue.
 
 To switch to SCD Type 2 history, change `stored_as_scd_type` to 2 - the target
 table then gains `__START_AT` / `__END_AT`.

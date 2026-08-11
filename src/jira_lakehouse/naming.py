@@ -2,7 +2,7 @@
 
 An importable module rather than a helper beside the pipeline sources, so it can
 be unit-tested: those sources need a live `spark` at import time, this does not.
-The extractor reads the curated pair too - `reconcile` has to find the issues
+The extractor reads the curated pair too - the audit sweep has to find the issues
 table the pipeline publishes - so this is shared ground either way.
 
 Three independent namespaces
@@ -53,9 +53,9 @@ Not covered, both deliberately:
 * **Temporary views** (`issue_changes`, `worklog_changes`) are not tables in the
   schema, so there is nothing to rename - and they stay the `source` of their
   AUTO CDC flows while the `target` follows.
-* **`jira_sync_state` and `jira_delete_quarantine`** belong to the extractor, not
-  the pipeline. They hold operational state rather than Jira data, a pipeline
-  full refresh must not touch them, and renaming them would orphan a watermark.
+* **`jira_sync_state`** belongs to the extractor, not the pipeline. It holds
+  operational state rather than Jira data, a pipeline full refresh must not touch
+  it, and renaming it would orphan every watermark.
 """
 
 from __future__ import annotations

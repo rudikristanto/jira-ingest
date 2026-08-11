@@ -45,7 +45,18 @@ CHILDREN = [
     "issue_changelog",
 ]
 # Everything the curated layer publishes, before any prefix or suffix.
-CURATED = ["issues", "issue_worklogs_scd", "issue_worklogs", *CHILDREN, *FULL_REFRESH_ENTITIES]
+CURATED = [
+    "issues",
+    "issue_worklogs_scd",
+    "issue_worklogs",
+    # The audit log: a curated table with no FullSpec behind it, because it is
+    # watermarked rather than re-read in full. It is also the only curated table
+    # the *extractor* depends on the name of, through the audit sweep's key
+    # lookup - see Settings.issues_table.
+    "audit_records",
+    *CHILDREN,
+    *FULL_REFRESH_ENTITIES,
+]
 # And the silver layer: the facts, plus one dimension view per reference entity.
 SILVER = [*SILVER_FACTS, *dimension_entities()]
 

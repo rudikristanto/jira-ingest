@@ -246,38 +246,55 @@ WHERE  _op = 'D'
 ORDER  BY _extracted_at DESC;
 ```
 
-Reconcile outcomes, run by run:
+And Jira's own side of it — who deleted what, when, from where:
 
 ```sql
-SELECT last_success_at, rows_landed AS confirmed_deletes, notes
-FROM   main.bronze.jira_sync_state
-WHERE  entity = 'issues_reconcile';
+SELECT created_at, object_item_name AS issue_key, author_account_id, remote_address
+FROM   main.bronze.audit_records
+WHERE  is_issue_delete
+ORDER  BY created_at DESC;
 ```
 
-`notes` carries the full stat block. The fields to watch:
+Join the two to find deletes Jira reported that we did not apply. Most are
+legitimate — an issue created and deleted between two runs was never ingested, so
+there is nothing to delete — but this is where a systematic problem would show:
+
+```sql
+SELECT a.created_at, a.object_item_name AS issue_key
+FROM   main.bronze.audit_records a
+LEFT   JOIN main.bronze.issues i ON i.issue_key = a.object_item_name
+WHERE  a.is_issue_delete AND i.issue_id IS NULL
+  AND  NOT EXISTS (
+         SELECT 1 FROM main.bronze.raw_issues r
+         WHERE  r._op = 'D' AND r._extracted_at > a.created_at
+       )
+ORDER  BY a.created_at DESC;
+```
+
+Audit sweep outcomes, run by run:
+
+```sql
+SELECT last_success_at, rows_landed AS audit_records_landed, notes
+FROM   main.bronze.jira_sync_state
+WHERE  entity = 'audit_records';
+```
+
+`notes` carries the window and the delete count; the full stat block is in the run
+log. The fields to watch:
 
 | Field | Meaning if non-zero |
 |---|---|
-| `projects_skipped_invisible` | the token lost sight of a whole project — nothing deleted for it |
-| `projects_skipped_ratio` | a project's live count collapsed; permission or scheme change |
-| `projects_skipped_sweep_failed` | transient API failure; that project was left alone |
-| `moved` | issues that changed project rather than being deleted |
-| `quarantined` | missing this run, not yet confirmed |
-| `tombstoned` | missing long enough to be treated as deleted |
+| `tombstoned` | deletes applied this run |
+| `unresolved` | `ISSUE_DELETE` records whose issue key is not in bronze — normally issues that were never ingested |
+| `ambiguous` | a key mapping to two issue ids; nothing was deleted for these |
+| `windows_split` | windows that exceeded the endpoint's 1000-record ceiling and were bisected |
 
-A `quarantined` count that stays high while `tombstoned` stays at zero means
-something is hiding issues from the token one at a time — usually an issue
-security scheme — not that people are deleting things.
+`unresolved` climbing steadily while `tombstoned` stays at zero is the signature of
+a broken key lookup — check that the extract task is resolving the right `issues`
+table name (see [pipeline.md §5.5](pipeline.md)).
 
-What is currently pending deletion:
-
-```sql
-SELECT issue_id, project_key, consecutive_misses, first_missing_at
-FROM   main.bronze.jira_delete_quarantine
-ORDER  BY consecutive_misses DESC, first_missing_at;
-```
-
-Resurrections — a false positive that self-healed:
+Resurrections — a tombstone that was undone by a later upsert, which is the
+mechanism that restores an issue pulled back out of the project trash:
 
 ```sql
 WITH ops AS (
@@ -290,8 +307,10 @@ FROM   ops WHERE prev_op = 'D' AND _op = 'U'
 GROUP  BY _key ORDER BY resurrections DESC;
 ```
 
-A handful is the mechanism working as designed. Many, repeatedly, means
-`lookback_minutes` is too short for your instance's index lag.
+A handful is the mechanism working as designed. Many, repeatedly, means either
+issues are being restored from the trash a lot, or — more likely — a tombstone is
+racing an upsert inside a run, which should be impossible now that the audit sweep
+runs after the issue extraction.
 
 ### Rate limits and API cost
 
@@ -333,5 +352,8 @@ SELECT count(*) FROM main.bronze.issues WHERE project_key = 'ABC';
 ```
 
 Bronze slightly lower right after an hourly run is expected (index lag). Bronze
-*higher* means tombstones are not being applied — check that the reconcile job is
-running and not aborting on the ratio guard.
+*higher* means tombstones are not being applied. Check, in order: is the audit
+sweep running at all (`jira_sync_state` for `audit_records`); is it resolving keys
+(`unresolved` in the run log); and was the project *deleted* rather than its
+issues, which is the one case nothing tombstones — see
+[README §9](../README.md#9-runbook).

@@ -218,12 +218,13 @@ that are themselves the newest run's rows.
 
 At that point the honest answer is that polling stops being the right shape:
 
-- **Webhooks** (`jira:issue_updated`, `jira:issue_deleted`) turn both the
-  incremental scan and the whole reconciliation job into an event stream. That was
-  ruled out here for lack of an HTTPS receiver; if that changes, the landing-zone
-  contract in `landing.py` is exactly what a Lambda would write, so the pipeline
-  side needs no changes at all — a webhook receiver writing the same envelope
-  drops straight in.
+- **Webhooks** (`jira:issue_updated`, `jira:issue_deleted`) turn the incremental
+  scan into an event stream, and would replace the audit-log sweep with a delete
+  signal that arrives in seconds and carries the issue **id** rather than a key to
+  look up. That was ruled out here for lack of an HTTPS receiver; if that changes,
+  the landing-zone contract in `landing.py` is exactly what a Lambda would write,
+  so the pipeline side needs no changes at all — a webhook receiver writing the
+  same envelope drops straight in.
 - **Parallelise by project.** Run the extractor per project group with separate
   watermark rows. `state.py` is already keyed by entity name, so
   `issues:PROJ-GROUP-A` works with no schema change. Mind the shared burst bucket:

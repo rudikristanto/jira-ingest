@@ -1,8 +1,13 @@
 resources:
   jobs:
     # -----------------------------------------------------------------------
-    # Hourly: pull the changed issue family + refresh reference data, then let
-    # the declarative pipeline publish it.
+    # Hourly: pull the changed issue family, read the audit log for deletes,
+    # refresh reference data, then let the declarative pipeline publish it.
+    #
+    # This is the only job. Delete detection used to be a second, daily job
+    # sweeping every project's issue ids and diffing them against bronze; the
+    # audit log reports deletions directly, so that job, its quarantine table
+    # and its two-run confirmation are gone. See README section 7.
     # -----------------------------------------------------------------------
     jira_bronze_ingest:
       name: jira-bronze-ingest
@@ -49,6 +54,18 @@ resources:
               - --backfill-chunk-days=${var.backfill_chunk_days}
               - --requests-per-second=${var.requests_per_second}
               - --initial-load-from=${var.initial_load_from}
+              - --audit-chunk-days=${var.audit_chunk_days}
+              - --audit-initial-days=${var.audit_initial_days}
+              - --max-deletes-per-run=5000
+              # The audit sweep is the one part of this task that reads a table
+              # the *pipeline* owns: it resolves the issue key in an ISSUE_DELETE
+              # record to the numeric id bronze is keyed on. Same variables the
+              # pipeline gets, so a rename cannot move one and not the other.
+              # Get this wrong by hand and every delete becomes unresolvable -
+              # which is why the sweep raises instead of reporting zero deletes
+              # it never looked up.
+              - --bronze-table-prefix=${var.bronze_table_prefix}
+              - --bronze-table-suffix=${var.bronze_table_suffix}
           environment_key: default
           # Transient Jira 5xx that outlive the client's own retries.
           max_retries: 2
@@ -64,60 +81,6 @@ resources:
         - environment_key: default
           spec:
             # Serverless environment 4 and 5 both ship Python 3.12.
-            environment_version: "4"
-            dependencies:
-              - ../dist/*.whl
-
-    # -----------------------------------------------------------------------
-    # Daily: find deleted issues. Deliberately does NOT trigger the pipeline -
-    # two jobs contending for the same pipeline update is not worth the extra
-    # freshness. Tombstones are published by the next hourly run.
-    # -----------------------------------------------------------------------
-    jira_bronze_reconcile:
-      name: jira-bronze-reconcile
-      schedule:
-        quartz_cron_expression: "0 40 2 * * ?"
-        timezone_id: UTC
-        pause_status: ${var.schedule_pause}
-
-      max_concurrent_runs: 1
-      performance_target: STANDARD
-      timeout_seconds: 21600
-
-      email_notifications:
-        on_failure:
-          - ${var.alert_email}
-
-      tasks:
-        - task_key: reconcile
-          python_wheel_task:
-            package_name: jira_lakehouse
-            entry_point: jira-reconcile
-            parameters:
-              - --site-url=${var.jira_site_url}
-              - --secret-scope=${var.secret_scope}
-              - --catalog=${var.catalog}
-              - --schema=${var.bronze_schema}
-              - --volume=${var.landing_volume}
-              - "--run-id={{job.run_id}}"
-              - --requests-per-second=${var.requests_per_second}
-              - --max-deletes-per-run=5000
-              # An issue must be missing from its project's sweep on this many
-              # consecutive runs before it is tombstoned.
-              - --delete-confirm-runs=${var.delete_confirm_runs}
-              # Reconcile is the one task that reads a table the *pipeline* owns,
-              # so it needs the same naming knobs. Same variables the pipeline
-              # gets, so a rename cannot move one and not the other. Get this
-              # wrong by hand and reconciliation looks at a table that is not
-              # there - which is why it now fails loudly instead of reporting
-              # zero deletes it never looked for.
-              - --bronze-table-prefix=${var.bronze_table_prefix}
-              - --bronze-table-suffix=${var.bronze_table_suffix}
-          environment_key: default
-
-      environments:
-        - environment_key: default
-          spec:
             environment_version: "4"
             dependencies:
               - ../dist/*.whl

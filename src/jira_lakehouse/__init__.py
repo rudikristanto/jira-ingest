@@ -6,7 +6,7 @@ Two runtimes share this package, which is why it is laid out the way it is:
     The wheel's job side. Pulls Jira over REST and lands gzipped NDJSON in a
     Unity Catalog Volume. Plain Python - no Spark at import time except in
     `state`, which owns the watermark table. `extract.cli` holds the
-    `jira-extract` / `jira-reconcile` entry points.
+    `jira-extract` entry point.
 
 ``silver/``
     The silver layer's vocabulary: `conf/<env>.yml` parsing and precedence

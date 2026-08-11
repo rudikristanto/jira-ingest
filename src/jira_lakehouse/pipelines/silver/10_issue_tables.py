@@ -163,8 +163,8 @@ def issue_scd2():
     )
 
     # Deleted iff the *newest* thing we hold for the issue is a tombstone. An
-    # upsert landing afterwards makes it alive again, which is how a false
-    # positive from the reconcile sweep heals itself.
+    # upsert landing afterwards makes it alive again, which is how a tombstone
+    # written in error - or an issue restored from the project trash - heals.
     latest = (
         landed.selectExpr(
             "_key AS issue_id",
