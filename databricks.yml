@@ -106,10 +106,11 @@ variables:
   audit_chunk_days:
     description: >-
       Size of one audit-log window. /auditing/record refuses to page past 1000
-      records and offers no cursor, so a window holding more is bisected until
-      each half fits - one extra request per split. A smaller chunk means fewer
-      splits on a busy site. Steady state is a single window either way, so this
-      only matters while catching up after an outage.
+      records and offers no cursor, so a window that comes back filled to that
+      cap is bisected until each half fits, re-reading what it already landed.
+      A smaller chunk means fewer splits on a busy site. Steady state is a
+      single window either way, so this only matters while catching up after an
+      outage.
     default: "1"
   audit_initial_days:
     description: >-

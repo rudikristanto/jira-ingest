@@ -283,26 +283,50 @@ wrong dates every change to 1970), anything else goes through the ISO parse.
 
 ## 23. The audit log will not page past 1000 records
 
-`GET /rest/api/3/auditing/record` takes `offset` and `limit` and reports a `total`
-— and then refuses to hand over more than **1000 records** for one query. There is
-no `nextPageToken` to fall back on. So `total: 4200` is not an invitation to page:
-it is the endpoint telling you that 3200 records are unreachable through that
-query and you must ask a different one.
+`GET /rest/api/3/auditing/record` takes `offset` and `limit` — and then refuses to
+hand over more than **1000 records** for one query. There is no `nextPageToken` to
+fall back on, so a window holding more than the ceiling has records in it that no
+amount of paging will reach; you must ask a narrower question instead.
 
 The only lever is the window. Every sweep is bounded by `from`/`to`, and a window
-whose `total` exceeds the ceiling is **bisected** and re-read as two halves, as
-many times as it takes. One wasted request per split, against the alternative of
-truncating a window and never knowing.
+that comes back **filled to the ceiling** is bisected and re-read as two halves,
+as many times as it takes. A window that comes back short was complete, and costs
+nothing.
 
-A second, quieter version of the same trap: asking for `limit=1000` does not
-oblige Jira to send 1000. A page shorter than the limit is not the end of the
-window, so `_sweep` pages against `total` rather than against a short page — a
-server-side cap below what we asked for would otherwise silently return a
-fraction of a window that was never big enough to be split in the first place.
+### `total` counts the whole site, whatever `from`/`to` say
+
+The response carries a `total`, and it is the obvious thing to decide on. It is
+also wrong: the bounds filter the `records` correctly and are then **ignored by
+the count**, which always reports the size of the site's entire audit log
+([community report](https://community.atlassian.com/forums/Jira-questions/Filtering-the-Audit-Log-via-API/qaq-p/2359059)).
+
+On any site older than a few weeks that number sits permanently above 1000, so
+`total > 1000` is not "this window is too big", it is a constant. A sweep that
+splits on it splits *every* window, and keeps splitting, because halving a window
+never moves a number that was never about the window — all the way down to the
+`MIN_WINDOW` floor. One day at that floor is ~2¹⁷ leaves and a few hundred
+thousand requests to collect a handful of records, with an alarming and untrue
+"records are unreachable through this endpoint" logged at every leaf.
+
+So the split decision reads **how many records were actually handed over**, which
+is the only honest count available, and `_page` does not return `total` at all.
+
+A quieter version of the same trap: asking for `limit=1000` does not oblige Jira
+to send 1000. A page shorter than the limit is not the end of the window either,
+so `_page_through` stops on an *empty* page — costing one extra request per
+window, and immune to a server-side cap below what we asked for.
 
 The bisection halves share their seam, and both bounds are inclusive, so a record
-landing exactly on one is written twice. That is the safe direction:
-`silver_audit_records` keeps the newest row per record id.
+landing exactly on one is written twice; so is everything the ceiling page landed
+before the window was found to be over the ceiling. That is the safe direction:
+`silver_audit_records` keeps the newest row per record id. Tombstones are the one
+thing de-duplicated in the extractor, because a re-read delete would otherwise be
+counted twice against `--max-deletes-per-run`.
+
+Sub-second bounds only mean anything if they are *sent*: `audit_timestamp` renders
+real milliseconds, because zeroing them would render both halves of a sub-second
+split as the same query and the recursion would keep splitting a request that had
+stopped changing.
 
 ## 24. Audit records expire
 

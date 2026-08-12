@@ -23,12 +23,19 @@ already landed and check-pointed by then, so a token that loses admin costs you
 the delete signal and an alert, not the run's data.
 
 **It caps at 1000 records per query and has no cursor.** `offset`/`limit` exist,
-but a window holding more than 1000 records cannot be paged through - `total`
-tells you they are there and the API will not hand them over. The fix is to make
-the window smaller: every sweep is bounded by `from`/`to`, and any window whose
-`total` exceeds the ceiling is bisected until each half fits. Costs one wasted
-request per split, which is the cheapest possible way to be certain nothing was
-silently left behind.
+but a window holding more than 1000 records cannot be paged through, and the API
+will not hand the rest over. The fix is to make the window smaller: every sweep
+is bounded by `from`/`to`, and a window that fills the ceiling is bisected until
+each half fits.
+
+**Its `total` is a lie.** `from`/`to` filter the `records` correctly, but `total`
+comes back as the record count for the *whole site*, ignoring the bounds entirely
+(see docs/jira-api-pitfalls.md §23). On any real site that is permanently above
+the ceiling, so a sweep that decided to bisect on `total` would bisect every
+window all the way to `MIN_WINDOW` - tens of thousands of requests to collect a
+handful of records - and then log a scary, wrong "records are unreachable" at
+every leaf. The only trustworthy count is the number of records we were actually
+handed, so that is what the split decision reads.
 
 **Records expire.** Site audit log retention is configurable at 1, 3 or 6 months.
 A delete that happened outside the retained window is not in the log and no query
@@ -78,9 +85,10 @@ ENTITY = "audit_records"
 PAGE_LIMIT = 1000
 MAX_RECORDS_PER_WINDOW = 1000
 
-#: A window is never bisected below this. Reaching it would mean more than 1000
-#: audit records inside one second, which is not a thing a Jira site does; the
-#: floor exists so a malformed `total` cannot recurse forever.
+#: A window is never bisected below this. Reaching it means the endpoint handed
+#: back a full 1000 records for a window one second wide, which takes a bulk
+#: operation to produce; the floor is also what stops the recursion if a site
+#: ever starts ignoring `from`/`to` outright.
 MIN_WINDOW = timedelta(seconds=1)
 
 #: `objectItem.typeName` for "somebody deleted this issue". Matched on the type
@@ -129,8 +137,15 @@ def audit_timestamp(dt: datetime) -> str:
     literal, so they are not reinterpreted in the token owner's timezone and they
     are not truncated to minute resolution - two of the three timezone traps in
     docs/jira-api-pitfalls.md simply do not apply on this endpoint.
+
+    Milliseconds are carried through rather than zeroed. Bisection produces
+    sub-second bounds, and rendering them all as `.000` would collapse both
+    halves onto the same query: the recursion would keep splitting while the
+    request it sends stops changing. Anything finer than a millisecond is
+    floored away, which widens `to` downwards into an overlap rather than a gap.
     """
-    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000%z")
+    utc = dt.astimezone(UTC)
+    return f"{utc:%Y-%m-%dT%H:%M:%S}.{utc.microsecond // 1000:03d}{utc:%z}"
 
 
 class AuditExtractor:
@@ -144,9 +159,17 @@ class AuditExtractor:
         self.run_start = floor_to_minute(datetime.now(UTC))
         self._issue_ids: dict[str, set[str]] | None = None
         self._cap_reported = False
+        #: Issue ids already tombstoned this run. A single `ISSUE_DELETE` record
+        #: reaches `_apply_deletes` more than once whenever a window is re-read -
+        #: the halves of a split share their seam, and a split re-reads rows the
+        #: ceiling page already landed. Writing the tombstone twice would be
+        #: harmless, but counting it twice is not: it is what
+        #: `--max-deletes-per-run` is measured against.
+        self._tombstoned: set[str] = set()
         self.stats: dict[str, int] = {
             "windows": 0,
             "windows_split": 0,
+            "windows_truncated": 0,
             "records": 0,
             "issue_deletes": 0,
             "tombstoned": 0,
@@ -205,51 +228,63 @@ class AuditExtractor:
     def _sweep(self, w_start: datetime, w_end: datetime) -> int:
         """Land every audit record in [w_start, w_end]. Returns how many.
 
-        Bisects rather than truncating when the window holds more than the API
-        will hand over. The first page is fetched before we know `total`, so a
-        split throws that page away and re-reads both halves - one wasted request
-        per split, against the alternative of silently missing records.
+        Reads the window to the ceiling first and only then asks whether it was
+        big enough to be hiding anything, because the count of records handed
+        over is the one honest number here - `total` is site-wide (§23) and
+        deciding on it bisects every window down to `MIN_WINDOW` forever.
+
+        A window that came back short of the ceiling is complete by definition
+        and costs nothing extra. One that filled it is bisected and both halves
+        re-read, which re-lands the rows already collected; that duplication is
+        the same one the seams produce, and `silver_audit_records` keeps the
+        newest row per record id.
 
         Each page is landed and its deletes applied before the next is requested,
         so nothing here grows with the size of the window. A first run reaching
-        `audit_initial_days` back on a busy site is a lot of bisection and a lot
-        of records; only one page of them is ever held.
+        `audit_initial_days` back on a busy site is a lot of records; only one
+        page of them is ever held.
         """
-        records, total = self._page(w_start, w_end, offset=0)
+        landed = self._page_through(w_start, w_end)
+        if landed < MAX_RECORDS_PER_WINDOW:
+            return landed
 
-        if (
-            isinstance(total, int)
-            and total > MAX_RECORDS_PER_WINDOW
-            and (w_end - w_start) > MIN_WINDOW
-        ):
+        if (w_end - w_start) > MIN_WINDOW:
             mid = w_start + (w_end - w_start) / 2
             log.info(
-                "audit: %s records between %s and %s exceeds the %s ceiling - "
+                "audit: %s records between %s and %s filled the %s ceiling - "
                 "splitting the window at %s",
-                total, w_start, w_end, MAX_RECORDS_PER_WINDOW, mid,
+                landed, w_start, w_end, MAX_RECORDS_PER_WINDOW, mid,
             )
             self.stats["windows_split"] += 1
-            return self._sweep(w_start, mid) + self._sweep(mid, w_end)
+            return landed + self._sweep(w_start, mid) + self._sweep(mid, w_end)
 
-        if isinstance(total, int) and total > MAX_RECORDS_PER_WINDOW:
-            log.error(
-                "audit: %s records inside %s - below the minimum window, so %s of "
-                "them are unreachable through this endpoint",
-                total, w_end - w_start, total - MAX_RECORDS_PER_WINDOW,
-            )
+        # A full ceiling page for a window this narrow. Either a bulk operation
+        # really did write >1000 audit records inside one second, or the site has
+        # stopped honouring `from`/`to`; both mean records exist that no query
+        # can reach, so this is an alert rather than a note.
+        self.stats["windows_truncated"] += 1
+        log.error(
+            "audit: %s records between %s and %s fill the %s ceiling and the "
+            "window (%s) cannot be halved again - any record past the ceiling "
+            "in it is unreachable through this endpoint",
+            landed, w_start, w_end, MAX_RECORDS_PER_WINDOW, w_end - w_start,
+        )
+        return landed
 
+    def _page_through(self, w_start: datetime, w_end: datetime) -> int:
+        """Land the window page by page, up to the ceiling. Returns how many.
+
+        Stops on an empty page rather than on a short one: asking for 1000 does
+        not oblige Jira to send 1000, and a server-side cap below what we
+        requested would otherwise look exactly like the end of the window.
+        """
         offset = 0
-        # Page against `total` rather than against a short page. Asking for 1000
-        # does not oblige Jira to send 1000, and a server-side cap below what we
-        # requested is the one way this could quietly return a fraction of a
-        # window that was never big enough to be split. Stopping at "the page was
-        # short" would walk straight into it.
-        while records:
+        while offset < MAX_RECORDS_PER_WINDOW:
+            records = self._page(w_start, w_end, offset=offset)
+            if not records:
+                break
             self._land(records)
             offset += len(records)
-            if offset >= MAX_RECORDS_PER_WINDOW or (total is not None and offset >= total):
-                break
-            records, _ = self._page(w_start, w_end, offset=offset)
         return offset
 
     def _land(self, records: list[dict[str, Any]]) -> None:
@@ -260,8 +295,13 @@ class AuditExtractor:
 
     def _page(
         self, w_start: datetime, w_end: datetime, *, offset: int
-    ) -> tuple[list[dict[str, Any]], int | None]:
-        """One request. No `allow_status`, deliberately - see the module docstring."""
+    ) -> list[dict[str, Any]]:
+        """One request. No `allow_status`, deliberately - see the module docstring.
+
+        The body's `total` is deliberately not returned: it counts the whole
+        site's audit log whatever `from`/`to` say, so nothing may be decided on
+        it.
+        """
         body = self.client.get(
             AUDIT_PATH,
             params={
@@ -272,10 +312,8 @@ class AuditExtractor:
             },
         )
         if not isinstance(body, dict):
-            return [], None
-        records = [r for r in (body.get("records") or []) if isinstance(r, dict)]
-        total = body.get("total")
-        return records, total if isinstance(total, int) else None
+            return []
+        return [r for r in (body.get("records") or []) if isinstance(r, dict)]
 
     # -------------------------------------------------------------- deletes
 
@@ -287,7 +325,7 @@ class AuditExtractor:
             self.stats["issue_deletes"] += 1
 
             issue_id = self._issue_id(item)
-            if issue_id is None:
+            if issue_id is None or issue_id in self._tombstoned:
                 continue
 
             if self.stats["tombstoned"] >= self.cfg.max_deletes_per_run:
@@ -301,6 +339,7 @@ class AuditExtractor:
                 return
 
             self.writer.tombstone("issues", issue_id)
+            self._tombstoned.add(issue_id)
             self.stats["tombstoned"] += 1
 
     def _issue_id(self, item: dict[str, Any]) -> str | None:

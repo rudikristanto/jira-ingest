@@ -406,8 +406,8 @@ work:
   backfill cannot starve them.
 - **The audit log.** `/auditing/record` takes ISO-8601 `from`/`to`, so it needs
   none of the JQL timezone or minute-resolution machinery. It is check-pointed per
-  window, and windows are bisected when they hold more records than the endpoint
-  will return. It runs *after* issues, which [§7](#7-how-deletes-work) explains.
+  window, and a window that comes back filled to the endpoint's 1000-record cap is
+  bisected. It runs *after* issues, which [§7](#7-how-deletes-work) explains.
 
 ### Backfill
 
@@ -491,8 +491,12 @@ watermark. **Every** record is landed, not just the issue ones — see
 `silver_audit_records` in [§5](#5-what-lands-in-bronze).
 
 **2. Split when the window is too big.** The endpoint caps at 1000 records per
-query and has no cursor, so a window reporting more is bisected and re-read as two
-halves until each fits. `total` is honest, so this cannot silently truncate.
+query and has no cursor, so a window that comes back *filled to the cap* is
+bisected and re-read as two halves until each fits. The response's `total` looks
+like the right thing to test and is not: it counts the whole site's audit log and
+ignores `from`/`to` entirely, so it never drops however small the window gets
+([§23](docs/jira-api-pitfalls.md)). The number of records actually handed over is
+the only honest signal, so that is what the split reads.
 
 **3. Resolve the key.** `objectItem.name` is the issue **key**, and every table
 here is keyed on the numeric **id** because keys move between projects. The

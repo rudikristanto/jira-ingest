@@ -69,11 +69,15 @@ def record(rid, created, type_name, name, *, category="issue", summary=None, ite
 
 
 class FakeClient:
-    """Serves audit records out of a window, honouring offset/limit and `total`.
+    """Serves audit records out of a window, honouring offset/limit.
 
-    `page_cap` models the trap in `_sweep`: a site that returns fewer rows than
-    the `limit` asked for. `total` still reports the truth, so an implementation
-    that stops on a short page loses the rest of the window.
+    `total` is site-wide, exactly as the real endpoint reports it: `from`/`to`
+    filter the records and are then ignored by the count (pitfall §23). An
+    implementation that decides anything on `total` sees "over the ceiling" on
+    every window forever.
+
+    `page_cap` models the other trap in `_sweep`: a site that returns fewer rows
+    than the `limit` asked for, which must not be read as the end of the window.
     """
 
     def __init__(self, records, page_cap=1000):
@@ -93,7 +97,7 @@ class FakeClient:
         return {
             "offset": params["offset"],
             "limit": params["limit"],
-            "total": len(window),
+            "total": len(self.records),
             "records": [{k: v for k, v in r.items() if k != "_created"} for r in page],
         }
 
@@ -296,9 +300,10 @@ print("   PASS - only the ISSUE_DELETE acted on, all three kept\n")
 # --------------------------------------------------------------------------
 # 6. The 1000-record ceiling: bisect the window rather than truncate it
 #
-# The endpoint reports `total` honestly and then refuses to page past 1000. An
-# implementation that took the first page and moved on would lose the rest of the
-# window silently - including any deletes in it.
+# The endpoint refuses to page past 1000 and offers no cursor. An implementation
+# that took the ceiling page and moved on would lose the rest of the window
+# silently - including any deletes in it. The signal has to be the number of
+# records actually handed over, since `total` cannot be believed.
 # --------------------------------------------------------------------------
 
 base = NOW - timedelta(hours=2)
@@ -331,8 +336,8 @@ print("   PASS - split until each half fit, nothing dropped\n")
 # 7. A page shorter than the limit is not the end of the window
 #
 # Jira is under no obligation to send 1000 rows just because we asked for 1000.
-# Paging against `total` survives that; stopping on a short page does not, and
-# the window is under the ceiling so no split would rescue it.
+# Paging until a page comes back *empty* survives that; stopping on a short page
+# does not, and the window is under the ceiling so no split would rescue it.
 # --------------------------------------------------------------------------
 
 spark = FakeSpark([("UTS-3", "10500")])
@@ -343,12 +348,46 @@ capped = [
 capped.append(record(8888, base + timedelta(seconds=900), ISSUE_DELETE_TYPE, "UTS-3"))
 stats, files, client, state = run(capped, spark, page_cap=100)
 
-print("7. the site caps pages at 100 while reporting total=251")
+print("7. the site caps pages at 100 while 251 records sit in the window")
 print(f"   api calls      : {len(client.calls)}")
 print(f"   records landed : {len(files['audit_records'])}")
-assert len(files["audit_records"]) == 251, "must page until `total` is satisfied"
+assert len(files["audit_records"]) == 251, "must page until the window is exhausted"
 assert stats["tombstoned"] == 1
+assert stats["windows_split"] == 0, "a window under the ceiling is never split"
 print("   PASS - paged past the server-side cap\n")
+
+# --------------------------------------------------------------------------
+# 7b. `total` is site-wide, so nothing may be decided on it
+#
+# The regression this exists for: `from`/`to` filter the records but not the
+# count, so `total` sits above the 1000 ceiling on any real site whatever window
+# is asked for. Splitting on it bisects every window down to MIN_WINDOW - ~2^17
+# requests for one day, an error logged at every leaf - while the window in front
+# of it holds five records.
+# --------------------------------------------------------------------------
+
+spark = FakeSpark([("UTS-3", "10500")])
+noisy = [
+    # Long expired out of the swept window, but still counted by `total`.
+    record(4000 + i, NOW - timedelta(days=20) + timedelta(seconds=i), "USER_CREATED", "u")
+    for i in range(1200)
+]
+noisy += [
+    record(5000 + i, NOW - timedelta(minutes=30 - i), "ISSUE_UPDATED", f"UTS-{i}")
+    for i in range(4)
+]
+noisy.append(record(5999, NOW - timedelta(minutes=10), ISSUE_DELETE_TYPE, "UTS-3"))
+stats, files, client, state = run(noisy, spark)
+
+print("7b. total=1205 site-wide, 5 records inside the swept window")
+print(f"   api calls       : {len(client.calls)} (split {stats['windows_split']} time(s))")
+print(f"   records landed  : {len(files['audit_records'])}")
+assert stats["windows_split"] == 0, "a site-wide total must not trigger a single split"
+assert stats["windows_truncated"] == 0, "nothing was truncated - nothing to alert on"
+assert len(client.calls) <= 4, f"one window, one page, one empty page: {len(client.calls)}"
+assert len(files["audit_records"]) == 5, "the five records in the window, once each"
+assert stats["tombstoned"] == 1
+print("   PASS - the split decision reads records handed over, not `total`\n")
 
 # --------------------------------------------------------------------------
 # 8. Deletes outrank the issue rows landed earlier in the same run
@@ -420,8 +459,12 @@ print("   PASS - 'could not look' is not reported as 'nothing to delete'\n")
 # --------------------------------------------------------------------------
 
 assert audit_timestamp(datetime(2026, 8, 6, 7, 48, 49, tzinfo=UTC)) == "2026-08-06T07:48:49.000+0000"
-# Seconds survive, unlike a JQL literal, which is floored to the minute.
-assert audit_timestamp(datetime(2026, 8, 6, 7, 48, 49, 976000, tzinfo=UTC)).endswith("07:48:49.000+0000")
+# Seconds survive, unlike a JQL literal, which is floored to the minute - and so
+# do milliseconds, or the two halves of a sub-second split would render as the
+# same query and the recursion would spin without the request ever changing.
+assert audit_timestamp(datetime(2026, 8, 6, 7, 48, 49, 976000, tzinfo=UTC)).endswith("07:48:49.976+0000")
+# Finer than a millisecond floors down, which widens `to` into an overlap.
+assert audit_timestamp(datetime(2026, 8, 6, 7, 48, 49, 976543, tzinfo=UTC)).endswith("07:48:49.976+0000")
 print("10. from/to render as", audit_timestamp(datetime(2026, 8, 6, 7, 48, 49, tzinfo=UTC)))
 
 spark = FakeSpark([])
