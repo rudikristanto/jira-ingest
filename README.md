@@ -675,16 +675,39 @@ remove the issues explicitly. There is no automatic path for this by design: one
 audit record standing in for thousands of deletions is too much leverage to hand
 to a heuristic.
 
-**Delete detection stops with "cannot read … this is not a first run"**
-The audit sweep is refusing to resolve deleted issue keys against a table it
-cannot see, rather than logging every delete as unresolvable and reporting
-success. Two causes. Either the pipeline has genuinely never published `issues` —
-check it ran at all — or the extractor and the pipeline disagree about the table's
-*name*, which happens when `bronze_table_prefix` / `bronze_table_suffix` are set in
-the pipeline but the extract task was not given the matching
-`--bronze-table-prefix` / `--bronze-table-suffix`. A bundle deploy wires both from
-the same variables, so this only bites hand-rolled job definitions. The error
-message quotes the name it resolved; compare it with what is in the schema.
+**Delete detection logs "… does not exist yet" and the `deferred` stat is non-zero**
+The audit sweep resolves deleted issue keys against the bronze issues table, and
+that table is published by the **pipeline** — the `publish` task, which runs after
+`extract`. So there is a window where the extract task is asked for a table
+nothing has created yet, and the sweep defers rather than failing: the deletes are
+counted, the audit watermark is held behind them, and the window is swept again
+next run. One run of this is normal on a first deployment and after any
+`bronze_table_prefix` / `bronze_table_suffix` rename — the pipeline creates the
+new name on its next update and the following run resolves everything.
+
+It failing to clear is the problem. Either `publish` is not running (check the job
+run — and note it is skipped whenever `extract` fails, for any reason), or the
+extractor and the pipeline disagree about the table's *name*, which happens when
+`bronze_table_prefix` / `bronze_table_suffix` are set in the pipeline but the
+extract task was not given the matching `--bronze-table-prefix` /
+`--bronze-table-suffix`. A bundle deploy wires both from the same variables, so
+that only bites hand-rolled job definitions. The log line quotes the name it
+resolved; compare it with what is in the schema. Deferring is only safe for as
+long as the audit log keeps the records — 1, 3 or 6 months
+([§24](docs/jira-api-pitfalls.md)) — so a `deferred` count still climbing a day
+later is a correctness incident, not a warning.
+
+To unblock it immediately, run the pipeline on its own — it reads the files
+already in the Volume and does not need the extract task to run first:
+
+```bash
+databricks bundle run jira_bronze -t dev
+```
+
+**The run fails with `BronzeIssuesUnreadable`**
+The table exists and the read failed anyway — a permission change on the schema is
+the usual cause. Unlike the case above, no later run will fix it, so the sweep
+refuses rather than logging every delete as unresolvable and reporting success.
 
 **The run fails on `/rest/api/3/auditing/record` with a 403**
 The token lost the `Administer Jira` global permission ([§3](#3-one-time-setup)).

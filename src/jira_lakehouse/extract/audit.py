@@ -58,6 +58,34 @@ depends on nothing but the landing tables. Bronze is append-only, though, so the
 rows are not current by themselves - `_BY_KEY_COLUMNS` applies the same
 newest-payload-wins rule `silver_issue_current` is merged with, so the key we
 look up is the key the issue has now and a tombstoned issue is not offered.
+
+When the table is not there yet
+------------------------------
+That table is created by the **pipeline**, and the pipeline is the `publish` task,
+which runs *after* this one. So there is a window where the extract task is asked
+to read a table nothing has created yet: a first deployment, and every rename of
+`bronze_table_prefix`/`_suffix`, where the new name has never been published.
+
+Failing the run there is a trap. `publish` depends on `extract`, so a failed
+extract skips the very pipeline update that would have created the table, and
+every subsequent run fails in the same place - the job cannot heal itself, and no
+data moves at all until somebody runs the pipeline by hand.
+
+So a **missing** table defers instead: the deletes in that window are left
+unresolved, the audit watermark is *not* advanced past it, and the sweep stops.
+Nothing is lost and nothing is guessed - the same window is swept again on the
+next run, by which point `publish` has created the table. The principle the old
+`BronzeIssuesUnreadable` protected is intact, because "could not look" is still
+never recorded as "nothing to delete"; it is recorded as "not yet".
+
+That is only for a table that does not *exist*. Any other failure to read one that
+does still raises, because it is not something a later run is going to fix.
+
+The deferral holds the watermark, so an audit window is re-swept for as long as
+the table stays missing. That is safe indefinitely on paper and not in practice:
+a site's audit retention is 1, 3 or 6 months, and records that expire before the
+sweep gets to read them are gone. `deferred` in the run stats is the number to
+alert on if it is still climbing tomorrow.
 """
 
 from __future__ import annotations
@@ -117,15 +145,27 @@ _BY_KEY_FILTER = "_rn = 1 AND (_op IS NULL OR _op <> 'D') AND issue_id IS NOT NU
 
 
 class BronzeIssuesUnreadable(RuntimeError):
-    """The bronze issues table could not be read.
+    """The bronze issues table exists and could not be read anyway.
 
-    Deliberately distinct from "it is empty". An empty table means there is
-    genuinely nothing an audit record could refer to; an unreadable one means we
-    have no idea what has been landed, and "could not look" must never be reported
-    as "nothing to delete". The table is absent on a genuine first run, and
-    misnamed when the pipeline's `bronze_table_prefix`/`_suffix` and the extract
-    task's `--bronze-table-prefix`/`--bronze-table-suffix` disagree.
+    Deliberately distinct from both "it is empty" and "it is not there yet". An
+    empty table means there is genuinely nothing an audit record could refer to; a
+    missing one is deferred to the next run (see the module docstring); this is
+    everything else, where "could not look" must never be reported as "nothing to
+    delete" and no later run is going to change the answer.
     """
+
+
+#: Spark error conditions that mean *the table has not been created yet* rather
+#: than *the read failed*. Matched on the text because the condition name is what
+#: Spark puts in front of the message - `[TABLE_OR_VIEW_NOT_FOUND] ...` - and
+#: reading it off the exception object needs `getCondition`/`getErrorClass`, which
+#: is neither stable across PySpark versions nor present on every wrapper a
+#: Databricks runtime may raise through.
+_MISSING_TABLE = ("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND", "CATALOG_NOT_FOUND")
+
+
+def _is_missing_table(exc: Exception) -> bool:
+    return any(condition in str(exc) for condition in _MISSING_TABLE)
 
 
 def audit_timestamp(dt: datetime) -> str:
@@ -158,6 +198,10 @@ class AuditExtractor:
         self.cfg = cfg
         self.run_start = floor_to_minute(datetime.now(UTC))
         self._issue_ids: dict[str, set[str]] | None = None
+        #: Set once the issues table turns out not to exist yet. From then on no
+        #: delete can be resolved, so the run stops advancing the audit watermark
+        #: and leaves the rest for a run that happens after `publish`.
+        self._deferred = False
         self._cap_reported = False
         #: Issue ids already tombstoned this run. A single `ISSUE_DELETE` record
         #: reaches `_apply_deletes` more than once whenever a window is re-read -
@@ -175,6 +219,11 @@ class AuditExtractor:
             "tombstoned": 0,
             "unresolved": 0,
             "ambiguous": 0,
+            #: Deletes left for the next run because the issues table did not
+            #: exist yet. Not lost - the watermark is held back with them - but a
+            #: number that is still non-zero a day later means the pipeline is not
+            #: publishing and the clock on audit retention is running.
+            "deferred": 0,
         }
 
     # ------------------------------------------------------------------- run
@@ -208,6 +257,23 @@ class AuditExtractor:
             # extractor does: a watermark must never claim a window whose rows
             # are still buffered in memory.
             self.writer.flush()
+
+            # A window whose deletes could not be looked up must not be
+            # check-pointed: holding the watermark where it is *is* the mechanism
+            # that gets those deletes applied on a later run. Landed records stay
+            # landed - they are keyed and idempotent, so the re-sweep costs
+            # requests and nothing else.
+            if self._deferred:
+                log.error(
+                    "audit: not check-pointing the window starting %s - %s delete(s) "
+                    "in it could not be resolved because %s does not exist yet. The "
+                    "watermark stays behind it and the next run sweeps it again; "
+                    "%s window(s) of this run are not being read at all.",
+                    w_start, self.stats["deferred"], self.cfg.issues_table,
+                    len(windows) - index,
+                )
+                break
+
             self.state.advance(
                 ENTITY,
                 w_end,
@@ -354,7 +420,14 @@ class AuditExtractor:
             self.stats["unresolved"] += 1
             return None
 
-        candidates = self._by_key().get(str(issue_key)) or set()
+        by_key = self._by_key()
+        if by_key is None:
+            # The table has not been published yet. Counted, never guessed at, and
+            # the watermark is held back so this record is read again next run.
+            self.stats["deferred"] += 1
+            return None
+
+        candidates = by_key.get(str(issue_key)) or set()
         if not candidates:
             # The common, benign case, and the one worth reading the README on:
             # an issue created and deleted between two runs was never ingested,
@@ -381,14 +454,20 @@ class AuditExtractor:
             return None
         return next(iter(candidates))
 
-    def _by_key(self) -> dict[str, set[str]]:
+    def _by_key(self) -> dict[str, set[str]] | None:
         """`{issue_key: {issue_id, ...}}` from bronze, read once per run and cached.
 
+        `None` - distinct from an empty mapping - means the table does not exist
+        yet, so no key can be resolved and the run defers rather than failing.
+
         Lazy on purpose: a run with no deletes in its window - which is most runs
-        - never touches Spark for this at all.
+        - never touches Spark for this at all, and never notices that the table is
+        missing either.
         """
         if self._issue_ids is not None:
             return self._issue_ids
+        if self._deferred:
+            return None
 
         try:
             rows = (
@@ -399,26 +478,28 @@ class AuditExtractor:
                 .collect()
             )
         except Exception as exc:
-            # A first run is the one time this is expected: the extractor has
-            # never landed an issue, so the pipeline has never had anything to
-            # publish. The watermark is what tells the two apart.
-            if self.state.watermark("issues") is None:
-                log.warning(
-                    "cannot read %s, and there is no issues watermark either, so this "
-                    "is a first run. No audit delete can refer to a row we hold.",
-                    self.cfg.issues_table,
-                )
-                self._issue_ids = {}
-                return self._issue_ids
-            raise BronzeIssuesUnreadable(
-                f"cannot read {self.cfg.issues_table}: {exc}. The extractor has landed "
-                f"issues before, so this is not a first run and the table should exist. "
-                f"The usual cause is a naming mismatch: the pipeline publishes with "
-                f"jira.bronze_table_prefix/_suffix, and this task resolves "
-                f"--bronze-table-prefix/--bronze-table-suffix to "
-                f"{self.cfg.issues_table!r}. Delete detection is refusing to continue "
-                f"rather than drop deletes it could not look up."
-            ) from exc
+            if not _is_missing_table(exc):
+                raise BronzeIssuesUnreadable(
+                    f"cannot read {self.cfg.issues_table}: {exc}. The table exists, so "
+                    f"this is not the pipeline lagging behind the extract task, and no "
+                    f"later run is going to resolve it. Delete detection is refusing to "
+                    f"continue rather than drop deletes it could not look up."
+                ) from exc
+
+            self._deferred = True
+            log.error(
+                "audit: %s does not exist yet, so no ISSUE_DELETE in this run can be "
+                "resolved to an issue id (%s). That table is created by the *pipeline*, "
+                "which runs after this task, so it is expected on a first deployment "
+                "and after a bronze_table_prefix/_suffix rename - run the pipeline once "
+                "and the next run resolves them. If it persists, the two sides disagree "
+                "on the name: the pipeline publishes with jira.bronze_table_prefix/"
+                "_suffix and this task resolves --bronze-table-prefix/"
+                "--bronze-table-suffix to that name. Deletes are deferred, not dropped: "
+                "the audit watermark stays where it is until they can be looked up.",
+                self.cfg.issues_table, exc,
+            )
+            return None
 
         by_key: dict[str, set[str]] = {}
         for issue_key, issue_id in rows:

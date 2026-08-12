@@ -62,8 +62,11 @@ resources:
               # record to the numeric id everything is keyed on, out of the
               # bronze issues table. Same variables the pipeline gets, so a
               # rename cannot move one and not the other. Get this wrong by hand
-              # and every delete becomes unresolvable - which is why the sweep
-              # raises instead of reporting zero deletes it never looked up.
+              # and every delete becomes unresolvable, which is why the sweep
+              # never reports zero deletes it did not actually look up: a table
+              # that does not exist yet defers them and holds the watermark - the
+              # publish task below is what creates it, and it runs after this one
+              # - and a table it cannot read for any other reason fails the run.
               - --bronze-table-prefix=${var.bronze_table_prefix}
               - --bronze-table-suffix=${var.bronze_table_suffix}
           environment_key: default

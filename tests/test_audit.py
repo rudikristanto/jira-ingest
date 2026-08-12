@@ -113,14 +113,17 @@ class FakeSpark:
     that has since been renamed, or offers an id that is already gone.
     """
 
-    def __init__(self, issue_rows, readable=True):
+    def __init__(self, issue_rows, readable=True, error="[TABLE_OR_VIEW_NOT_FOUND]"):
         self.issue_rows = issue_rows  # [(issue_key, issue_id)]
         self.readable = readable
+        #: Spark puts the condition in front of the message, and the extractor
+        #: reads it to tell "not created yet" (defer) from "read failed" (raise).
+        self.error = error
         self.reads = 0
 
     def table(self, name):
         if not self.readable:
-            raise RuntimeError(f"[TABLE_OR_VIEW_NOT_FOUND] {name}")
+            raise RuntimeError(f"{self.error} {name}")
         self.reads += 1
         rows = list(self.issue_rows)
 
@@ -421,24 +424,44 @@ print("   PASS - the delete wins\n")
 
 # --------------------------------------------------------------------------
 # 9. "Could not read bronze" is not the same answer as "no deletes"
+#
+# The issues table is created by the *pipeline*, which is the `publish` task, and
+# `publish` depends on `extract`. So failing the extract task when that table is
+# missing skips the pipeline update that would have created it, and every run
+# after it fails in the same place: the job cannot heal itself. A missing table
+# therefore defers - the deletes are counted, the watermark is held behind them,
+# and the window is swept again once the table exists.
 # --------------------------------------------------------------------------
 
-# 9a. First run: the extractor has landed nothing, so no issues table is normal
-#     and no audit record could possibly refer to a row we hold.
+# 9a. First deployment, or any bronze_table_prefix rename: the name has never been
+#     published. The run must survive it, resolve nothing, and check-point nothing.
 stats, files, client, state = run(
     [record(56471, NOW - timedelta(minutes=30), ISSUE_DELETE_TYPE, "UTS-3")],
     FakeSpark([], readable=False),
-    watermarks={"audit_records": NOW - timedelta(hours=2)},  # no `issues` watermark
+    conf=cfg(bronze_table_prefix="xx_bronze"),
+    watermarks={
+        "audit_records": NOW - timedelta(hours=2),
+        "issues": NOW - timedelta(hours=1),  # issues have landed before: not a first run
+    },
 )
-assert stats["tombstoned"] == 0 and stats["unresolved"] == 1
-print("9a. first run, no issues watermark -> skipped quietly")
+print("9. the issues table has not been published yet")
+print(f"   deferred / tombstoned : {stats['deferred']} / {stats['tombstoned']}")
+print(f"   watermark advances    : {state.advances}")
+assert stats["deferred"] == 1, "the delete must be counted, not silently dropped"
+assert stats["tombstoned"] == 0, "nothing may be tombstoned on a lookup we could not make"
+assert stats["unresolved"] == 0, "'not looked up yet' is not 'looked up and absent'"
+assert state.advances == [], "a window holding a deferred delete must not check-point"
+# The records themselves still land - they are keyed and idempotent, so the
+# re-sweep costs requests and nothing else.
+assert len(files["audit_records"]) == 1, "audit records land regardless"
+print("   PASS - deferred, not dropped, and the watermark stayed put\n")
 
-# 9b. Same unreadable table, but issues have been landed before. That is a broken
-#     deployment - almost always the naming knobs disagreeing - not a first run.
+# 9b. A table that *exists* and still cannot be read is not something a later run
+#     will fix, so that one still raises.
 try:
     run(
         [record(56472, NOW - timedelta(minutes=30), ISSUE_DELETE_TYPE, "UTS-3")],
-        FakeSpark([], readable=False),
+        FakeSpark([], readable=False, error="[INSUFFICIENT_PERMISSIONS] no SELECT on"),
         conf=cfg(bronze_table_prefix="bronze"),
         watermarks={
             "audit_records": NOW - timedelta(hours=2),
@@ -446,13 +469,34 @@ try:
         },
     )
 except BronzeIssuesUnreadable as exc:
-    assert "not a first run" in str(exc), exc
     assert "main.bronze.bronze_issues" in str(exc), "must name the resolved table"
-    assert "bronze_table_prefix" in str(exc), "must name the setting"
-    print("9b. watermark exists but table missing -> raises, naming the resolved table")
+    assert "no later run" in str(exc), exc
+    print("9b. the table exists and the read failed anyway -> raises")
 else:
-    raise AssertionError("an unreadable issues table on a non-first run must not pass silently")
-print("   PASS - 'could not look' is not reported as 'nothing to delete'\n")
+    raise AssertionError("an unreadable issues table must not pass silently")
+print("   PASS - 'could not look' is still not 'nothing to delete'\n")
+
+# 9c. Catching up across several windows. The ones before the delete are complete
+#     and keep their check-points; the one holding it does not, and the sweep stops
+#     there rather than reading windows it is only going to read again.
+spark = FakeSpark([], readable=False)
+stats, files, client, state = run(
+    [record(56473, NOW - timedelta(days=1), ISSUE_DELETE_TYPE, "UTS-3")],
+    spark,
+    watermarks={
+        "audit_records": NOW - timedelta(days=3),
+        "issues": NOW - timedelta(hours=1),
+    },
+)
+swept = [a[1] for a in state.advances]
+print("9c. four windows to catch up, an unresolvable delete in the third")
+print(f"   windows check-pointed : {stats['windows']} of 4, up to {swept[-1] if swept else None}")
+assert stats["windows"] == 2, f"the two clean windows must check-point: {stats['windows']}"
+# Two empty windows are one request each, the third pages once more for the record
+# it found. A fourth window would have added at least one more.
+assert len(client.calls) == 4, f"the fourth window must not be swept at all: {client.calls}"
+assert swept[-1] < NOW - timedelta(days=1), "the watermark must stay behind the delete"
+print("   PASS - the watermark stops at the window it could not resolve\n")
 
 # --------------------------------------------------------------------------
 # 10. Window bounds, watermarks and the parameter format

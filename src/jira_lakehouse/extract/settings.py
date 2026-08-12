@@ -80,7 +80,10 @@ class Settings:
         everything is keyed on; pointed at a name that does not exist, every
         delete becomes unresolvable and detection quietly stops. That failure mode
         is why this is a parameter rather than a literal, and why the audit sweep
-        raises rather than shrugging when the table cannot be read.
+        never reports deletes it did not actually look up - it defers them and
+        holds its watermark while the name is unpublished (the pipeline creates it,
+        and runs after this task), and fails the run if the table is there and
+        unreadable anyway.
 
         Bronze rather than silver on purpose. This is the layer the extractor
         itself feeds, so the lookup depends on nothing but the landing tables and

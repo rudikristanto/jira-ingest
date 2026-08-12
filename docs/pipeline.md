@@ -567,18 +567,34 @@ the pipeline uses:
 
 So on a bundle deploy the two cannot drift. A hand-rolled job definition can
 still get it wrong, and it would be a silent failure — every delete becoming an
-unresolvable key, logged one line at a time, while the run reports success. It
-refuses instead:
+unresolvable key, logged one line at a time, while the run reports success.
+
+What the sweep does about a table it cannot read depends on *why*, and the two
+cases are genuinely different:
+
+- **The table does not exist.** Expected, and not a misconfiguration at all on a
+  first deployment or after a `bronze_table_prefix`/`_suffix` rename: this table
+  is created by the pipeline, and the pipeline is the `publish` task, which runs
+  *after* `extract`. Failing here would skip the very update that creates it, and
+  since `publish` depends on `extract`, every later run would fail in the same
+  place — the job could not heal itself. So the deletes are **deferred**: counted
+  in the run's `deferred` stat, the audit watermark is held behind them, the sweep
+  stops, and the same window is read again next run. Nothing is guessed and
+  nothing is dropped.
+- **The table exists and the read failed anyway.** Nothing a later run will fix,
+  so `BronzeIssuesUnreadable` is raised and the run fails.
 
 ```
-cannot read main.bronze.bronze_issues: [TABLE_OR_VIEW_NOT_FOUND] … The extractor
-has landed issues before, so this is not a first run and the table should exist.
-The usual cause is a naming mismatch … Delete detection is refusing to continue
-rather than drop deletes it could not look up.
+audit: main.bronze.xx_bronze_issues does not exist yet, so no ISSUE_DELETE in this
+run can be resolved to an issue id … run the pipeline once and the next run
+resolves them … Deletes are deferred, not dropped: the audit watermark stays where
+it is until they can be looked up.
 ```
 
-The `jira_sync_state` watermark is what separates that from a genuine first run,
-where no table exists yet and skipping is correct.
+The deferral is safe indefinitely on paper and not in practice — audit retention
+is 1, 3 or 6 months, and records that expire before the sweep reads them are gone.
+A `deferred` count that is still climbing a day later means `publish` is not
+running, and that is the thing to alert on.
 
 Bronze rather than silver, deliberately: the extractor's one Spark read then
 depends only on the layer it feeds itself, not on the custom-field mapping or on
