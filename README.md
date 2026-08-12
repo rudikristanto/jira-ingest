@@ -3,9 +3,9 @@
 Ingests Jira Cloud into a Unity Catalog `bronze` schema using the Jira REST API
 directly, instead of the Lakeflow Connect managed Jira connector. Same table set
 as [the managed connector's reference](https://docs.databricks.com/aws/en/ingestion/lakeflow-connect/jira-reference),
-**plus `issue_changelog`**, which the managed connector does not give you — then a
-silver layer on top that standardises the custom fields and reshapes the issue
-family into plain, queryable columns.
+**plus the issue changelog**, which the managed connector does not give you — then
+a silver layer that standardises the custom fields and reshapes the issue family
+into plain, queryable columns.
 
 | | |
 |---|---|
@@ -14,7 +14,7 @@ family into plain, queryable columns.
 | Auth | Basic auth with an unscoped API token (`email:token`) |
 | Transform | Lakeflow Declarative Pipelines, Python 3.12 |
 | Deploy | Declarative Automation Bundle via the VS Code extension |
-| Target | `<catalog>.bronze.*` — 30 raw + 31 curated + 30 `silver_*` |
+| Target | `<catalog>.bronze.*` — 30 `bronze_*` + 35 `silver_*` |
 
 ---
 
@@ -40,7 +40,7 @@ recompute-from-source whenever you change a projection.
 
 Both tasks live in the **same Lakeflow job**, so operationally it is still one
 pipeline you run and monitor. The transformation half is explained in full in
-[docs/pipeline.md](docs/pipeline.md) — the three curated table patterns, refresh
+[docs/pipeline.md](docs/pipeline.md) — the four table patterns, refresh
 semantics, and what is safe to prune.
 
 ```
@@ -64,44 +64,51 @@ semantics, and what is safe to prune.
                         ┌──────────────────────────────────────────┐
                         │  Lakeflow Declarative Pipeline           │
                         │                                          │
-                        │  Auto Loader ─► bronze.raw_<entity>      │
+                        │  Auto Loader ─► bronze_<entity>          │
                         │   (text + parse_json → VARIANT)          │
+                        │   append-only, every payload ever landed │
                         │        │                                 │
-                        │        ├─ AUTO CDC SCD1 ─► bronze.issues │
-                        │        ├─ latest-snapshot MVs ─► children│
-                        │        ├─ latest-run MVs ─► reference    │
-                        │        └─ newest-per-id ─► audit_records │
-                        │                  │                       │
-                        │  conf/<env>.yml  ▼   the silver layer    │
-                        │   custom field ─► silver_issue_current   │
-                        │   mapping        silver_issue_scd2       │
-                        │                  silver_issue_scd2_      │
-                        │                            changelog     │
-                        │                  + facts and dimensions  │
+                        │  conf/<env>.yml  the silver layer        │
+                        │   custom field   │                       │
+                        │   mapping        ├─ AUTO CDC SCD1 ─►     │
+                        │        │         │    silver_issue_      │
+                        │        └────────►│      current (spine)  │
+                        │                  ├─ latest snapshot ─►   │
+                        │                  │    children + facts   │
+                        │                  ├─ latest run ─►        │
+                        │                  │    22 dimensions      │
+                        │                  ├─ newest per id ─►     │
+                        │                  │    silver_audit_      │
+                        │                  │      records          │
+                        │                  └─ full history ─►      │
+                        │                       silver_issue_scd2  │
+                        │                       + _scd2_changelog  │
                         └──────────────────────────────────────────┘
 ```
 
 One job, not two. Issue deletes used to need a second, daily job that swept every
-project's live issue ids and diffed them against bronze; the audit log reports
-deletions directly, so that job is gone. [§7](#7-how-deletes-work) is the whole
-story, and it is worth reading before anything else here.
+project's live issue ids and diffed them against what had been ingested; the audit
+log reports deletions directly, so that job is gone.
+[§7](#7-how-deletes-work) is the whole story, and it is worth reading before
+anything else here.
 
 Silver lives in the **same pipeline**, second folder. It reads bronze tables, so
-the reads create the dependency edges and the engine refreshes `issues` before
-`silver_issue_current` before `silver_issue_change` — ordering for free, no
+the reads create the dependency edges and the engine refreshes `bronze_issues`
+before `silver_issue_current` before `silver_issue_change` — ordering for free, no
 second job to keep in step. Full detail in [docs/silver.md](docs/silver.md).
 
 ### Why VARIANT everywhere
 
-`raw_*` tables store the whole Jira object in a single `VARIANT` column, read as
-text and parsed with `parse_json`. Jira instances have hundreds of custom fields
-whose shapes change without warning; JSON schema inference would produce a
+`bronze_*` tables store the whole Jira object in a single `VARIANT` column, read
+as text and parsed with `parse_json`. Jira instances have hundreds of custom
+fields whose shapes change without warning; JSON schema inference would produce a
 thousand-column table that breaks on the next `customfield_10123`. One fixed
-schema, forever, and querying is still pleasant:
+schema, forever — and silver carries that same `payload` through, so the escape
+hatch is still there after standardisation:
 
 ```sql
 SELECT issue_key, payload:fields.customfield_10014::string AS epic_link
-FROM   main.bronze.issues;
+FROM   main.bronze.silver_issue_current;
 ```
 
 ---
@@ -137,21 +144,21 @@ src/jira_lakehouse/                  ← everything Python, one package
   silver/                            ← the silver vocabulary, importable, no spark
     fieldmap.py                      conf/<env>.yml: loading, precedence, SQL grammar
     schema.py                        the silver column set and the SCD2 change hash
+    reference.py                     one column list per dimension view
+    sources.py                       how silver reads bronze: the five "current" rules
 
   pipelines/bronze/                  ← the declarative pipeline, layer 1
-    00_raw.py                        Auto Loader → raw_* streaming tables
-    10_issues.py                     AUTO CDC SCD1 → bronze.issues
-    20_issue_children.py             comments, links, watchers, field values,
-                                     changelog, worklogs
-    30_reference.py                  the 22 lookup tables
-    40_audit.py                      the audit log, deduped per record id
+    00_landing.py                    Auto Loader → bronze_* streaming tables.
+                                     The whole layer; there is nothing else here.
 
   pipelines/silver/                  ← the same pipeline, layer 2
     00_field_map.py                  resolved mapping + mapping-error tables
-    10_issue_tables.py               issue_current (snapshot) + issue_scd2 (history)
+    10_issue_tables.py               issue_current (AUTO CDC) + issue_scd2 (history)
     15_issue_scd2_changelog.py       the same history replayed from Jira's changelog
     20_issue_facts.py                changes, links, worklogs
+    25_issue_children.py             comments, watchers, field values
     30_dimensions.py                 22 dimension views + a de-fanned sprint view
+    40_audit.py                      the audit log, deduped per record id
 
 docs/
   pipeline.md                        how the declarative pipeline works, in depth
@@ -164,13 +171,14 @@ docs/
 tests/                               pure-Python, no Databricks or Jira needed
   test_client.py                     mock Jira: auth, 429 retry, 410, pagination
   test_registry_and_landing.py       reference coverage, timezones, envelope
-  test_reference_projection.py       reference projections, stamps, key types
+  test_reference_projection.py       dimension projections, stamps, key types
+  test_child_projection.py           per-issue projections, timestamps, CDC source
   test_fieldmap.py                   mapping precedence, extract grammar, conf files
-  test_table_naming.py               prefix/suffix across all nine pipeline modules
+  test_table_naming.py               prefix/suffix across every pipeline module
   test_audit.py                      the delete path: ceiling, key lookup, run order
 ```
 
-> **`pipelines/` is in the package but not in the wheel.** Those nine files are
+> **`pipelines/` is in the package but not in the wheel.** Those eight files are
 > *executed* by the pipeline runtime as notebooks — `spark` is injected, there is
 > no `__file__`, and the leading digits mean `import` could not reach them anyway.
 > They live under `src/jira_lakehouse/` so all the Python is in one place, and
@@ -181,8 +189,8 @@ tests/                               pure-Python, no Databricks or Jira needed
 > `jira_lakehouse.specs` and `jira_lakehouse.silver.*` and keep the entity
 > registry and the naming rules defined exactly once. Anything worth
 > unit-testing therefore belongs in the wheel rather than here — which is the
-> whole reason `naming.py`, `silver/fieldmap.py` and `silver/schema.py` exist as
-> importable modules.
+> whole reason `naming.py` and the four `silver/` modules exist as importable
+> ones.
 >
 > **Nothing but pipeline sources goes in that directory.** The pipelines API only
 > accepts a bare trailing `**` in a `libraries.glob` — a single asterisk anywhere
@@ -282,67 +290,63 @@ pipeline cross-checks it.
 
 ## 5. What lands in `bronze`
 
-Three tiers, all in `bronze` as required, told apart by name.
+Two layers, both in the `bronze` schema, told apart by name.
 
-**`raw_<entity>` (30 streaming tables)** — append-only, every payload ever
-landed, `VARIANT` + envelope. This is your replay buffer and your audit trail.
-Never truncate it casually: it is what lets you re-derive every curated table
-without calling Jira again.
+**`bronze_<entity>` (30 streaming tables)** — append-only, every payload ever
+landed, `VARIANT` + envelope. Bronze makes no attempt to say what is *current*:
+no upserts, no snapshots, no deletes applied, no projections. That is what makes
+it the replay buffer and the audit trail — every silver table can be rebuilt from
+it without calling Jira again — so never truncate it casually.
 
-**Curated tables (31)** — the ones you query.
-
-| Table | Model | Notes |
-|---|---|---|
-| `issues` | SCD1 via `AUTO CDC` | keyed on numeric issue **id** |
-| `audit_records` | newest row per record id | the whole Jira audit log, every category. `is_issue_delete` is what tombstoned an issue — *extra vs. the managed connector* |
-| `issue_changelog` | latest snapshot per issue | one row per changed field per transition — *extra vs. the managed connector* |
-| `issue_comments` | latest snapshot per issue | body kept as ADF `VARIANT` |
-| `issue_field_values` | latest snapshot per issue | one row per populated system/custom field |
-| `issue_links` | latest snapshot per issue | |
-| `issue_watchers` | latest snapshot per issue | only fetched when `watchCount > 0` |
-| `issue_worklogs` | SCD1 + cascade | real deletes from `/worklog/deleted` |
-| `projects`, `boards`, `sprints`, `project_board`, `project_components`, `version`, `project_categories`, `project_roles`, `project_role_actor`, `project_permissions`, `permission_schemes`, `security_schemes`, `security_level`, `issue_fields`, `issue_types`, `status`, `status_category`, `priority`, `resolutions`, `users`, `user_group`, `application_roles` | full refresh, latest run wins | 22 tables from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
-
-`audit_records` is a genuinely useful table beyond the delete feed it was added
-for. Permission scheme edits, project configuration, role and group membership,
-user deactivation — none of that is visible anywhere else in the model, and it is
-usually the answer when somebody asks why a project's issue count moved without
-anyone touching an issue.
-
-**`silver_*` (30 tables)** — standardised and reshaped for querying. Custom field
-numbers are resolved out of the way by `conf/<env>.yml`, so a query written
+**`silver_*` (35 tables)** — the ones you query. Standardised and reshaped: custom
+field numbers are resolved out of the way by `conf/<env>.yml`, so a query written
 against UAT still works in production. Silver stops at "one row per thing that
-happened": aggregation and the definitions it needs are gold's job.
+happened"; aggregation and the definitions it needs are gold's job.
 
-| Table | Grain | |
+| Table | Grain / model | |
 |---|---|---|
-| `silver_issue_current` | one row per issue | system fields + canonical custom fields + bronze's verbatim `payload` |
+| `silver_issue_current` | one row per issue, SCD1 via `AUTO CDC` | the spine. Keyed on the numeric issue **id**, never the key, because keys move between projects. System fields + canonical custom fields + the verbatim `payload` |
 | `silver_issue_scd2` | one row per distinct tracked state we **observed** | which columns count as a change is configurable, `*` for all |
 | `silver_issue_scd2_changelog` | one row per distinct tracked state Jira **recorded** | the same shape, replayed from the changelog, so changes between runs are versions too; fewer columns, because the changelog covers fewer |
-| `silver_issue_change` | one changelog item | classified, with dates and numbers parsed — status transitions, sprint moves and scope changes all live here |
+| `silver_issue_change` | one changelog item | classified, with dates and numbers parsed — status transitions, sprint moves and scope changes all live here. *Extra vs. the managed connector* |
 | `silver_issue_link` | one directed link | `relationship` reads as a sentence, with the issue as subject |
-| `silver_issue_worklog` | one worklog entry | logged effort with the issue's dimensions on it |
+| `silver_issue_worklog` | one worklog entry | SCD1 + cascade: real deletes from `/worklog/deleted`, with the issue's dimensions attached |
+| `silver_issue_comment` | one comment | body kept as ADF `VARIANT` |
+| `silver_issue_field_value` | one populated system or custom field, per issue | nulls are not materialized |
+| `silver_issue_watcher` | one (issue, watcher) | only fetched when `watchCount > 0` |
+| `silver_audit_records` | newest row per record id | the whole Jira audit log, every category. `is_issue_delete` is what tombstoned an issue. *Extra vs. the managed connector* |
 | `silver_field_mapping`, `silver_field_mapping_error` | | what the mapping resolved to, and what is wrong with it |
-| `silver_projects`, `silver_status`, … | | 22 dimension views over the reference tables |
+| `silver_projects`, `silver_boards`, `silver_sprints`, `silver_project_board`, `silver_project_components`, `silver_version`, `silver_project_categories`, `silver_project_roles`, `silver_project_role_actor`, `silver_project_permissions`, `silver_permission_schemes`, `silver_security_schemes`, `silver_security_level`, `silver_issue_fields`, `silver_issue_types`, `silver_status`, `silver_status_category`, `silver_priority`, `silver_resolutions`, `silver_users`, `silver_user_group`, `silver_application_roles` | full refresh, latest run wins | 22 dimensions from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
 
-Tables can be renamed — `{prefix}_<entity>_{suffix}` — via three independent pairs
-in `databricks.yml`: `bronze_table_prefix`/`_suffix` for the curated tables
-(empty by default), `raw_table_prefix`/`_suffix` for the landing tables
-(`raw` by default, which is the only reason they are called `raw_issues` — set it
-to `landing` and they are `landing_issues`), and `silver_table_prefix`/`_suffix`
-(`silver` by default). The defaults reproduce exactly the names above. They are
-three pairs and not one because the renames cost wildly different amounts:
-renaming the landing tables resets the Auto Loader checkpoints and re-reads the
-whole Volume, and you rarely want that just to namespace the tables people query.
-Read [docs/pipeline.md §5.5](docs/pipeline.md) before changing any of them: the
-pipeline drops tables it no longer defines, so a rename retires the old names
-and their data.
+Plus one internal table, `silver_issue_worklog_scd` — the AUTO CDC target behind
+`silver_issue_worklog`, which exists only because a Lakeflow CDC flow needs a real
+streaming table to write into. It has had *worklog* deletes applied but not issue
+deletes. Query `silver_issue_worklog`.
 
-One combination is refused up front. All three layers share a schema and overlap
-on entity names — silver's dimension views reuse the 22 reference names verbatim —
-so clearing `silver_table_prefix`, or `raw_table_prefix` without setting a curated
-prefix, would publish two datasets under one name. The pipeline says so, naming
-the setting.
+`silver_audit_records` is a genuinely useful table beyond the delete feed it was
+added for. Permission scheme edits, project configuration, role and group
+membership, user deactivation — none of that is visible anywhere else in the
+model, and it is usually the answer when somebody asks why a project's issue count
+moved without anyone touching an issue.
+
+Tables can be renamed — `{prefix}_<entity>_{suffix}` — via two independent pairs
+in `databricks.yml`: `bronze_table_prefix`/`_suffix` for the landing tables
+(`bronze` by default, which is the only reason they are called `bronze_issues` —
+set it to `landing` and they are `landing_issues`), and
+`silver_table_prefix`/`_suffix` (`silver` by default). The defaults reproduce
+exactly the names above. They are two pairs and not one because the renames cost
+wildly different amounts: renaming the landing tables resets the Auto Loader
+checkpoints and re-reads the whole Volume, and you rarely want that just to
+namespace the tables people query. Read
+[docs/pipeline.md §5.5](docs/pipeline.md) before changing either: the pipeline
+drops tables it no longer defines, so a rename retires the old names and their
+data.
+
+One combination is refused up front. Both layers share the schema and 23 entity
+names — the dimension views reuse all 22 reference names verbatim, and both carry
+an `audit_records` — so clearing **both** prefixes, or setting them to the same
+value, would publish those 23 twice. The pipeline says so, naming the setting.
+Clearing just one is fine.
 
 Plus `jira_sync_state` — the extractor's watermark table. Owned by the extractor,
 not the pipeline, so a pipeline full refresh does not silently trigger a backfill.
@@ -352,9 +356,14 @@ configurable tracked-column set — see [docs/silver.md §4](docs/silver.md).
 `silver_issue_scd2` is what we observed, at extraction granularity;
 `silver_issue_scd2_changelog` replays Jira's own changelog into the same shape,
 so a change that happened between two runs is a version there and is invisible on
-the first. Bronze deliberately stays SCD1: one current row per issue is what every
-child table semi-joins for cascade deletes, and what the audit sweep resolves a
-deleted issue's key against.
+the first. `silver_issue_current` deliberately stays SCD1: one current row per
+issue is what every child table semi-joins for cascade deletes.
+
+> **One operational consequence of `silver_issue_current` being an AUTO CDC
+> target rather than a materialized view:** a change to `conf/<env>.yml` needs a
+> **full refresh** of it. A new canonical column arrives NULL on every row already
+> merged. Everything else in silver is a materialized view and picks the change up
+> on the next update for free.
 
 ---
 
@@ -479,7 +488,7 @@ Once per hourly run, after the issue extraction:
 **1. Read the window.** `GET /rest/api/3/auditing/record` bounded by `from`/`to`,
 the same closed-window, check-pointed shape the issue extractor uses, with its own
 watermark. **Every** record is landed, not just the issue ones — see
-`bronze.audit_records` in [§5](#5-what-lands-in-bronze).
+`silver_audit_records` in [§5](#5-what-lands-in-bronze).
 
 **2. Split when the window is too big.** The endpoint caps at 1000 records per
 query and has no cursor, so a window reporting more is bisected and re-read as two
@@ -487,7 +496,7 @@ halves until each fits. `total` is honest, so this cannot silently truncate.
 
 **3. Resolve the key.** `objectItem.name` is the issue **key**, and every table
 here is keyed on the numeric **id** because keys move between projects. The
-mapping comes from `bronze.issues`; `objectItem.id` is used instead when Jira
+mapping comes from `bronze_issues`; `objectItem.id` is used instead when Jira
 populates it. A key that resolves to nothing, or to two ids, is counted and
 logged, never guessed at.
 
@@ -512,7 +521,7 @@ not just a freshness one.
 
 **Project deletion.** Deleting a project is one administrative action, and there
 is no reason to expect one `ISSUE_DELETE` record per issue in it. Its issues stay
-in `bronze.issues`. The audit record is there in `bronze.audit_records` —
+in place. The audit record is there in `silver_audit_records` —
 [§9](#9-runbook) has the query and the fix.
 
 **Moved and then deleted between two runs.** The audit record names the key the
@@ -531,12 +540,12 @@ A tombstone for an id the table does not hold is a **no-op** — nothing matches
 nothing is deleted, no error.
 
 **Cascade deletes** are declarative. Every child table `leftsemi`-joins
-`bronze.issues`, so when an issue disappears its comments, links, watchers, field
+`silver_issue_current`, so when an issue disappears its comments, links, watchers, field
 values, changelog and worklogs go with it. No triggers, no cleanup job.
 
 **Child deletes** (a comment removed while the issue lives) need no API support at
 all. Every time we touch an issue we re-land its *entire* child collection stamped
-with the run sequence, and the curated table is "the rows from the highest
+with the run sequence, and the silver table is "the rows from the highest
 sequence for that issue". A deleted comment is simply absent from the newest
 snapshot.
 
@@ -545,7 +554,7 @@ the numeric id, and every table is keyed on the id — so a move is just an upda
 The one place a move is visible at all is the audit sweep's key lookup, above.
 
 **Reference data deletes** are free: those entities are re-read in full every run,
-and the curated view is "the newest run's rows".
+and the silver dimension is "the newest run's rows".
 
 **Worklogs** are the one child with a real delete feed (`/worklog/deleted`), so
 they use it directly rather than inferring.
@@ -565,7 +574,7 @@ hardest:
    `/rest/api/3/myself` and render watermarks in that zone.
 3. **Timestamps in payloads are offset-local**, e.g.
    `2026-07-30T09:15:22.123+0800`. Cast them with the offset
-   (`yyyy-MM-dd'T'HH:mm:ss.SSSZ`) or every timestamp in bronze is wrong by the
+   (`yyyy-MM-dd'T'HH:mm:ss.SSSZ`) or every timestamp downstream is wrong by the
    offset.
 
 ---
@@ -594,11 +603,10 @@ give each run more room. If it does *not* advance, the first window is too large
 to finish before the job timeout kills the run: drop `backfill_chunk_days` to 7
 or 1.
 
-**Rebuild curated tables without touching Jira**
-Full refresh the pipeline. Curated and silver tables rebuild from `raw_*`; a full
-refresh of `raw_*` itself re-reads every file in the Volume. No pipeline action
-ever calls Jira. Details and the pruning trap:
-[docs/pipeline.md §7](docs/pipeline.md).
+**Rebuild the silver tables without touching Jira**
+Full refresh the pipeline. Silver rebuilds from `bronze_*`; a full refresh of
+`bronze_*` itself re-reads every file in the Volume. No pipeline action ever calls
+Jira. Details and the pruning trap: [docs/pipeline.md §7](docs/pipeline.md).
 
 **A silver canonical column is NULL**
 
@@ -616,25 +624,28 @@ the name of the canonical field that claimed the id. Full triage in
 **Adding a custom field to silver**
 One entry in **all three** `conf/*.yml`, each with that environment's own field
 id. Then `python tests/test_fieldmap.py`, deploy, and full-refresh the three issue
-tables — they rebuild from bronze and the landing tables with no Jira calls. The names must match across the three files, and the test enforces
-that: a canonical name in one and not another is a column that appears and
-disappears with the deploy target.
+tables — they rebuild from `bronze_*` with no Jira calls. The full refresh is not
+optional for `silver_issue_current`: it is an AUTO CDC target, so a new column
+arrives NULL on every row already merged. The names must match across the three
+files, and the test enforces that: a canonical name in one and not another is a
+column that appears and disappears with the deploy target.
 
 **Audit the deletes**
 Every delete the pipeline applied has a record on both sides. Jira's:
 
 ```sql
 SELECT created_at, object_item_name AS issue_key, author_account_id, remote_address
-FROM   main.bronze.audit_records
+FROM   main.bronze.silver_audit_records
 WHERE  is_issue_delete
 ORDER  BY created_at DESC;
 ```
 
-and ours — tombstones are gone from `issues` but live forever in `raw_issues`:
+and ours — tombstones are gone from `silver_issue_current` but live forever in
+`bronze_issues`:
 
 ```sql
 SELECT _key AS issue_id, _extracted_at, _run_id
-FROM   main.bronze.raw_issues WHERE _op = 'D'
+FROM   main.bronze.bronze_issues WHERE _op = 'D'
 ORDER  BY _seq DESC;
 ```
 
@@ -649,7 +660,7 @@ Deleting a project is a single administrative action, so there is no per-issue
 
 ```sql
 SELECT created_at, summary, object_item_name, object_item_type_name
-FROM   main.bronze.audit_records
+FROM   main.bronze.silver_audit_records
 WHERE  lower(object_item_type_name) LIKE '%project%' AND lower(summary) LIKE '%delet%'
 ORDER  BY created_at DESC;
 ```
@@ -706,9 +717,9 @@ extraction, a cycle-time query off `issue_changelog`, plus the freshness,
 delete-audit and rate-limit checks worth bookmarking.
 
 **Costs look high**
-`issue_field_values` and `issue_changelog` are materialized views over full raw
-history and can recompute rather than update incrementally. That is the main
-lever — see [docs/scaling.md](docs/scaling.md).
+`silver_issue_field_value` and `silver_issue_change` are materialized views over
+bronze's full landed history and can recompute rather than update incrementally.
+That is the main lever — see [docs/scaling.md](docs/scaling.md).
 
 ---
 
@@ -717,12 +728,13 @@ lever — see [docs/scaling.md](docs/scaling.md).
 [docs/local-dev.md](docs/local-dev.md) covers the edit loop. The one thing worth
 knowing up front: the extractor runs on your laptop, the pipeline does not. Use
 the pipeline's **Validate** button for graph errors, and iterate on VARIANT
-projections in a SQL editor against `raw_issues` rather than through pipeline runs.
+projections in a SQL editor against `bronze_issues` rather than through pipeline
+runs.
 
-Adding a reference table is one line in `specs.py` — `00_raw.py`,
-`30_reference.py` and silver's `30_dimensions.py` all iterate the registry. The
-new table starts on a generic `id`/`name`/`description` projection; give it real
-columns with a `REFERENCE` entry in `30_reference.py`.
+Adding a reference table is one line in `specs.py` — `00_landing.py` and silver's
+`30_dimensions.py` both iterate the registry. The new table starts on a generic
+`id`/`name`/`description` projection; give it real columns with a `REFERENCE`
+entry in `jira_lakehouse/silver/reference.py`.
 
 The silver half is the exception to "pipeline code cannot run locally": the
 mapping file, its precedence rules and the whole `extract` grammar are ordinary
@@ -733,11 +745,11 @@ second without a workspace.
 
 ## 11. Known limitations
 
-- **Attachments** are captured as metadata inside `issues.payload` only; binaries
-  are not downloaded.
-- **`issue_watchers` costs one request per watched issue.** There is no bulk
-  watchers endpoint. If you do not need it, delete the entry from
-  `CHILDREN` in `20_issue_children.py` and the `_emit_watchers` call.
+- **Attachments** are captured as metadata inside the issue `payload` only;
+  binaries are not downloaded.
+- **Watchers cost one request per watched issue.** There is no bulk watchers
+  endpoint. If you do not need them, delete the entry from `CHILDREN` in
+  `silver/25_issue_children.py` and the `_emit_watchers` call.
 - **`changelog/bulkfetch` returns full history** for each requested issue, not
   just recent entries. Cheap for normal issues, heavy for a five-year-old ticket
   with 800 transitions. We only request it for issues that changed, and dedupe on
@@ -758,7 +770,7 @@ second without a workspace.
   deleted *project* is one audit record rather than one per issue, and an issue
   moved and then deleted inside a single hour is recorded under a key bronze does
   not hold. There is no reconciliation sweep behind it to catch any of those.
-- **`bronze.audit_records` starts when ingestion does.** The first run reaches
+- **`silver_audit_records` starts when ingestion does.** The first run reaches
   `audit_initial_days` (default 30) back and no further, so the table is not a
   historical audit archive — it becomes one from the day you deploy.
 - **No gold layer yet.** Silver stops at "one row per thing that happened", which

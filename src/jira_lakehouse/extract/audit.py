@@ -38,12 +38,19 @@ deletes permanently. There is no longer a sweep to catch them - see
 
 Resolving the issue
 -------------------
-`objectItem` carries the issue **key** (`UTS-3`), and `bronze.issues` is keyed on
-the numeric **id**, because keys move between projects and ids do not. The
-documented `AssociatedItemBean` has an `id` too, but Jira does not populate it for
-this event on every site, so both routes exist: use `objectItem.id` when it is
-there, otherwise look the key up in the curated issues table. An audit record we
+`objectItem` carries the issue **key** (`UTS-3`), and every table downstream is
+keyed on the numeric **id**, because keys move between projects and ids do not.
+The documented `AssociatedItemBean` has an `id` too, but Jira does not populate it
+for this event on every site, so both routes exist: use `objectItem.id` when it is
+there, otherwise look the key up in the bronze issues table. An audit record we
 cannot resolve to an id is counted and logged, never guessed at.
+
+That lookup reads **bronze**, not silver, and deliberately: bronze is the layer
+this extractor itself feeds, so the one Spark read in the whole extract task
+depends on nothing but the landing tables. Bronze is append-only, though, so the
+rows are not current by themselves - `_BY_KEY_COLUMNS` applies the same
+newest-payload-wins rule `silver_issue_current` is merged with, so the key we
+look up is the key the issue has now and a tombstoned issue is not offered.
 """
 
 from __future__ import annotations
@@ -83,13 +90,30 @@ MIN_WINDOW = timedelta(seconds=1)
 #: them. `typeName` is the machine name and does not translate.
 ISSUE_DELETE_TYPE = "ISSUE_DELETE"
 
+#: `{issue_key: issue_id}` out of the bronze issues table, which is append-only:
+#: one row per landed payload, oldest and newest alike. Ranking by `(_seq,
+#: _row_seq)` descending and keeping the first is what turns that into "the issue
+#: as it stands", so a key that was renamed by a project move resolves to the name
+#: it has now, and an issue whose newest row is a tombstone is not offered at all.
+#: Exactly `silver.sources.deletion_state`'s rule, spelled in SQL because the
+#: extract task runs without the pipeline's Spark session helpers.
+_BY_KEY_COLUMNS = (
+    "_key AS issue_id",
+    "try_variant_get(payload, '$.key', 'string') AS issue_key",
+    "_op",
+    "row_number() OVER (PARTITION BY _key ORDER BY _seq DESC, _row_seq DESC) AS _rn",
+)
+
+#: Newest row only, and only if it is a payload rather than a tombstone.
+_BY_KEY_FILTER = "_rn = 1 AND (_op IS NULL OR _op <> 'D') AND issue_id IS NOT NULL"
+
 
 class BronzeIssuesUnreadable(RuntimeError):
-    """The curated issues table could not be read.
+    """The bronze issues table could not be read.
 
     Deliberately distinct from "it is empty". An empty table means there is
     genuinely nothing an audit record could refer to; an unreadable one means we
-    have no idea what bronze holds, and "could not look" must never be reported
+    have no idea what has been landed, and "could not look" must never be reported
     as "nothing to delete". The table is absent on a genuine first run, and
     misnamed when the pipeline's `bronze_table_prefix`/`_suffix` and the extract
     task's `--bronze-table-prefix`/`--bronze-table-suffix` disagree.
@@ -297,8 +321,8 @@ class AuditExtractor:
             # an issue created and deleted between two runs was never ingested,
             # so there is no row to delete and nothing to do. Also covers a
             # delete predating the ingestion, and an issue moved *and* deleted
-            # between two runs - bronze holds the key it had before the move,
-            # the audit record names the key it had when it died.
+            # between two runs - the newest payload we hold carries the key it
+            # had before the move, the audit record names the key it died under.
             log.info(
                 "audit: %s was deleted but is not in %s - nothing to tombstone",
                 issue_key, self.cfg.issues_table,
@@ -330,8 +354,9 @@ class AuditExtractor:
         try:
             rows = (
                 self.state.spark.table(self.cfg.issues_table)
-                .select("issue_key", "issue_id")
-                .where("issue_id IS NOT NULL")
+                .selectExpr(*_BY_KEY_COLUMNS)
+                .where(_BY_KEY_FILTER)
+                .selectExpr("issue_key", "issue_id")
                 .collect()
             )
         except Exception as exc:

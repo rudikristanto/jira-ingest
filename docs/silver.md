@@ -33,26 +33,27 @@ Same Lakeflow pipeline as bronze, second folder:
 
 ```
 src/jira_lakehouse/
-  silver/               fieldmap  schema        ← imported from the wheel
+  silver/               fieldmap  schema  reference  sources   ← from the wheel
   pipelines/
-    bronze/   00_raw  10_issues  20_issue_children  30_reference
+    bronze/   00_landing
     silver/   00_field_map  10_issue_tables  15_issue_scd2_changelog
-              20_issue_facts  30_dimensions
+              20_issue_facts  25_issue_children  30_dimensions  40_audit
 ```
 
-The split matters when you go looking for something. The five files under
-`pipelines/silver/` decide *what to publish* and need a live `spark`; the two
-modules under `jira_lakehouse/silver/` decide *what the columns are* and are
-plain importable Python, which is what lets `tests/test_fieldmap.py` check the
-mapping precedence and the SQL grammar without Databricks.
+The split matters when you go looking for something. The seven files under
+`pipelines/silver/` decide *what to publish* and need a live `spark`; the four
+modules under `jira_lakehouse/silver/` decide *what the columns are* and *where
+the rows come from*, and are plain importable Python — which is what lets
+`tests/test_fieldmap.py` check the mapping precedence and the SQL grammar without
+Databricks.
 
 `resources/jira_lakehouse.pipeline.yml` globs
 `../src/jira_lakehouse/pipelines/**`, so both layers
 build one graph. **That is the whole answer to "should silver run after bronze".**
 Silver reads bronze tables, the reads create dependency edges, and the engine
-refreshes `issues` before `silver_issue_current` before `silver_issue_change`.
-There is no schedule to write and no second job to keep in step, and a full
-refresh rebuilds both layers consistently from the Volume.
+refreshes `bronze_issues` before `silver_issue_current` before
+`silver_issue_change`. There is no schedule to write and no second job to keep in
+step, and a full refresh rebuilds both layers consistently from the Volume.
 
 The trade is blast radius: a silver flow that fails fails the update. That is why
 nothing in silver raises on bad configuration — see §2.5. If you later want the
@@ -60,33 +61,36 @@ isolation, splitting is a `libraries.glob` change plus a second pipeline resourc
 the silver modules do not care.
 
 ```
-       raw_issues ────────────────────────────┐
-            │                                 │ (full landed history)
-            ▼                                 ▼
-   bronze.issues ─────────────► silver_issue_current    silver_issue_scd2
-                                                        ▲
-       raw_issue_changelog ─────────────────────────────┤
-       raw_issues ──────────────────────────────────────┴► silver_issue_scd2_changelog
-                                                            ▲ (bronze.status,
-                                                            │  bronze.issue_types)
-   bronze.issue_changelog ────► silver_issue_change
-   bronze.issue_links ────────► silver_issue_link
-   bronze.issue_worklogs ─────► silver_issue_worklog
-   bronze.<22 reference> ─────► silver_<22 dimensions>
-   conf/<env>.yml ────────────► silver_field_mapping
-                                silver_field_mapping_error
+   bronze_issues ──────────────► silver_issue_current    silver_issue_scd2
+        │  (full landed history)         (AUTO CDC)           ▲
+        ├────────────────────────────────────────────────────-┤
+        │                                                     │
+        ├──────────────────────────────┬► silver_issue_scd2_changelog
+   bronze_issue_changelog ─────────────┘      ▲ (silver_status,
+        │                                     │  silver_issue_types)
+        ├──────────────────────────────► silver_issue_change
+   bronze_issue_links ────────────────► silver_issue_link
+   bronze_issue_worklogs ─────────────► silver_issue_worklog
+   bronze_issue_comments ─────────────► silver_issue_comment
+   bronze_issue_watchers ─────────────► silver_issue_watcher
+   bronze_issue_field_values ─────────► silver_issue_field_value
+   bronze_audit_records ──────────────► silver_audit_records
+   bronze_<22 reference> ─────────────► silver_<22 dimensions>
+   conf/<env>.yml ────────────────────► silver_field_mapping
+                                        silver_field_mapping_error
 ```
 
-Every fact also joins `silver_issue_current` for its spine, and
-`silver_issue_change` joins `silver_field_mapping` to resolve field names. The
-graph is otherwise flat: nothing in silver is built on top of another silver fact.
+Everything with issue-level grain also joins `silver_issue_current` for its spine
+or its cascade, `silver_issue_change` joins `silver_field_mapping` to resolve
+field names, and `silver_issue_scd2_changelog` joins two dimension views. The
+graph is otherwise flat.
 
-`silver_issue_scd2_changelog` reads the *landing* tables rather than bronze's
-projections of them, which is unusual enough to say why: bronze cascades issue
-deletes into the child tables, so `bronze.issue_changelog` holds nothing at all
-for a deleted issue. Reading it would give every deleted issue a single version
-claiming it looked that way from creation. Reading raw is what makes its delete
-semantics identical to `silver_issue_scd2`'s — see [§4](#4-the-three-issue-tables).
+`silver_issue_scd2_changelog` is the one dataset at issue-child grain that does
+**not** cascade issue deletes, which is unusual enough to say why: a deleted issue
+is not in `silver_issue_current`, so the semi-join would drop its every changelog
+item and the table would show one version per deleted issue claiming it looked
+that way from creation. Skipping the cascade is what makes its delete semantics
+identical to `silver_issue_scd2`'s — see [§4](#4-the-three-issue-tables).
 
 ---
 
@@ -196,7 +200,7 @@ version. Four behaviours worth knowing:
 - **`payload` cannot be tracked.** It holds every field Jira returned, including
   rollups like `aggregatetimespent` that move whenever a nearby issue does, so
   hashing it would make nearly every extraction a new version and turn the SCD2
-  table back into a copy of `raw_issues`. Naming it produces an explicit error row
+  table back into a copy of `bronze_issues`. Naming it produces an explicit error row
   rather than silently doing nothing.
 - **A list where nothing resolves falls back to `*`.** Hashing an empty column
   list would collapse every issue to one row and look like it was working.
@@ -212,10 +216,9 @@ version. Four behaviours worth knowing:
 
 ### 2.4 What `payload` is for
 
-Both issue tables carry bronze's verbatim Jira object as their last column before
-the audit tail, exactly as `bronze.issues` does. It is the escape hatch: anything
-the system columns and the canonical mapping did not name is still one VARIANT
-path away.
+Both issue tables carry the verbatim Jira object bronze landed as their last
+column before the audit tail. It is the escape hatch: anything the system columns
+and the canonical mapping did not name is still one VARIANT path away.
 
 ```sql
 SELECT issue_key,
@@ -308,24 +311,32 @@ ORDER  BY check_name;
 
 | | grain | built from | columns |
 |---|---|---|---|
-| `silver_issue_current` | one row per issue | `bronze.issues` | all |
-| `silver_issue_scd2` | one row per state we **observed** | `raw_issues` | all |
-| `silver_issue_scd2_changelog` | one row per state Jira **recorded** | `raw_issues` + `raw_issue_changelog` | fewer (§4.1) |
+| `silver_issue_current` | one row per issue | `bronze_issues`, merged | all |
+| `silver_issue_scd2` | one row per state we **observed** | `bronze_issues`, all of it | all |
+| `silver_issue_scd2_changelog` | one row per state Jira **recorded** | `bronze_issues` + `bronze_issue_changelog` | fewer (§4.1) |
 
+All three read the same landing table; what differs is how much of it they use.
 The first two carry the same columns, from the same definitions in
-`jira_lakehouse.silver.schema`: Jira's system fields, the canonical custom fields, and
-bronze's verbatim `payload` (§2.4). The third carries a subset, in the same order.
+`jira_lakehouse.silver.schema`: Jira's system fields, the canonical custom fields,
+and the verbatim `payload` (§2.4). The third carries a subset, in the same order.
 
 ### `silver_issue_current` — one row per issue id
 
-Reads `bronze.issues`, so it inherits bronze's delete semantics for free: a
-tombstoned issue is already gone from the source.
+The one silver dataset that is not a materialized view. An `AUTO CDC` flow streams
+`bronze_issues` through the standardisation and merges it on `issue_id`, keeping
+the highest `(_seq, _row_seq)` per key and turning a tombstone into a real row
+removal. Incremental, which matters because this is the largest table and the one
+everything else joins.
+
+The price: **a change to `conf/<env>.yml` needs a full refresh of this table.** A
+new canonical column arrives NULL on every row the flow already merged. The other
+two recompute from bronze on the next update and need nothing.
 
 ### `silver_issue_scd2` — one row per distinct tracked state per issue
 
-Reads `raw_issues` — every payload the extractor ever landed — hashes the tracked
-columns, keeps rows whose hash differs from their predecessor, and dates the
-survivors.
+Reads all of `bronze_issues` — every payload the extractor ever landed — hashes the
+tracked columns, keeps rows whose hash differs from their predecessor, and dates
+the survivors.
 
 | Column | |
 |---|---|
@@ -356,7 +367,7 @@ payload, so publishing it as a version would produce a row where every business
 column is NULL — indistinguishable from an issue that was blanked. Instead it
 closes the last interval and sets `is_deleted`, and because a later upsert is
 simply a newer version, a false-positive tombstone self-heals here exactly as it
-does in bronze.
+does on `silver_issue_current`.
 
 ```sql
 -- Every issue as it stood at the end of Q1.
@@ -423,7 +434,7 @@ order, filled from one of four places:
 |---|---|
 | replayed from the changelog | the 30 system fields Jira logs, plus every canonical field the mapping resolves |
 | `created_at`, `creator_account_id` | cannot move, so the current payload is right at every instant |
-| `status_category_key`, `status_category_name`, `is_subtask`, `issue_type_hierarchy_level` | joined to `bronze.status` / `bronze.issue_types` on the **reconstructed** id, so they follow the replay |
+| `status_category_key`, `status_category_name`, `is_subtask`, `issue_type_hierarchy_level` | joined to `silver_status` / `silver_issue_types` on the **reconstructed** id, so they follow the replay |
 | `updated_at`, `status_changed_at` | read off the version's own position in the timeline |
 
 `jira_lakehouse.silver.schema` names all four groups and **raises on import** if a
@@ -446,11 +457,12 @@ being asked about cancels out under union/except and must not.
 `tests/test_fieldmap.py` pins that case.
 
 **Deletes work exactly as they do on the SCD2 table**, which is the reason this
-one reads `raw_issues` and `raw_issue_changelog` rather than their bronze
-projections: bronze has already cascaded issue deletes into the child tables, so
-`bronze.issue_changelog` holds nothing for a deleted issue. The tombstone closes
-the last interval and sets `is_deleted`, the history in front of it survives, and
-a false-positive tombstone self-heals.
+one takes its changelog snapshot *without* cascading issue deletes into it. Every
+other dataset at issue-child grain semi-joins `silver_issue_current` and so loses
+a tombstoned issue's rows; here that would leave a deleted issue with no changelog
+at all, and a single version claiming it looked that way from creation. Instead
+the tombstone closes the last interval and sets `is_deleted`, the history in front
+of it survives, and a false-positive tombstone self-heals.
 
 **Three limits, all properties of the changelog rather than of the code.**
 
@@ -476,14 +488,22 @@ ORDER  BY issue_key, version_number;
 
 ---
 
-## 5. The per-issue facts
+## 5. The per-issue facts and children
 
-Three tables around the spine, one per bronze child table, each reshaped into the
-grain and the vocabulary a query can use directly.
+Six tables around the spine, one per bronze child entity. Three are *reshaped*
+into a grain and vocabulary a query can use directly; three are straight
+projections, because Jira's grain is already the one you want.
 
 They are projections and joins — never aggregations. Anything that would require
 *defining* something (when work starts, what counts as delivered, which ancestor
 is "the epic") is left for gold; see [§10](#10-what-gold-would-do-next).
+
+All six take their rows from `silver.sources.latest_child_snapshot`: the newest
+`_seq` per issue is that issue's current collection, so a comment deleted in Jira
+is absent from the newest snapshot and therefore absent here, with no delete feed
+and no extra API calls. The three plain projections cascade issue deletes with a
+semi-join against the spine; the three reshaped ones `inner`-join the spine
+anyway, which does the same thing.
 
 ### `silver_issue_change`
 
@@ -505,36 +525,72 @@ lists, so a transition is the difference between two sets rather than one value.
 ### `silver_issue_link`
 
 One row per directed link. `relationship` reads as a sentence with the issue as
-subject — `blocks`, `is blocked by` — which the bronze inward/outward column pair
-does not. `related_issue_is_invisible` flags a link into a project the token
-cannot see.
+subject — `blocks`, `is blocked by` — which Jira's inward/outward field pair does
+not. `related_issue_is_invisible` flags a link into a project the token cannot
+see.
+
+The four inward/outward *issue* columns Jira sends are not republished, because
+the reshape makes them redundant: `link_direction` says which side
+`related_issue_id` sits on, and the other side is always `issue_id`. The two
+`link_type_*` phrasings *are* kept — `relationship` picks one of them per row, so
+without both you could never recover the reverse wording of a link type.
 
 ### `silver_issue_worklog`
 
 Logged effort with the issue's dimensions on it, plus `started_date` for
-bucketing.
+bucketing, the ADF `comment_adf` and the verbatim `payload`.
+
+The one child with a real delete feed, so the only one that does not use the
+snapshot rule: `/worklog/deleted` reports a worklog removed from a live issue,
+which no snapshot could infer. It is therefore built in two steps — an AUTO CDC
+flow into `silver_issue_worklog_scd` for the worklog deletes, then this view,
+which joins the spine and so picks up the issue deletes the feed does not report.
+`silver_issue_worklog_scd` is internal; query this one.
+
+### `silver_issue_comment`, `silver_issue_watcher`, `silver_issue_field_value`
+
+Straight projections at child grain, named for the row rather than the collection.
+Comment bodies stay Atlassian Document Format in a VARIANT rather than being
+flattened to text. `silver_issue_field_value` is the one the mapping checks itself
+against — "is this field ever actually populated in this project" is a query
+against it (§3).
 
 ---
 
 ## 6. The dimension views
 
-One materialized view per bronze reference entity — `silver_projects`,
-`silver_status`, `silver_users`, 22 in all — same grain, same columns. Thin by
-design: bronze already gives each entity its own projection, so re-projecting here
-would be a second copy of the same decisions, drifting from the first. `payload`
-and the extraction stamps come through too.
+One materialized view per full-refresh entity — `silver_projects`,
+`silver_status`, `silver_users`, 22 in all. Each takes the rows from the newest
+extractor run and projects the fields its own endpoint returns; `payload` comes
+through too, so anything not projected is one VARIANT path away.
+
+"Newest run" is the entire delete story for all 22: an entity re-read in full every
+run and no longer coming back is simply absent from the newest snapshot. It is a
+whole-table maximum on `_seq`, not a per-key one — per key would keep the last row
+of an entity that has since been deleted, because its newest row is still its
+newest row.
+
+The column lists live in `jira_lakehouse/silver/reference.py` rather than in the
+pipeline module, so they are an ordinary import and
+`tests/test_reference_projection.py` needs no Spark to check them: that every
+published entity has a projection, that the aliases are unique and the SQL
+balanced, that keys stay STRING, and that a fan-out stamp is only read on an
+entity whose `FullSpec` actually writes it.
 
 They are materialized views rather than views because Lakeflow publishes tables
 and MVs; there is no declarative published-`VIEW` dataset. For a projection this
 thin the refresh is close to free, and the MV brings a schema and a comment in
 Unity Catalog that a plain view would not.
 
-Driven off `jira_lakehouse.specs`, so a new `FullSpec` gains its silver view on
-the next deploy exactly as it gains its bronze table.
+Driven off `jira_lakehouse.specs`, so a new `FullSpec` gains its dimension view on
+the next deploy exactly as it gains its bronze landing table. The column lists
+live in `jira_lakehouse/silver/reference.py` — in the wheel, so they are testable
+without a Spark.
 
 **`silver_sprints` is the one exception**, and it is a fix rather than a liberty.
-Bronze `sprints` is one row per *(sprint, board)* — a sprint surfaced by two
-boards lands twice — so joining anything to it on `sprint_id` alone would fan out.
+Jira returns sprints per board, so `bronze_sprints` holds one row per
+*(sprint, board)* — a sprint surfaced by two boards lands twice — and joining
+anything to that grain on `sprint_id` alone would fan out.
 The silver view is one row per sprint, preferring the row from the
 origin board and falling back to any other, with every board that surfaced it kept
 in `board_ids`. Filtering on `board_id = origin_board_id` instead reads cleaner and
@@ -542,30 +598,32 @@ silently drops every sprint whose origin board was deleted or is invisible.
 
 ### Why the ids are still STRING
 
-`docs/pipeline.md` says the numeric-looking bronze keys should be cast "once, in
-silver". They are not, and that is a decision rather than an omission. The silver
-dimensions are thin views over bronze, so a cast would have to be applied in two
-places — the fact and the dimension — from two different pieces of code, and a
-mismatch between them is a join that silently returns nothing. That failure mode
-is worse than `ORDER BY CAST(project_id AS BIGINT)`. Silver keeps bronze's string
-keys and stays joinable to bronze; gold, which is one layer and one author, is
-where a uniform cast is cheap.
+Every numeric-looking key silver publishes is a STRING, and that is a decision
+rather than an omission. Seven of the 22 reference keys are not numbers at all —
+`customfield_10014`, `BROWSE_PROJECTS`, an `accountId` and three composites — so a
+uniform BIGINT rule is impossible, and a partial one would have to be applied in
+two places, the fact and the dimension, from two different pieces of code. A
+mismatch between them is a join that silently returns nothing, which is worse than
+`ORDER BY CAST(project_id AS BIGINT)`. Silver keeps the strings Jira sent and
+stays internally consistent; gold, which is one layer and one author, is where a
+uniform cast is cheap.
 
 ---
 
 ## 7. Naming
 
 `{prefix}_<entity>_{suffix}`, from `silver_table_prefix` / `silver_table_suffix`,
-defaulting to `silver` / empty. Silver is the third of three independent pairs —
-see [pipeline.md §5.5](pipeline.md).
+defaulting to `silver` / empty. Silver is one of two independent pairs — see
+[pipeline.md §5.5](pipeline.md).
 
-**The `silver` default is load-bearing**, unlike `raw`. Silver shares the schema
-with bronze and its dimension views reuse the bronze reference entity names
-verbatim, so clearing the prefix collides with all 22 of them.
+Both layers share the schema and 23 entity names — the dimension views reuse all
+22 reference names verbatim, and both layers carry an `audit_records` — so the two
+prefixes are what tell `silver_projects` from `bronze_projects`. Clearing **both**,
+or setting them to the same value, would publish those 23 twice;
 `naming.assert_distinct` refuses that up front, naming the setting, rather than
-letting the pipeline fail later on a duplicate dataset.
+letting the pipeline fail later on a duplicate dataset. Clearing just one is fine.
 
-Renaming silver is the cheapest of the three — every dataset is a materialized
+Renaming silver is the cheaper of the two — almost every dataset is a materialized
 view over bronze, with no Auto Loader checkpoint to reset and no Jira calls to
 repeat. It is still a rename: the pipeline drops tables it no longer defines.
 
@@ -575,10 +633,10 @@ repeat. It is still a rename: the pipeline drops tables it no longer defines.
 
 Two things dominate, and both are recompute rather than incremental update:
 
-**`silver_issue_scd2`.** A window over the whole of `raw_issues` — every payload
+**`silver_issue_scd2`.** A window over the whole of `bronze_issues` — every payload
 ever landed, not just the current ones. It grows with ingestion history, not with
 the issue count, and it stores one `payload` per distinct state, which puts it in
-the same size class as a deduplicated `raw_issues`.
+the same size class as a deduplicated `bronze_issues`.
 
 **`silver_issue_scd2_changelog`.** A different shape of expensive. It stores no
 `payload` at all, so it is far smaller on disk, but the compute is heavier: one
@@ -591,13 +649,15 @@ which holds one issue's transactions in memory at a time — fine for the issue
 that has been edited four hundred times, and the thing to look at first if an
 update starts spilling.
 
-`silver_issue_current` is cheap by comparison: standardisation is two `selectExpr`
-passes with no join and no shuffle, so it costs about a scan of `bronze.issues`.
-Carrying `payload` costs storage, not compute — VARIANT is shredded columnar, so a
-query that touches no payload path does not read it.
+`silver_issue_current` is cheap by comparison, and for a different reason: it is
+the one incremental dataset here. Standardisation is two `selectExpr` passes with
+no join and no shuffle, applied to the rows arriving in this update rather than to
+everything ever landed, and AUTO CDC merges them on the key. Carrying `payload`
+costs storage, not compute — VARIANT is shredded columnar, so a query that touches
+no payload path does not read it.
 
-Both history tables follow the same rule as bronze's `issue_field_values` and
-`issue_changelog`: fine at hundreds of thousands of issues, worth revisiting
+Both history tables follow the same rule as `silver_issue_field_value` and
+`silver_issue_change`: fine at hundreds of thousands of issues, worth revisiting
 beyond that. See [scaling.md](scaling.md). Neither is load-bearing for the rest of
 the layer — nothing in silver reads either one — so deleting `issue_scd2` from
 `10_issue_tables.py`, or the whole of `15_issue_scd2_changelog.py`, removes that
@@ -615,7 +675,7 @@ SELECT * FROM main.bronze.silver_field_mapping_error WHERE severity = 'error';
 ```
 `unknown_field_id` means the mapping names a field this site does not have —
 almost always an id carried over from another environment. Compare against
-`SELECT field_id, field_name FROM main.bronze.issue_fields WHERE is_custom`.
+`SELECT field_id, field_name FROM main.bronze.silver_issue_fields WHERE is_custom`.
 
 **A canonical column is NULL in one project**
 

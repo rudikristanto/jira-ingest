@@ -1,16 +1,14 @@
-"""Reference / full-refresh entities.
+"""One projection per reference entity: the 22 dimension views' column lists.
 
-Every run re-reads these endpoints in full, so "current" means "the rows from the
-newest extractor run". That single rule makes deletes correct for all 22 tables:
-a project, component, sprint or group that no longer comes back is simply absent
-from the newest snapshot.
+Everything in `jira_lakehouse.specs` that is re-read in full every run lands in
+bronze as a VARIANT payload and surfaces in silver as `silver_<entity>` - a
+dimension with real columns. This module is what those columns are.
 
 One projection per entity, not one shared projection
 ----------------------------------------------------
-This file used to emit the same generic column list for all 22 tables - `id`,
-`name`, `description`, the five fan-out foreign keys, and the whole object as
-VARIANT. It was cheap to maintain and wrong in a way that got worse the more
-people used it:
+There used to be a single generic column list for all 22 tables - `id`, `name`,
+`description`, the five fan-out foreign keys, and the whole object as VARIANT. It
+was cheap to maintain and wrong in a way that got worse the more people used it:
 
 * **The fan-out keys only mean something on four tables.** `_projectId`,
   `_boardId`, `_roleId`, `_groupId` and `_schemeId` are stamps the extractor
@@ -27,36 +25,35 @@ people used it:
   `hierarchyLevel`, `statusCategory`, `schema.type` and the licence seat counts
   are none of `id`/`name`/`description`, so none of them survived.
 
-So each entity now names its own columns. `payload` is still on every table, and
-is still the answer for anything not projected:
+So each entity names its own columns. `payload` is still on every table, and is
+still the answer for anything not projected::
 
     SELECT project_key, payload:insight.totalIssueCount::bigint
-    FROM   bronze.projects
+    FROM   silver_projects
 
 Two conventions worth knowing before you read the lists:
 
 * **Ids stay STRING; everything else is typed.** Booleans, timestamps, dates and
   counts are cast properly. It is only the keys that are deliberately left alone.
   Three reasons, below.
-* **The grain is unchanged.** In particular `sprints` is still one row per
-  *(sprint, board)*; see the caveat in docs/pipeline.md. `board_id` and
-  `origin_board_id` are now real columns, which is what the de-duplication query
-  there needs.
+* **The grain is what Jira returned.** In particular the `sprints` projection is
+  one row per *(sprint, board)*; `30_dimensions.py` is where that gets collapsed
+  to one row per sprint, and `board_id` / `origin_board_id` being real columns is
+  what the de-duplication there needs.
 
 Why the keys are not BIGINT
 ---------------------------
 **1. It is what the source says.** Jira returns most ids as JSON *strings*
 (`"id": "10000"`), and `_key` is the extractor's `str(...)` of that. STRING is
-the faithful representation; BIGINT is a conversion, and bronze is the layer that
-does not convert.
+the faithful representation.
 
 **2. A uniform BIGINT rule is impossible here anyway.** Seven of the 22 keys are
 not numbers and never will be. Four are natural string ids::
 
-    issue_fields.field_id               'customfield_10014', 'summary'
-    application_roles.application_role_key   'jira-software'
-    project_permissions.permission_key  'BROWSE_PROJECTS'
-    users.account_id                    '5b10a2844c20165700ede21g'
+    issue_fields.field_id                    'customfield_10014', 'summary'
+    application_roles.application_role_key    'jira-software'
+    project_permissions.permission_key       'BROWSE_PROJECTS'
+    users.account_id                         '5b10a2844c20165700ede21g'
 
 and three are composites the specs build out of the fan-out stamps, because the
 row has no single natural key::
@@ -68,9 +65,9 @@ row has no single natural key::
 So "ids are BIGINT" would really mean "ids are BIGINT except the seven that are
 not", which is worse than one rule that holds everywhere.
 
-**3. `bronze.issues` is already STRING, and it is what you join to.** Every
-foreign key on the spine comes out of `10_issues.py` as a string, because `v()`
-defaults to `'string'`::
+**3. `silver_issue_current` is already STRING, and it is what you join to.** Every
+foreign key on the issue spine comes out of `schema.SYSTEM_COLUMNS` as a string,
+because `_v()` defaults to `'string'`::
 
     try_variant_get(payload, '$.fields.project.id', 'string')  AS project_id
     try_variant_get(payload, '$.fields.status.id',  'string')  AS status_id
@@ -80,23 +77,18 @@ and `issue_id` itself (off `_key`). Matching that keeps the joins plain::
 
     -- as it is today
     SELECT i.issue_key, p.project_name, s.status_category_key, r.resolution_name
-    FROM   bronze.issues      i
-    JOIN   bronze.projects    p ON i.project_id    = p.project_id
-    JOIN   bronze.status      s ON i.status_id     = s.status_id
-    LEFT   JOIN bronze.resolutions r ON i.resolution_id = r.resolution_id;
+    FROM   silver_issue_current i
+    JOIN   silver_projects      p ON i.project_id    = p.project_id
+    JOIN   silver_status        s ON i.status_id     = s.status_id
+    LEFT   JOIN silver_resolutions r ON i.resolution_id = r.resolution_id;
 
-    -- if the reference keys were BIGINT and issues stayed STRING
-    SELECT i.issue_key, p.project_name, s.status_category_key, r.resolution_name
-    FROM   bronze.issues      i
-    JOIN   bronze.projects    p ON CAST(i.project_id    AS BIGINT) = p.project_id
-    JOIN   bronze.status      s ON CAST(i.status_id     AS BIGINT) = s.status_id
-    LEFT   JOIN bronze.resolutions r ON CAST(i.resolution_id AS BIGINT) = r.resolution_id;
+    -- if the reference keys were BIGINT and the issue tables stayed STRING
+    JOIN   silver_projects p ON CAST(i.project_id AS BIGINT) = p.project_id
 
 The second form is not just uglier. A cast on the left of a join predicate is
 easy to get wrong in the direction that silently returns nothing: `CAST` on a
 non-numeric id yields NULL, and NULL never matches, so a typo'd or genuinely
 non-numeric key drops rows instead of erroring. Casting the *other* way -
-`p.project_id = CAST(i.project_id AS BIGINT)` inverted to
 `CAST(p.project_id AS STRING) = i.project_id` - has the same problem in reverse,
 because `'0010' <> '10'` even though `0010 = 10`.
 
@@ -104,55 +96,18 @@ The cost, and it is real: string ids sort lexicographically, so
 `ORDER BY project_id` puts `'10000'` before `'9'`. Sort on a name, or cast in the
 `ORDER BY` where you actually need numeric order::
 
-    SELECT project_id, project_name FROM bronze.projects
+    SELECT project_id, project_name FROM silver_projects
     ORDER BY CAST(project_id AS BIGINT);
 
-Do the conversion once, in silver, where the fact tables can be cast to match and
+Do the conversion once, in gold, where the fact tables can be cast to match and
 the whole layer is internally consistent - not here, where it would put a cast in
-every downstream query against the spine.
-
-Table naming
-------------
-Names are `{prefix}_<entity>_{suffix}` via `jira_lakehouse.naming.curated_namer`,
-shared with `10_issues.py` and `20_issue_children.py` so the whole curated layer
-renames together. The raw layer has its own, separate pair - see `naming.py` for
-why they are not the same knob. All four parts are bundle variables and all four
-are **empty by default**, so the published names are the bare entity names until
-somebody changes that. Empty parts drop out along with their separator, so
-`prefix=bronze` gives `bronze_projects`, not `bronze_projects_`.
-
-The default is empty rather than something tidier for one reason: **changing
-either curated knob renames every curated table at once, and LDP drops tables it
-no longer defines.** The old names disappear from the schema on the next update
-along with their data, and every dashboard and downstream query pointing at them
-breaks. The tables themselves rebuild from `raw_*` with no Jira calls, so nothing
-is unrecoverable, but treat it as a migration you schedule rather than a setting
-you flip.
+every query that joins a dimension to the issue spine.
 """
 
-from pyspark import pipelines as dp
-from pyspark.sql.functions import max as sql_max
+from __future__ import annotations
 
-from jira_lakehouse.naming import curated_namer, raw_namer
-from jira_lakehouse.specs import SPECS
-
-# Two independent prefix/suffix pairs - curated and raw - all four empty by
-# default, so out of the box the names are exactly the entity names. See the
-# module docstring for what setting them costs.
-table_name = curated_namer(spark)  # noqa: F821
-raw_name = raw_namer(spark)  # noqa: F821
-
-JIRA_TS = "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
-
-
-def v(path: str, typ: str = "string") -> str:
-    """VARIANT extraction. Shorthand equivalent: payload:projectTypeKey::string"""
-    return f"try_variant_get(payload, '$.{path}', '{typ}')"
-
-
-def vv(path: str) -> str:
-    """Extract a sub-object and keep it as VARIANT (no lossy string cast)."""
-    return f"try_variant_get(payload, '$.{path}')"
+from ..specs import SPECS
+from ..variant import JIRA_TS, v, vv
 
 
 def ts(path: str) -> str:
@@ -178,8 +133,8 @@ def has(path: str) -> str:
 
 
 # `payload` is kept on every table: it is what makes a projection change a
-# full-refresh rather than a re-extraction, and what you read when a column is
-# NULL and you need to know whether Jira sent anything at all.
+# refresh rather than a re-extraction, and what you read when a column is NULL
+# and you need to know whether Jira sent anything at all.
 TAIL = ["payload", "_extracted_at", "_seq", "_run_id"]
 
 # `statusCategory` has two shapes across the reference endpoints, and the object
@@ -254,8 +209,8 @@ REFERENCE: dict[str, list[str]] = {
         f"{v('goal')}                                 AS sprint_goal",
         # _boardId is the board that returned this row; originBoardId is the
         # board the sprint was created on. They differ exactly when a sprint
-        # appears on several boards, which is why the grain here is
-        # (sprint, board) - see docs/pipeline.md.
+        # appears on several boards, which is why the grain landed here is
+        # (sprint, board) - see 30_dimensions.py, which collapses it.
         f"{v('_boardId')}                             AS board_id",
         f"{v('originBoardId')}                        AS origin_board_id",
         f"{ts('startDate')}                           AS start_at",
@@ -477,7 +432,7 @@ REFERENCE: dict[str, list[str]] = {
         f"{v('name')}                                 AS permission_scheme_name",
         f"{v('description')}                          AS permission_scheme_description",
         # expand=all returns the grants inline. They are a child collection with
-        # no raw table of their own, so they stay VARIANT and get exploded at
+        # no landing table of their own, so they stay VARIANT and get exploded at
         # query time; the count is the flat summary.
         f"size({v('permissions', 'array<variant>')})  AS permission_grant_count",
         f"{vv('permissions')}                         AS permission_grants",
@@ -491,8 +446,8 @@ REFERENCE: dict[str, list[str]] = {
         *TAIL,
     ],
     "security_level": [
-        # bronze.issues.security_level_id joins here: this is what makes an issue
-        # invisible to some users.
+        # silver_issue_current.security_level_id joins here: this is what makes an
+        # issue invisible to some users.
         "_key                                         AS security_level_id",
         f"{v('name')}                                 AS security_level_name",
         f"{v('description')}                          AS security_level_description",
@@ -524,44 +479,51 @@ GENERIC_COLS = [
 GENERIC_NOTE = (
     "No entity-specific projection yet, so this is the generic id/name/description "
     "shape; read `payload` for anything else, and add a REFERENCE entry in "
-    "30_reference.py to promote the fields you use."
+    "jira_lakehouse/silver/reference.py to promote the fields you use."
 )
 
 
-def define_reference(entity: str, cols: list[str], note: str) -> None:
-    """Factory so each closure captures its own entity (see LDP for-loop caveat)."""
-
-    @dp.materialized_view(
-        # The table may be renamed by the prefix/suffix; the comment always names
-        # the Jira entity, which is the thing that does not move.
-        name=table_name(entity),
-        comment=f"Jira `{entity}` as of the latest extractor run. {note}".strip(),
-    )
-    def _ref(e: str = entity, c: list[str] = cols):
-        raw = spark.read.table(raw_name(e))  # noqa: F821
-        # Whole-table max: these entities are re-extracted in full every run.
-        newest = raw.groupBy().agg(sql_max("_seq").alias("_seq"))
-        return raw.join(newest, ["_seq"], "inner").selectExpr(*c)
+def projection(entity: str) -> tuple[list[str], str]:
+    """`(columns, note)` for one reference entity, generic shape if none is named."""
+    columns = REFERENCE.get(entity)
+    if columns is None:
+        return GENERIC_COLS, GENERIC_NOTE
+    return columns, ""
 
 
-for _spec in SPECS:
-    if _spec.entity.startswith("_"):
-        continue  # internal fan-out helper, not published
-    _cols = REFERENCE.get(_spec.entity)
-    define_reference(
-        _spec.entity,
-        _cols or GENERIC_COLS,
-        _spec.comment if _cols else f"{GENERIC_NOTE} {_spec.comment}",
-    )
+#: The published reference entities, in registry order. Internal fan-out helpers
+#: (`_groups`, `_project_roles`) are collected for their parents' sake and never
+#: reach a table, here or in bronze.
+PUBLISHED_ENTITIES = tuple(s.entity for s in SPECS if not s.entity.startswith("_"))
 
-# The opposite mistake: a projection for an entity the extractor no longer
-# produces. There is no raw table behind it, so it would fail the whole graph on
-# a name nobody recognises. Fail here instead, where the message says what to
-# delete.
-_published = {s.entity for s in SPECS if not s.entity.startswith("_")}
-_orphans = sorted(set(REFERENCE) - _published)
-if _orphans:
+#: `entity -> the comment the FullSpec carries`, for the dimension view's own.
+SPEC_COMMENTS = {s.entity: s.comment for s in SPECS}
+
+# The opposite mistake to a missing projection: a projection for an entity the
+# extractor no longer produces. There is no bronze table behind it, so it would
+# fail the whole graph on a name nobody recognises. Fail at import instead, where
+# the message says what to delete. Same reasoning as the provenance check in
+# `schema.py` - this is a mistake in the code, not in somebody's configuration,
+# and there is no degraded mode better than saying so.
+_ORPHANS = sorted(set(REFERENCE) - set(PUBLISHED_ENTITIES))
+if _ORPHANS:
     raise ValueError(
-        f"REFERENCE projects {_orphans}, which jira_lakehouse.specs no longer extracts. "
+        f"REFERENCE projects {_ORPHANS}, which jira_lakehouse.specs no longer extracts. "
         "Remove the entries, or restore the FullSpec."
     )
+
+
+__all__ = [
+    "GENERIC_COLS",
+    "GENERIC_NOTE",
+    "PUBLISHED_ENTITIES",
+    "REFERENCE",
+    "SPEC_COMMENTS",
+    "STATUS_CATEGORY_KEY",
+    "STATUS_CATEGORY_SOURCE",
+    "TAIL",
+    "dt",
+    "has",
+    "projection",
+    "ts",
+]

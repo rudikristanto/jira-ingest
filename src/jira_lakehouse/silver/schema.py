@@ -12,39 +12,43 @@ thin: they decide what to publish, this decides what the columns are.
 Three column groups
 -------------------
 **System columns** are the fields every Jira issue has, projected out of the
-`payload` VARIANT rather than off bronze's already-projected columns. One code
-path then covers both silver issue tables: the current snapshot reads
-`bronze.issues`, the SCD2 build reads historical payloads out of `raw_issues`,
-and both get identical column definitions.
+`payload` VARIANT that bronze landed. One set of definitions therefore covers all
+three issue tables: `silver_issue_current` standardises the payloads as they
+stream in, `silver_issue_scd2` standardises every payload bronze ever held, and
+`silver_issue_scd2_changelog` standardises the newest one as its replay anchor.
 
 **Canonical columns** come from the environment's mapping file. Their SQL is a
 `CASE` over `project_key`, because which custom field backs `story_points`
 depends on the project - see `fieldmap.column_sql`.
 
-**`payload`** is the escape hatch: bronze's verbatim Jira object, carried through
-unchanged. Everything the two groups above did not name is still reachable from
-it - the ADF `description`, `environment`, the attachment list, `workratio`, and
-the parts of a claimed custom field that a narrow `extract` did not read::
+**`payload`** is the escape hatch: the verbatim Jira object bronze landed,
+carried through unchanged. Everything the two groups above did not name is still
+reachable from it - the ADF `description`, `environment`, the attachment list,
+`workratio`, and the parts of a claimed custom field that a narrow `extract` did
+not read::
 
     SELECT payload:fields.description,
            payload:fields.attachment[0].filename::string
     FROM   main.bronze.silver_issue_current;
 
-Every other silver dataset already carries `payload` - the dimension views pass
-bronze's through untouched - so the issue tables holding it too is what makes
-"there is always a way back to what Jira sent" true everywhere rather than almost
-everywhere.
+Every silver dataset carries `payload` and the extraction stamps, with one
+deliberate exception: `silver_issue_scd2_changelog`, whose rows were reconstructed
+rather than landed, so there is no single payload that produced any of them
+(`CHANGELOG_OMITTED_COLUMNS` says so). Everywhere else "there is always a way back
+to what Jira sent" holds, and `tests/test_child_projection.py` pins it - a reshape
+is exactly where a tail gets forgotten, and nothing about the result looks wrong
+until somebody needs it.
 
 Why the ids stay STRING
 -----------------------
-`docs/pipeline.md` says the numeric-looking bronze keys should be cast "once, in
-silver". They are not, and that is a decision rather than an omission. The silver
-dimensions are thin views over bronze, so a cast would have to be applied in two
-places - the fact and the dimension - from two different pieces of code, and a
-mismatch between them is a join that silently returns nothing. That failure mode
-is worse than `ORDER BY CAST(project_id AS BIGINT)`. Silver keeps bronze's string
-keys and stays joinable to bronze; gold, which is one layer and one author, is
-where a uniform cast is cheap.
+Every numeric-looking key silver publishes is a STRING, and that is a decision
+rather than an omission. Seven of the 22 reference keys are not numbers at all
+(see `reference.py`), so a uniform BIGINT rule is impossible; and casting only
+*some* of them would put the cast in two places - the fact and the dimension -
+written by two different pieces of code, where a mismatch is a join that silently
+returns nothing. That failure mode is worse than `ORDER BY CAST(project_id AS
+BIGINT)`. Silver keeps the strings Jira sent and stays self-consistent; gold,
+which is one layer and one author, is where a uniform cast is cheap.
 """
 
 from __future__ import annotations
@@ -90,6 +94,26 @@ ISSUE_CHANGE = "issue_change"
 ISSUE_LINK = "issue_link"
 ISSUE_WORKLOG = "issue_worklog"
 
+#: Internal: worklogs after AUTO CDC, before issue deletes are cascaded into
+#: them. Published because a Lakeflow AUTO CDC target has to be a real streaming
+#: table, not because anybody should query it - `ISSUE_WORKLOG` is the one to
+#: read, and its comment says so.
+ISSUE_WORKLOG_SCD = "issue_worklog_scd"
+
+#: The per-issue child collections, at their own grain. Straight projections
+#: rather than reshapings - the grain Jira returns is already the grain you want -
+#: so they are named for the row rather than for the collection: one comment, one
+#: watcher, one field value.
+ISSUE_COMMENT = "issue_comment"
+ISSUE_FIELD_VALUE = "issue_field_value"
+ISSUE_WATCHER = "issue_watcher"
+
+#: The Jira audit log. Every category, not only the issue deletes it is read for.
+#: Named for the entity rather than for the row, like the dimension views, because
+#: that is what `specs.INCREMENTAL_ENTITIES` calls it and the bronze table under
+#: it keeps the same name.
+AUDIT_RECORDS = "audit_records"
+
 #: The mapping made visible: what it resolved to, and what is wrong with it.
 FIELD_MAPPING = "field_mapping"
 FIELD_MAPPING_ERROR = "field_mapping_error"
@@ -102,17 +126,23 @@ SILVER_FACTS = (
     ISSUE_SCD2,
     ISSUE_SCD2_CHANGELOG,
     ISSUE_CHANGE,
+    ISSUE_COMMENT,
+    ISSUE_FIELD_VALUE,
     ISSUE_LINK,
+    ISSUE_WATCHER,
     ISSUE_WORKLOG,
+    ISSUE_WORKLOG_SCD,
+    AUDIT_RECORDS,
 )
 
 
 def dimension_entities() -> tuple[str, ...]:
-    """The bronze reference entities silver republishes as dimension views.
+    """The full-refresh entities silver publishes as dimension views.
 
     Read off the extractor's registry rather than listed here, so a new
     `FullSpec` gains a silver dimension on the next deploy exactly as it gains a
-    bronze table - one dict entry, still.
+    bronze landing table - one dict entry, still. What columns each one carries
+    is `reference.REFERENCE`.
     """
     return FULL_REFRESH_ENTITIES
 
@@ -167,7 +197,7 @@ SYSTEM_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("summary", _v("fields.summary"), "scalar"),
     ("status_id", _v("fields.status.id"), "scalar"),
     ("status_name", _v("fields.status.name"), "scalar"),
-    # 'new' / 'indeterminate' / 'done' - the vocabulary bronze.status_category
+    # 'new' / 'indeterminate' / 'done' - the vocabulary silver_status_category
     # uses, so it joins, and the only status attribute that is stable enough to
     # base a cycle-time definition on. Workflow names are not.
     ("status_category_key", _v("fields.status.statusCategory.key"), "scalar"),
@@ -212,12 +242,12 @@ SYSTEM_COLUMNS: tuple[tuple[str, str, str], ...] = (
 
 SYSTEM_COLUMN_NAMES = tuple(name for name, _sql, _kind in SYSTEM_COLUMNS)
 
-#: Carried through from bronze so a silver row can always be traced back to the
-#: extractor run that produced it.
+#: Carried through from bronze's envelope so a silver row can always be traced
+#: back to the extractor run that produced it.
 AUDIT_COLUMNS = ("_seq", "_row_seq", "_extracted_at", "_run_id")
 
-#: Bronze's verbatim Jira object, republished so nothing Jira sent is out of reach
-#: from silver. Never part of the SCD2 change hash - see `_resolve_tracked`.
+#: The verbatim Jira object bronze landed, republished so nothing Jira sent is out
+#: of reach from silver. Never part of the SCD2 change hash - see `_resolve_tracked`.
 PAYLOAD_COLUMN = "payload"
 
 
@@ -350,9 +380,9 @@ CHANGELOG_OMITTED_COLUMNS: tuple[str, ...] = (
 #: so the anchor payload's value is correct at every instant, not a compromise.
 CHANGELOG_IMMUTABLE_COLUMNS: tuple[str, ...] = ("created_at", "creator_account_id")
 
-#: Recovered by joining a bronze reference table to a *reconstructed* id, so they
-#: track their parent through history: `status_category_key` follows the
-#: `status_id` this row replayed, not the issue's status today.
+#: Recovered by joining a silver dimension to a *reconstructed* id, so they track
+#: their parent through history: `status_category_key` follows the `status_id`
+#: this row replayed, not the issue's status today.
 CHANGELOG_DERIVED_COLUMNS: tuple[str, ...] = (
     "issue_type_hierarchy_level",
     "is_subtask",
@@ -407,7 +437,7 @@ if _MISCLASSIFIED:
     # Raised rather than reported, unlike everything driven by `conf/<env>.yml`:
     # this is a mistake in the code above, not in somebody's configuration, and
     # there is no degraded mode that is better than saying so. Same reasoning as
-    # the orphan check at the bottom of `pipelines/bronze/30_reference.py`.
+    # the orphan check at the bottom of `silver/reference.py`.
     raise ValueError(
         "every system column must be accounted for exactly once when building "
         f"{ISSUE_SCD2_CHANGELOG}, and these are not: "
@@ -589,8 +619,14 @@ class SilverConfig:
         Two passes on purpose. A canonical column's `CASE` tests `project_key`,
         and SQL cannot reference an alias defined in the same `SELECT`, so the
         system columns have to land first. `payload` survives both passes because
-        it is published: it is the last column before the audit tail on both issue
-        tables, exactly as it is on `bronze.issues`.
+        it is published: it is the last column before the audit tail on every
+        issue table that carries it.
+
+        `audit` is a parameter rather than a constant because
+        `silver_issue_current` standardises a *stream* on its way into an AUTO CDC
+        flow, and that needs `_op` to ride along beside the audit tail so the flow
+        can read it. `except_column_list` drops it again before it reaches the
+        table, so the published column set is the same either way.
         """
         system = [f"{sql} AS {name}" for name, sql, _kind in SYSTEM_COLUMNS]
         canonical = [f"{sql} AS {name}" for name, sql in self.canonical_columns]
@@ -755,7 +791,7 @@ def _resolve_tracked(
     *not* `payload`. It holds every field Jira returned, including the rollups
     (`aggregatetimespent`, `comment.total`) that move whenever a nearby issue
     does, so hashing it would make almost every extraction a new version and turn
-    the SCD2 table back into a copy of `raw_issues`. Naming it explicitly says so
+    the SCD2 table back into a copy of `bronze_issues`. Naming it explicitly says so
     rather than silently doing nothing.
     """
     available = SYSTEM_COLUMN_NAMES + canonical_names
@@ -908,6 +944,7 @@ def silver_config(spark: Any, module_file: str | None = None) -> SilverConfig:
 
 __all__ = [
     "AUDIT_COLUMNS",
+    "AUDIT_RECORDS",
     "CHANGELOG_COMPUTED_COLUMNS",
     "CHANGELOG_DERIVED_COLUMNS",
     "CHANGELOG_IMMUTABLE_COLUMNS",
@@ -917,11 +954,15 @@ __all__ = [
     "FIELD_MAPPING",
     "FIELD_MAPPING_ERROR",
     "ISSUE_CHANGE",
+    "ISSUE_COMMENT",
     "ISSUE_CURRENT",
+    "ISSUE_FIELD_VALUE",
     "ISSUE_LINK",
     "ISSUE_SCD2",
     "ISSUE_SCD2_CHANGELOG",
+    "ISSUE_WATCHER",
     "ISSUE_WORKLOG",
+    "ISSUE_WORKLOG_SCD",
     "MODE_SET",
     "PAYLOAD_COLUMN",
     "PROBLEM_SCHEMA",

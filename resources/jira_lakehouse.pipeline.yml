@@ -17,11 +17,11 @@ resources:
       libraries:
         # Bronze and silver in one graph. Silver reads bronze tables, so the
         # engine derives the ordering per table from the reads themselves -
-        # `issues` is refreshed before `silver_issue_current`, which is refreshed
-        # before `silver_issue_change`, with no scheduling to write and no
-        # second job to keep in step. A separate silver pipeline would isolate
+        # `bronze_issues` is refreshed before `silver_issue_current`, which is
+        # refreshed before `silver_issue_change`, with no scheduling to write and
+        # no second job to keep in step. A separate silver pipeline would isolate
         # failures better; it would also need its own trigger, and would run
-        # against whatever bronze happened to have published last.
+        # against whatever bronze happened to have landed last.
         # A bare trailing `**` is the only pattern the pipelines API accepts: a
         # single asterisk anywhere in the path is rejected outright, so `**/*.py`
         # fails the update with INVALID_PARAMETER_VALUE. Everything under this
@@ -40,20 +40,16 @@ resources:
 
       configuration:
         jira.landing_root: /Volumes/${var.catalog}/${var.bronze_schema}/${var.landing_volume}
-        # Naming knobs for the curated layer - issues, the per-issue children,
-        # the 22 reference tables - both empty by default. Setting either renames
-        # all of them and drops the old names; read docs/pipeline.md 5.5 first.
+        # Naming knobs for the landing layer, prefix defaulting to `bronze`.
+        # Renaming a streaming table resets its Auto Loader checkpoint and
+        # re-reads the whole Volume, which is why this is its own pair rather
+        # than riding along with silver's. Read docs/pipeline.md 5.5 first.
         jira.bronze_table_prefix: ${var.bronze_table_prefix}
         jira.bronze_table_suffix: ${var.bronze_table_suffix}
-        # And the landing layer's own pair, deliberately separate: renaming a
-        # streaming table resets its Auto Loader checkpoint and re-reads the
-        # whole Volume, so it should not ride along with a curated rename. The
-        # prefix defaults to `raw`; clearing it without setting a curated prefix
-        # would collide with the curated tables, and the pipeline says so.
-        jira.raw_table_prefix: ${var.raw_table_prefix}
-        jira.raw_table_suffix: ${var.raw_table_suffix}
         # And silver's, which defaults to `silver` because the layer shares this
-        # schema and its dimension views reuse the bronze reference entity names.
+        # schema and its dimension views reuse the bronze entity names verbatim.
+        # The pipeline refuses a configuration where the two pairs would resolve
+        # to the same names, rather than failing later on a duplicate dataset.
         jira.silver_table_prefix: ${var.silver_table_prefix}
         jira.silver_table_suffix: ${var.silver_table_suffix}
         # Which conf/<env>.yml the silver layer standardises custom fields with.

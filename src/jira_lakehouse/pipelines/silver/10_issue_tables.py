@@ -1,18 +1,48 @@
-"""The two issue tables built from the payloads we landed.
+"""The two issue tables built from the payloads bronze landed.
 
 ``silver_issue_current`` - one row per issue id
-    The standardised current state. Reads `bronze.issues`, so it inherits bronze's
-    delete semantics for free: a tombstoned issue is already gone from the source.
+    The standardised current state, and the spine every other silver dataset
+    joins. SCD Type 1 via `AUTO CDC`, keyed on the numeric issue **id**, never the
+    key: Jira issue keys change when an issue is moved between projects, and ids
+    do not.
 
 ``silver_issue_scd2`` - one row per distinct tracked state per issue
-    The same columns plus a validity interval. Reads `raw_issues` - every payload
-    the extractor ever landed - collapses consecutive payloads whose *tracked*
-    columns are identical, and dates the survivors.
+    The same columns plus a validity interval. Reads the same bronze table - every
+    payload the extractor ever landed - collapses consecutive payloads whose
+    *tracked* columns are identical, and dates the survivors.
 
 Both carry the same columns, from the same definitions in
 `jira_lakehouse.silver.schema`: Jira's system fields, the canonical custom fields
 named in `conf/<env>.yml`, and bronze's verbatim `payload` for everything neither
 of those named.
+
+Why one of these streams and the other does not
+-----------------------------------------------
+`silver_issue_current` is the one dataset in silver that is not a materialized
+view, and the asymmetry is worth understanding before you edit either.
+
+It is a **streaming table fed by an AUTO CDC flow**, because "the current state"
+is exactly what AUTO CDC computes: upsert on the key, sequence by arrival, and
+`apply_as_deletes` for the tombstones. Each run's payloads are merged into what
+is already there, so the work is proportional to what changed rather than to
+everything ever landed - which matters here more than anywhere else, because this
+is the biggest table in the schema and everything else joins it.
+
+The price is that a **change to `conf/<env>.yml` needs a full refresh of this
+table**. A new canonical column arrives NULL on every row the flow has already
+merged; only rows that stream through afterwards get it filled in. The rest of
+silver is materialized views, where the same change is picked up on the next
+update for free. So: edit the mapping, deploy, then full-refresh
+`silver_issue_current` - and `silver_issue_scd2` recomputes from bronze anyway, so
+the two agree again afterwards.
+
+Deletes arrive as tombstone rows (`_op = 'D'`) written by the audit sweep in
+`extract/audit.py`, off the `ISSUE_DELETE` records in Jira's own audit log.
+Because the sequence is extraction order, a tombstone written in error still heals
+itself: the next incremental run re-lands the issue with a higher sequence and
+AUTO CDC re-inserts it. That is also why the audit sweep runs *after* the issue
+extraction within a run - see `extract.cli.extract` - so a stale search hit can
+never outrank the tombstone for the same issue.
 
 What the SCD2 table is, and is not
 ----------------------------------
@@ -39,7 +69,7 @@ so treating it as a version would publish a row where every business column is
 NULL - indistinguishable from an issue that was blanked. Instead the tombstone
 closes the last interval and sets `is_deleted`, and because a later upsert simply
 becomes a newer version, a false-positive tombstone self-heals here exactly as it
-does in bronze.
+does on the current table.
 
 `valid_from_at` on version 1 is the issue's `created_at`, not the `updated` on the
 payload we first saw. During a backfill those differ by however long the issue
@@ -50,12 +80,13 @@ leave a hole in front of every issue where "as of" queries return nothing.
 """
 
 from pyspark import pipelines as dp
+from pyspark.sql.functions import col, expr, struct
 
-from jira_lakehouse.naming import curated_namer, raw_namer, silver_namer
+from jira_lakehouse.naming import bronze_namer, silver_namer
 from jira_lakehouse.silver import schema as S
+from jira_lakehouse.silver.sources import IS_PAYLOAD, deletion_state
 
-table_name = curated_namer(spark)  # noqa: F821
-raw_name = raw_namer(spark)  # noqa: F821
+bronze_name = bronze_namer(spark)  # noqa: F821
 silver_name = silver_namer(spark)  # noqa: F821
 
 # `globals().get`, not `__file__`: the pipeline loads this module as a notebook,
@@ -63,20 +94,24 @@ silver_name = silver_namer(spark)  # noqa: F821
 # finding `conf/<env>.yml`; on-platform `jira.field_map_path` is set.
 CFG = S.silver_config(spark, globals().get("__file__"))  # noqa: F821
 
-ISSUES = table_name("issues")
-RAW_ISSUES = raw_name("issues")
+BRONZE_ISSUES = bronze_name("issues")
 
 ISSUE_CURRENT = silver_name(S.ISSUE_CURRENT)
 ISSUE_SCD2 = silver_name(S.ISSUE_SCD2)
 
-#: System columns then canonical columns, in a fixed order, so the two tables
-#: agree column for column and a `UNION` between them works.
+#: System columns then canonical columns, in a fixed order, so the tables agree
+#: column for column and a `UNION` between them works.
 STANDARD = list(CFG.standard_columns)
 AUDIT = list(S.AUDIT_COLUMNS)
 
+#: The audit tail with `_op` in front of it. Only the CDC flow's source view uses
+#: this: the flow needs the operation to decide a delete, and `except_column_list`
+#: keeps it off the published table.
+CDC_AUDIT = ("_op", *S.AUDIT_COLUMNS)
+
 #: Ordering for everything derived from the landing table. `_seq` is constant
 #: within an extractor run and `_row_seq` breaks ties inside one, the same pair
-#: bronze's AUTO CDC flows sequence by.
+#: the AUTO CDC flow sequences by.
 BY_ARRIVAL = "PARTITION BY issue_id ORDER BY _seq, _row_seq"
 
 
@@ -85,26 +120,57 @@ BY_ARRIVAL = "PARTITION BY issue_id ORDER BY _seq, _row_seq"
 # ---------------------------------------------------------------------------
 
 
-@dp.materialized_view(
+# `temporary_view` is the current name; older runtimes exposed it as `dp.view`.
+#
+# The expectations live here, on the flow's source, rather than on the streaming
+# table - `create_streaming_table` has an `expect_all` parameter in some runtimes
+# and this repo does not rely on it. The catch is that a tombstone genuinely has
+# no payload and therefore no `issue_key`, so an unguarded check would log a
+# violation for every correctly applied delete. `_op = 'D' OR ...` exempts them,
+# which also makes the assertion the more useful one: *every payload we were sent
+# resolves an issue*, checked as it arrives rather than after the merge.
+@dp.temporary_view(name="issue_changes")
+@dp.expect("issue_key_resolves", "_op = 'D' OR issue_key IS NOT NULL")
+@dp.expect("project_key_resolves", "_op = 'D' OR project_key IS NOT NULL")
+def issue_changes():
+    """Every landed payload, standardised, as a stream into the CDC flow.
+
+    Standardising here rather than after the merge is what lets one set of column
+    definitions serve all three issue tables. It also means a tombstone - which
+    has no payload at all - arrives with every business column NULL and `_op`
+    set, which is exactly what `apply_as_deletes` wants and never becomes a row.
+    """
+    landed = spark.readStream.table(BRONZE_ISSUES).selectExpr(  # noqa: F821
+        "_key AS issue_id", "payload", *CDC_AUDIT
+    )
+    return CFG.standardise(landed, audit=CDC_AUDIT)
+
+
+dp.create_streaming_table(
     name=ISSUE_CURRENT,
     comment=(
         "One row per Jira issue: system fields, the canonical custom fields for this "
-        "environment, and bronze's verbatim `payload` for everything else - the ADF "
-        "description, attachments, and any custom field the mapping does not claim. "
-        "Deleted issues are absent - this reads the bronze issues table, which has "
-        "already had tombstones applied."
+        "environment, and the verbatim `payload` bronze landed for everything else - "
+        "the ADF description, attachments, and any custom field the mapping does not "
+        "claim. SCD1, keyed on the immutable numeric issue id; deleted issues are "
+        "removed. A change to conf/<env>.yml needs a full refresh of this table - see "
+        "the module docstring."
     ),
     cluster_by=["project_key", "issue_id"],
 )
-@dp.expect("issue_key_resolves", "issue_key IS NOT NULL")
-@dp.expect("project_key_resolves", "project_key IS NOT NULL")
-def issue_current():
-    # Standardise from `payload` rather than from bronze's already-projected
-    # columns, so this and the SCD2 build share one set of column definitions.
-    source = spark.read.table(ISSUES).selectExpr("issue_id", "payload", *AUDIT)  # noqa: F821
-    return CFG.standardise(source).selectExpr(
-        "issue_id", *STANDARD, S.PAYLOAD_COLUMN, *AUDIT
-    )
+
+dp.create_auto_cdc_flow(
+    # The target follows the rename; `source` is the temporary view above, which
+    # is not a table in the schema and so is never prefixed.
+    target=ISSUE_CURRENT,
+    source="issue_changes",
+    keys=["issue_id"],
+    # _seq is constant per extractor run; _row_seq breaks ties inside a run.
+    sequence_by=struct(col("_seq"), col("_row_seq")),
+    apply_as_deletes=expr("_op = 'D'"),
+    except_column_list=["_op"],
+    stored_as_scd_type=1,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -127,12 +193,10 @@ def issue_current():
 @dp.expect("interval_starts", "valid_from_at IS NOT NULL")
 @dp.expect("interval_is_ordered", "valid_to_at IS NULL OR valid_to_at >= valid_from_at")
 def issue_scd2():
-    landed = spark.read.table(RAW_ISSUES)  # noqa: F821
+    landed = spark.read.table(BRONZE_ISSUES)  # noqa: F821
 
     # A tombstone has no payload, so it cannot be a state. It closes one.
-    upserts = landed.where("_op IS NULL OR _op <> 'D'").selectExpr(
-        "_key AS issue_id", "payload", *AUDIT
-    )
+    upserts = landed.where(IS_PAYLOAD).selectExpr("_key AS issue_id", "payload", *AUDIT)
     standardised = CFG.standardise(upserts)
 
     # The lookback overlap re-lands unchanged issues every run, so most of what
@@ -162,26 +226,11 @@ def issue_scd2():
         "AS next_valid_from_at",
     )
 
-    # Deleted iff the *newest* thing we hold for the issue is a tombstone. An
-    # upsert landing afterwards makes it alive again, which is how a tombstone
-    # written in error - or an issue restored from the project trash - heals.
-    latest = (
-        landed.selectExpr(
-            "_key AS issue_id",
-            "_op",
-            "_extracted_at AS last_seen_at",
-            "row_number() OVER (PARTITION BY _key ORDER BY _seq DESC, _row_seq DESC) AS rn",
-        )
-        .where("rn = 1")
-        .selectExpr(
-            "issue_id",
-            "_op = 'D' AS issue_is_deleted",
-            "CASE WHEN _op = 'D' THEN last_seen_at END AS deleted_at",
-        )
-    )
-
+    # Deleted iff the *newest* thing we hold for the issue is a tombstone - the
+    # same rule `apply_as_deletes` applies to the current table, from the one
+    # definition in `silver.sources`, so the two cannot disagree.
     return (
-        intervals.join(latest, ["issue_id"], "left")
+        intervals.join(deletion_state(spark, BRONZE_ISSUES), ["issue_id"], "left")  # noqa: F821
         .selectExpr(
             "issue_id",
             *STANDARD,

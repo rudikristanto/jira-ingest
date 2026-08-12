@@ -1,6 +1,6 @@
 """Writes raw Jira payloads into the Unity Catalog Volume as gzipped NDJSON.
 
-Contract with the pipeline (`..pipelines.bronze` / `00_raw.py`):
+Contract with the pipeline (`..pipelines.bronze` / `00_landing.py`):
 
   one JSON object per line, always with this envelope::
 

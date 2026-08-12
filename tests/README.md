@@ -8,6 +8,10 @@ python tests/test_registry_and_landing.py   # SPECS registry, reference coverage
 python tests/test_client.py                 # mock Jira: auth, 429 retry, 410, pagination, loop guard
 python tests/test_backfill.py               # window planning, kill/crash resumption
 python tests/test_audit.py                  # deletes: record ceiling, key lookup, run order
+python tests/test_fieldmap.py               # conf/<env>.yml: precedence, extract grammar, tracked columns
+python tests/test_table_naming.py           # bronze_*/silver_* names and every read between them
+python tests/test_reference_projection.py   # the 22 dimension projections
+python tests/test_child_projection.py       # the per-issue projections and the worklog CDC source
 ```
 
 `test_client.py` stands up a local HTTP server and asserts the client's
@@ -35,15 +39,30 @@ applied.
 
 So the tests are mostly about not losing deletes: the 1000-record ceiling the
 endpoint refuses to page past, a site that returns shorter pages than it was
-asked for, the issue key → id lookup against `bronze.issues`, and the run ordering
+asked for, the issue key → id lookup against `bronze_issues`, and the run ordering
 that stops a stale search hit from resurrecting an issue that was just
 tombstoned. Test 2 is the one to read first — a delete for an issue that was never
 ingested. Run the file after any change to `jira_lakehouse/extract/audit.py` or to
 the order of calls in `extract/cli.py`.
 
-`test_table_naming.py`, `test_reference_projection.py` and
-`test_child_projection.py` are the three that reach into
+That key lookup reads an **append-only** table, so the fake Spark in
+`test_audit.py` checks the *shape* of the read rather than executing it: the key
+has to come off the payload VARIANT, rows have to be ranked by arrival
+descending, and tombstones have to be excluded. Drop any one of those and the
+sweep resolves a key to an id that no longer holds it.
+
+`test_table_naming.py` and `test_child_projection.py` are the two that reach into
 `src/jira_lakehouse/pipelines/`. They stub `spark` and `pyspark.pipelines` and
 execute those sources for real, which is the only way to exercise a file the
 pipeline runtime loads as a notebook. If you move or rename a pipeline source,
 these are what will tell you.
+
+`test_table_naming.py` is the broadest of the eight. It executes every pipeline
+module under each configuration in its `CONFIGS` table and asserts that every
+cross-table read resolves to something the pipeline defines — the failure it
+exists for is a rename that lands on the table definitions but not on the reads
+between them, which builds cleanly and returns empty tables.
+
+`test_reference_projection.py` needs no stubbing at all any more: the 22 dimension
+projections live in `jira_lakehouse/silver/reference.py`, in the wheel, so they
+are an ordinary import.

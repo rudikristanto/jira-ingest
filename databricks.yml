@@ -20,53 +20,49 @@ artifacts:
 
 variables:
   catalog:
-    description: Unity Catalog catalog that holds the bronze schema.
+    description: Unity Catalog catalog that holds the target schema.
     default: main
   bronze_schema:
-    description: Target schema. Everything lands here.
+    description: >-
+      Target schema. Both layers land here, told apart by the table prefixes
+      below - bronze_* for the landing tables, silver_* for everything derived
+      from them. Named `bronze` because that is what the schema has always been
+      called and renaming it would move the landing Volume and the extractor's
+      watermark table with it.
     default: bronze
   bronze_table_prefix:
     description: >-
-      Every curated bronze table - issues, the per-issue children and the 22
-      reference tables - is named {prefix}_<entity>_{suffix}. Empty drops the
-      part and its separator, so the default gives bare `issues` and `projects`.
-      Changing either knob renames the whole curated layer at once and drops the
-      old names on the next pipeline update - a migration, not a setting. raw_*
-      is deliberately exempt.
-    default: ""
+      The 29 landing tables are named {prefix}_<entity>_{suffix}. Defaults to
+      `bronze`, which is the only reason they are called bronze_issues,
+      bronze_projects and so on - nothing hardcodes the infix, so `landing` gives
+      landing_issues. A separate pair from silver_table_* on purpose: renaming
+      these is the expensive one. They are streaming tables, so a rename drops
+      the old table and creates a new one with a fresh Auto Loader checkpoint,
+      re-reading every file in the Volume, and the AUTO CDC flows over the issues
+      and worklog tables reset with it. Keeping the pairs separate lets you
+      namespace what people query without disturbing the replay buffer.
+      Must not end up identical to the silver_table_* pair - the two layers share
+      an `issues` and all 22 reference entity names, so the pipeline refuses that
+      combination.
+    default: bronze
   bronze_table_suffix:
     description: See bronze_table_prefix. Empty by default.
     default: ""
-  raw_table_prefix:
-    description: >-
-      The 29 landing tables are named {prefix}_<entity>_{suffix}. Defaults to
-      `raw`, which is the only reason they are called raw_issues, raw_projects
-      and so on - nothing hardcodes the infix, so `landing` gives landing_issues.
-      A separate pair from bronze_table_* on purpose: renaming these is the
-      expensive one. They are streaming tables, so a rename drops the old table
-      and creates a new one with a fresh Auto Loader checkpoint, re-reading every
-      file in the Volume, and the AUTO CDC flows over the issues and worklog
-      landing tables reset with it. Keeping the pairs separate lets you namespace
-      what people query without disturbing the replay buffer.
-      Must not end up identical to the bronze_table_* pair - the two layers share
-      almost all their entity names, so the pipeline refuses that combination.
-    default: raw
-  raw_table_suffix:
-    description: See raw_table_prefix. Empty by default.
-    default: ""
   silver_table_prefix:
     description: >-
-      The silver layer - the two standardised issue tables, the per-issue facts
-      and the 22 dimension views - is named {prefix}_<entity>_{suffix}. Defaults
-      to `silver`, and unlike the other two pairs the default is load-bearing:
-      silver shares the schema with bronze and its dimension views reuse the
-      bronze reference entity names verbatim, so clearing this collides with all
-      22 of them. The pipeline refuses that combination rather than failing later
-      on a duplicate dataset.
-      Cheapest of the three renames - every silver dataset is a materialized view
-      over bronze, with no Auto Loader checkpoint to reset and no Jira calls to
-      repeat - but it is still a rename: the pipeline drops tables it no longer
-      defines, so the old names and their data go on the next update.
+      Everything people query - the three issue tables, the per-issue facts and
+      children, the audit log and the 22 dimension views - is named
+      {prefix}_<entity>_{suffix}. Defaults to `silver`. The two layers share the
+      schema and 23 entity names - the dimension views reuse all 22 reference
+      names verbatim, and both carry an audit_records - so clearing this AND
+      bronze_table_prefix, or setting the two to the same value, would publish
+      those 23 twice. The pipeline refuses that combination rather than failing
+      later on a duplicate dataset.
+      The cheaper of the two renames - almost every silver dataset is a
+      materialized view over bronze, with no Auto Loader checkpoint to reset and
+      no Jira calls to repeat - but it is still a rename: the pipeline drops
+      tables it no longer defines, so the old names and their data go on the next
+      update.
     default: silver
   silver_table_suffix:
     description: See silver_table_prefix. Empty by default.

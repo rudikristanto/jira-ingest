@@ -9,7 +9,7 @@
 -- Replace `main` if you use a different catalog.
 
 CREATE SCHEMA IF NOT EXISTS main.bronze
-  COMMENT 'Raw + curated bronze layer. Jira lands here via the REST API extractor.';
+  COMMENT 'Jira lakehouse. bronze_* is what the REST API extractor landed; silver_* is what you query.';
 
 CREATE VOLUME IF NOT EXISTS main.bronze.jira_raw
   COMMENT 'Landing zone for gzipped NDJSON Jira payloads. Auto Loader source.';
@@ -20,6 +20,8 @@ GRANT USE CATALOG              ON CATALOG main            TO `jira-ingest-sp`;
 GRANT USE SCHEMA, CREATE TABLE ON SCHEMA  main.bronze     TO `jira-ingest-sp`;
 GRANT READ VOLUME, WRITE VOLUME ON VOLUME main.bronze.jira_raw TO `jira-ingest-sp`;
 
--- Readers only need the curated tables.
+-- Readers get the whole schema. Both layers live in it, so a SELECT grant on the
+-- schema covers silver_* and the bronze_* payloads behind it; there is no
+-- separate grant to make if somebody needs to see what Jira actually sent.
 GRANT USE CATALOG ON CATALOG main        TO `analysts`;
 GRANT USE SCHEMA, SELECT ON SCHEMA main.bronze TO `analysts`;

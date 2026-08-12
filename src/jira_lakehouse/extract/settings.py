@@ -11,7 +11,7 @@ import argparse
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from ..naming import compose
+from ..naming import BRONZE_PREFIX_DEFAULT, compose
 
 
 def _secret(scope: str, key: str) -> str:
@@ -52,13 +52,13 @@ class Settings:
     full_refresh_reference: bool = True
     initial_load_from: str | None = None  # ISO date, e.g. "2020-01-01"; None = all history
 
-    # --- Curated table naming ---
+    # --- Bronze table naming ---
     # Must match the pipeline's jira.bronze_table_{prefix,suffix}. Only the audit
-    # sweep reads a curated table, but it reads it to decide what to *delete*, so
+    # sweep reads a bronze table, but it reads it to decide what to *delete*, so
     # a mismatch here is not cosmetic. The bundle wires both from the same
     # `bronze_table_prefix` / `bronze_table_suffix` variables, so they cannot
     # drift on a bundle deploy - only a hand-rolled job definition can break it.
-    bronze_table_prefix: str = ""
+    bronze_table_prefix: str = BRONZE_PREFIX_DEFAULT
     bronze_table_suffix: str = ""
 
     @property
@@ -73,14 +73,20 @@ class Settings:
 
     @property
     def issues_table(self) -> str:
-        """The curated issues table, as the *pipeline* publishes it.
+        """The bronze issues table, as the *pipeline* names it.
 
         Pipeline-owned, so it moves with the naming knobs. `audit.py` reads it to
         turn the issue *key* an `ISSUE_DELETE` record names into the numeric id
-        bronze is keyed on; pointed at a name that does not exist, every delete
-        becomes unresolvable and detection quietly stops. That failure mode is
-        why this is a parameter rather than a literal, and why the audit sweep
+        everything is keyed on; pointed at a name that does not exist, every
+        delete becomes unresolvable and detection quietly stops. That failure mode
+        is why this is a parameter rather than a literal, and why the audit sweep
         raises rather than shrugging when the table cannot be read.
+
+        Bronze rather than silver on purpose. This is the layer the extractor
+        itself feeds, so the lookup depends on nothing but the landing tables and
+        the Volume - not on the custom-field mapping, and not on any silver
+        dataset being healthy. `audit.py` applies the newest-payload-wins rule to
+        it rather than assuming the rows are already current.
         """
         table = compose(self.bronze_table_prefix, "issues", self.bronze_table_suffix)
         return f"{self.catalog}.{self.schema}.{table}"
@@ -118,9 +124,9 @@ def build_settings(argv: list[str] | None = None) -> Settings:
     p.add_argument("--full-refresh-reference", default="true")
     p.add_argument(
         "--bronze-table-prefix",
-        default="",
+        default=BRONZE_PREFIX_DEFAULT,
         help="Must match the pipeline's jira.bronze_table_prefix. Only the audit "
-        "sweep uses it, to find the curated issues table. The bundle passes both "
+        "sweep uses it, to find the bronze issues table. The bundle passes both "
         "from the same variable, so they cannot drift on a bundle deploy.",
     )
     p.add_argument("--bronze-table-suffix", default="")

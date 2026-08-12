@@ -8,7 +8,7 @@ change does not write an `ISSUE_DELETE` record. The new failures are quieter and
 all point the same way: a delete that is reported and silently not applied.
 
 So these tests are mostly about not losing deletes: the 1000-record ceiling the
-endpoint refuses to page past, the key-to-id resolution `bronze.issues` is needed
+endpoint refuses to page past, the key-to-id resolution `bronze_issues` is needed
 for, and the run ordering that stops a stale search hit from resurrecting an
 issue that was just tombstoned.
 
@@ -99,6 +99,16 @@ class FakeClient:
 
 
 class FakeSpark:
+    """Stands in for the bronze issues table, which is append-only.
+
+    The sweep does not get "the current issues" handed to it - it reads landed
+    payloads and applies newest-payload-wins itself. This fake checks the shape of
+    that read rather than executing it: that the key comes out of the payload
+    VARIANT, that the rank is by arrival descending, and that tombstones are
+    excluded. Getting any of those wrong resolves a deleted issue's key to an id
+    that has since been renamed, or offers an id that is already gone.
+    """
+
     def __init__(self, issue_rows, readable=True):
         self.issue_rows = issue_rows  # [(issue_key, issue_id)]
         self.readable = readable
@@ -111,12 +121,22 @@ class FakeSpark:
         rows = list(self.issue_rows)
 
         class DF:
-            def select(self, *cols):
+            def __init__(self, projected=False):
+                self.projected = projected
+
+            def selectExpr(self, *cols):  # noqa: N802 - Spark's spelling
+                if not self.projected:
+                    sql = " ".join(cols)
+                    assert "_key AS issue_id" in sql, cols
+                    assert "'$.key'" in sql, "the issue key must come off the payload"
+                    assert "_seq DESC, _row_seq DESC" in sql, "not ranked by arrival"
+                    return DF(projected=True)
                 assert list(cols) == ["issue_key", "issue_id"], cols
                 return self
 
             def where(self, cond):
-                assert "issue_id IS NOT NULL" in cond
+                assert "_rn = 1" in cond, "more than the newest row per issue"
+                assert "_op" in cond, "tombstoned issues are not excluded"
                 return self
 
             def collect(self):
@@ -298,7 +318,7 @@ print(f"   api calls       : {len(client.calls)}")
 print(f"   records landed  : {len(ids)} distinct: {len(set(ids))}")
 assert stats["windows_split"] >= 1, "a window over the ceiling must be split"
 # Halves share their seam, so a record landing on one is written twice. Landing
-# it twice is the safe direction, and `bronze.audit_records` keeps the newest row
+# it twice is the safe direction, and `silver_audit_records` keeps the newest row
 # per record id; landing it zero times is the failure this test exists for.
 assert set(ids) == {str(r["id"]) for r in bulk}, "every record must be collected"
 assert len(ids) >= len(set(ids)), "duplicates at a seam are expected, gaps are not"
@@ -488,25 +508,41 @@ settings_mod._secret = lambda scope, key: "not-a-real-token"
 ARGV = ["--site-url=https://acme.atlassian.net", "--secret-scope=s", "--catalog=main"]
 built = settings_mod.build_settings([*ARGV, "--audit-chunk-days=7", "--audit-initial-days=90"])
 assert (built.audit_chunk_days, built.audit_initial_days) == (7, 90)
-assert settings_mod.build_settings(ARGV).issues_table == "main.bronze.issues"
+# The CLI default must be the pipeline's default, or a hand-run extract looks for
+# a table the pipeline never created.
+assert settings_mod.build_settings(ARGV).issues_table == "main.bronze.bronze_issues"
 assert (
-    settings_mod.build_settings([*ARGV, "--bronze-table-prefix=bronze"]).issues_table
-    == "main.bronze.bronze_issues"
+    settings_mod.build_settings([*ARGV, "--bronze-table-prefix=landing"]).issues_table
+    == "main.bronze.landing_issues"
+)
+assert (
+    settings_mod.build_settings(
+        [*ARGV, "--bronze-table-prefix=", "--bronze-table-suffix=v2"]
+    ).issues_table
+    == "main.bronze.issues_v2"
 )
 
 import os  # noqa: E402
 
-JOB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "resources",
-                   "jira_lakehouse.job.yml")
-job_yml = open(JOB, encoding="utf-8").read()  # noqa: SIM115
+RESOURCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "resources")
+job_yml = open(os.path.join(RESOURCES, "jira_lakehouse.job.yml"), encoding="utf-8").read()  # noqa: SIM115
+pipeline_yml = open(  # noqa: SIM115
+    os.path.join(RESOURCES, "jira_lakehouse.pipeline.yml"), encoding="utf-8"
+).read()
 # The audit sweep resolves issue keys against a table the *pipeline* names, so
 # the extract task needs the same knobs the pipeline gets. Without them every
 # delete silently becomes unresolvable.
 for flag in ("--bronze-table-prefix=${var.bronze_table_prefix}",
              "--bronze-table-suffix=${var.bronze_table_suffix}"):
     assert flag in job_yml, f"the extract task must pass {flag}"
+# ...and the same variable has to reach the pipeline, or the two names diverge on
+# a deploy rather than only on a hand-rolled job.
+for setting in ("jira.bronze_table_prefix: ${var.bronze_table_prefix}",
+                "jira.bronze_table_suffix: ${var.bronze_table_suffix}"):
+    assert setting in pipeline_yml, f"the pipeline must be configured with {setting}"
+assert "raw_table_prefix" not in pipeline_yml, "the raw layer is gone"
 assert "jira-reconcile" not in job_yml, "the reconcile job is gone"
 assert "delete-confirm-runs" not in job_yml, "the quarantine is gone"
 print("12. --audit-chunk-days / --audit-initial-days reach Settings")
-print("    the extract task passes the curated naming knobs; no reconcile job remains")
+print("    extract task and pipeline read the bronze naming knobs from one variable")
 print("   PASS")

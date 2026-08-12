@@ -8,7 +8,7 @@ would drift:
 * `v` / `vv` - the shorthand every projection is written in. Cheap to duplicate,
   but the two functions below are written in terms of them, so they come along.
 * `ts_epoch_or_iso` - the changelog's timestamp, which is the one Jira endpoint
-  that dates a record with epoch milliseconds. Both `bronze.issue_changelog` and
+  that dates a record with epoch milliseconds. Both `silver_issue_change` and
   the silver changelog reconstruction parse it, and a copy that fell out of step
   would not read as a parse failure: it would read as a changelog with no dates,
   which is exactly what the reconstruction is built on.

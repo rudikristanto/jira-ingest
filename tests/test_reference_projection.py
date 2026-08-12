@@ -1,28 +1,24 @@
-"""Checks on 30_reference.py, with no Spark and no Databricks.
+"""Checks on the 22 dimension projections, with no Spark and no Databricks.
 
-The module needs a live `spark` and a `pyspark.pipelines` at import time, so both
-are stubbed and the file is executed for real. That catches what actually breaks
-here: an entity added to specs.py and forgotten, a copy-pasted column alias, an
-unbalanced paren in a hand-written SQL string, or a fan-out stamp read on a table
-that has no such stamp.
+`jira_lakehouse.silver.reference` is an ordinary importable module - it holds
+column lists, not DataFrame code - so this needs no stubbing at all. That is the
+reason it lives in the wheel rather than beside the pipeline sources: these are
+the checks that catch what actually breaks here, an entity added to specs.py and
+forgotten, a copy-pasted column alias, an unbalanced paren in a hand-written SQL
+string, or a fan-out stamp read on a table that has no such stamp.
 
 What it deliberately does not check: whether the VARIANT paths match Jira's
-payloads. Only a query against raw_* can settle that - see docs/local-dev.md.
+payloads. Only a query against `bronze_*` can settle that - see docs/local-dev.md.
 """
 
-import os
 import sys
-import types
 
 sys.path.insert(0, "src")
 
+from jira_lakehouse.silver import reference as R
 from jira_lakehouse.specs import SPECS
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-PIPELINES = os.path.join(HERE, "..", "src", "jira_lakehouse", "pipelines")
-MODULE = os.path.join(PIPELINES, "bronze", "30_reference.py")
-
-PUBLISHED = [s.entity for s in SPECS if not s.entity.startswith("_")]
+PUBLISHED = list(R.PUBLISHED_ENTITIES)
 
 # Which stamps the extractor actually writes, derived from the registry rather
 # than hand-maintained, so it cannot drift from specs.py. A plausible driver row
@@ -37,81 +33,21 @@ DRIVER = {
 }
 STAMPS = {s.entity: set(s.fanout_stamp(DRIVER)) for s in SPECS if s.fanout_stamp}
 
+registry = R.REFERENCE
 
-# --- stub enough of the pipeline runtime to import the module --------------
-DEFINED: list[dict] = []
-
-
-def _install_stubs() -> None:
-    pipelines = types.ModuleType("pyspark.pipelines")
-
-    def materialized_view(**kwargs):
-        def decorate(fn):
-            DEFINED.append(kwargs)
-            return fn
-
-        return decorate
-
-    pipelines.materialized_view = materialized_view
-
-    functions = types.ModuleType("pyspark.sql.functions")
-    functions.max = lambda *a, **k: None
-
-    sql = types.ModuleType("pyspark.sql")
-    sql.functions = functions
-
-    pyspark = types.ModuleType("pyspark")
-    pyspark.pipelines = pipelines
-    pyspark.sql = sql
-
-    sys.modules.update(
-        {
-            "pyspark": pyspark,
-            "pyspark.pipelines": pipelines,
-            "pyspark.sql": sql,
-            "pyspark.sql.functions": functions,
-        }
-    )
-
-
-class _Conf:
-    def __init__(self, values):
-        self.values = values
-
-    def get(self, key, default=None):
-        if key in self.values:
-            return self.values[key]
-        if default is None:
-            raise KeyError(f"pipeline configuration {key!r} is not set")
-        return default
-
-
-def load(**conf):
-    """Execute 30_reference.py with a given pipeline configuration."""
-    DEFINED.clear()
-    namespace = {
-        "__name__": "reference",
-        "__file__": MODULE,
-        "spark": types.SimpleNamespace(conf=_Conf(conf)),
-    }
-    with open(MODULE, encoding="utf-8") as fh:
-        exec(compile(fh.read(), MODULE, "exec"), namespace)  # noqa: S102
-    return namespace, list(DEFINED)
-
-
-_install_stubs()
-namespace, defined = load()
-registry = namespace["REFERENCE"]
-
-# --- one table per published entity, all with a real projection -----------
-assert len(defined) == len(PUBLISHED), f"{len(defined)} views for {len(PUBLISHED)} entities"
+# --- one projection per published entity, none of them generic ------------
 generic = [e for e in PUBLISHED if e not in registry]
-print("reference tables:", len(defined), "| still on the generic shape:", generic or "none")
 assert not generic, f"no entity-specific projection for {generic}"
+print("reference projections:", len(registry), "| still on the generic shape: none")
 
-# Default naming must be a no-op here too; the prefix/suffix behaviour itself,
-# across all four modules, is test_table_naming.py's job.
-assert sorted(d["name"] for d in defined) == sorted(PUBLISHED), "default naming is not a no-op"
+# `projection()` is what 30_dimensions.py calls, so check both of its branches
+# rather than only the dict behind it.
+cols, note = R.projection("projects")
+assert cols is registry["projects"] and note == ""
+cols, note = R.projection("something_new")
+assert cols is R.GENERIC_COLS and note == R.GENERIC_NOTE, (
+    "an entity with no projection must degrade to the generic shape, not vanish"
+)
 
 # --- every projection is well-formed --------------------------------------
 
@@ -134,10 +70,8 @@ def balanced(sql: str) -> bool:
     return depth == 0 and quote is None
 
 
-TAIL = ["payload", "_extracted_at", "_seq", "_run_id"]
-
-for entity, cols in registry.items():
-    assert cols[-4:] == TAIL, f"{entity}: projection must end with TAIL"
+for entity, cols in [*registry.items(), ("<generic>", R.GENERIC_COLS)]:
+    assert cols[-4:] == R.TAIL, f"{entity}: projection must end with TAIL"
 
     aliases = []
     for col in cols[:-4]:
@@ -150,17 +84,21 @@ for entity, cols in registry.items():
     assert not dupes, f"{entity}: duplicate output column {dupes}"
     # The first column is always the natural key, off _key.
     assert cols[0].startswith("_key "), f"{entity}: first column must be _key"
-    assert aliases[0].endswith(("_id", "_key")), f"{entity}: {aliases[0]} is not a key name"
     assert len(aliases) >= 3, f"{entity}: suspiciously thin projection"
+
+for entity, cols in registry.items():
+    alias = cols[0].rpartition(" AS ")[2].strip()
+    assert alias.endswith(("_id", "_key")), f"{entity}: {alias} is not a key name"
 
 print("all", len(registry), "projections: keyed, balanced, aliased, unique")
 
 # --- keys stay STRING ------------------------------------------------------
-# bronze.issues carries every foreign key as a string (v() defaults to
+# The issue tables carry every foreign key as a string (schema._v defaults to
 # 'string'), and seven of the 22 reference keys are not numbers at all -
 # 'customfield_10014', 'BROWSE_PROJECTS', an accountId, and three composites
 # built from fan-out stamps. Typing any key as BIGINT here puts a cast in every
-# downstream join, and a cast that silently yields NULL on the non-numeric ones.
+# query that joins a dimension to the spine, and a cast that silently yields NULL
+# on the non-numeric ones.
 for entity, cols in registry.items():
     for col in cols[:-4]:
         _, _, alias = col.rpartition(" AS ")
@@ -171,7 +109,7 @@ for entity, cols in registry.items():
         offender = next((n for n in numeric if n in col), None)
         assert offender is None, (
             f"{entity}.{alias} is typed {offender} - reference keys stay STRING to "
-            f"match bronze.issues; cast in silver instead. See the docstring."
+            f"match the issue tables; cast in gold instead. See the docstring."
         )
 
 # The same rule, from the other end: the natural key is always _key, uncast.
@@ -208,16 +146,39 @@ for entity, written in STAMPS.items():
     )
 print("stamps written by the extractor are surfaced")
 
+# --- what the sprints view needs from the projection ----------------------
+# 30_dimensions.py collapses (sprint, board) to one row per sprint by preferring
+# the row whose board is the origin board. Both columns have to exist for that,
+# and neither is named anywhere the pipeline module could fail loudly about.
+sprint_aliases = {c.rpartition(" AS ")[2].strip() for c in registry["sprints"]}
+assert {"sprint_id", "board_id", "origin_board_id"} <= sprint_aliases, (
+    "silver_sprints de-duplicates on board_id vs origin_board_id; the projection "
+    "must publish both, or every sprint falls back to an arbitrary board"
+)
+print("sprints publishes the columns its de-duplication needs")
+
 # --- an entity retired from specs.py must fail loudly ---------------------
-namespace["REFERENCE"]["gone_from_specs"] = []
+# The check runs at import, so provoking it means re-running the module body with
+# an entity specs.py does not have.
+source = open(R.__file__, encoding="utf-8").read()  # noqa: SIM115
+# `__package__` so the module's own relative imports still resolve outside a real
+# import: `from ..specs import SPECS` is relative to jira_lakehouse.silver.
+namespace: dict = {
+    "__name__": "jira_lakehouse.silver._orphan_probe",
+    "__package__": "jira_lakehouse.silver",
+}
 try:
     exec(  # noqa: S102
-        "_published = {s.entity for s in SPECS if not s.entity.startswith('_')}\n"
-        "_orphans = sorted(set(REFERENCE) - _published)\n"
-        "if _orphans: raise ValueError(_orphans)",
+        source.replace(
+            'REFERENCE: dict[str, list[str]] = {',
+            'REFERENCE: dict[str, list[str]] = {\n    "gone_from_specs": [],',
+            1,
+        ),
         namespace,
     )
-except ValueError:
-    print("orphan projection raises OK")
+except ValueError as exc:
+    assert "gone_from_specs" in str(exc), exc
+    assert "no longer extracts" in str(exc), "the message must say what to delete"
+    print("orphan projection raises at import OK")
 else:
     raise AssertionError("an orphan REFERENCE entry should raise")

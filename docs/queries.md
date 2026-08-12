@@ -16,7 +16,7 @@ queries you actually want when something looks wrong.
 ## Part 1 — Querying `VARIANT`
 
 Every table carries a `payload` column holding the verbatim Jira object. The
-curated columns are conveniences; `payload` is the source of truth.
+silver's typed columns are conveniences; `payload` is the source of truth.
 
 **Colon path + cast.** `:` walks the document, `::` casts out of `VARIANT`:
 
@@ -24,7 +24,7 @@ curated columns are conveniences; `payload` is the source of truth.
 SELECT issue_key,
        payload:fields.customfield_10014::string AS epic_link,
        payload:fields.customfield_10020::double AS story_points
-FROM   main.bronze.issues
+FROM   main.bronze.silver_issue_current
 WHERE  project_key = 'ABC';
 ```
 
@@ -32,7 +32,7 @@ WHERE  project_key = 'ABC';
 
 ```sql
 SELECT field_id, field_name, field_type, is_custom
-FROM   main.bronze.issue_fields
+FROM   main.bronze.silver_issue_fields
 WHERE  lower(field_name) LIKE '%story point%';
 ```
 
@@ -40,7 +40,7 @@ WHERE  lower(field_name) LIKE '%story point%';
 
 ```sql
 SELECT i.issue_key, c.value:name::string AS component
-FROM   main.bronze.issues i,
+FROM   main.bronze.silver_issue_current i,
        LATERAL variant_explode(i.payload:fields.components) AS c;
 ```
 
@@ -51,7 +51,7 @@ text nodes:
 ```sql
 SELECT comment_id, issue_id,
        concat_ws(' ', collect_list(n.value:text::string)) AS body_text
-FROM   main.bronze.issue_comments c,
+FROM   main.bronze.silver_issue_comment c,
        LATERAL variant_explode(c.body_adf:content) AS blk,
        LATERAL variant_explode(blk.value:content)  AS n
 WHERE  n.value:type::string = 'text'
@@ -68,7 +68,7 @@ be disappointed by:
 
 ```sql
 SELECT account_id, display_name, account_type, is_active
-FROM   main.bronze.users
+FROM   main.bronze.silver_users
 WHERE  is_active;
 ```
 
@@ -81,8 +81,8 @@ is `actor_display_name`, populated for both user and group actors. Background:
 
 ```sql
 SELECT v.issue_id, f.field_name, v.value_string, v.value_json
-FROM   main.bronze.issue_field_values v
-JOIN   main.bronze.issue_fields f ON f.field_id = v.field_id
+FROM   main.bronze.silver_issue_field_value v
+JOIN   main.bronze.silver_issue_fields f ON f.field_id = v.field_id
 WHERE  v.issue_id = '10042';
 ```
 
@@ -97,7 +97,7 @@ WITH transitions AS (
          changed_at,
          to_value   AS status,
          lead(changed_at) OVER (PARTITION BY issue_id ORDER BY changed_at) AS next_change
-  FROM   main.bronze.issue_changelog
+  FROM   main.bronze.silver_issue_change
   WHERE  field_name = 'status'
 )
 SELECT t.issue_id,
@@ -107,7 +107,7 @@ SELECT t.issue_id,
                                coalesce(t.next_change, current_timestamp())))
              / 86400.0, 2) AS days_in_status
 FROM   transitions t
-JOIN   main.bronze.issues i ON i.issue_id = t.issue_id
+JOIN   main.bronze.silver_issue_current i ON i.issue_id = t.issue_id
 GROUP  BY t.issue_id, i.issue_key, t.status;
 ```
 
@@ -143,7 +143,7 @@ SELECT _entity,
        count(*)          AS records,
        max(_extracted_at) AS newest,
        count(DISTINCT _run_id) AS runs
-FROM   main.bronze.raw_issues
+FROM   main.bronze.bronze_issues
 WHERE  _extracted_at > current_timestamp() - INTERVAL 24 HOURS
 GROUP  BY _entity;
 ```
@@ -183,7 +183,7 @@ you can spot in the data.
 ```sql
 -- Corroborate from the raw layer: has this entity landed at all recently?
 SELECT max(_extracted_at) AS last_landed, count(DISTINCT _run_id) AS runs
-FROM   main.bronze.raw_security_schemes
+FROM   main.bronze.bronze_security_schemes
 WHERE  _extracted_at > current_timestamp() - INTERVAL 7 DAYS;
 ```
 
@@ -200,7 +200,7 @@ and you can treat `sprint_id` as unique — recheck after anyone copies a board:
 
 ```sql
 SELECT sprint_id, sprint_name, count(*) AS boards, collect_set(board_id) AS on_boards
-FROM   main.bronze.sprints
+FROM   main.bronze.silver_sprints
 GROUP  BY sprint_id, sprint_name
 HAVING count(*) > 1;
 ```
@@ -215,15 +215,15 @@ need an admin token, and `status_category_key` should never be NULL:
 SELECT 'projects' AS tbl, count(*) AS rows,
        round(100 * count(project_type_key) / nullif(count(*), 0), 1) AS pct_type,
        round(100 * count(insight_issue_count) / nullif(count(*), 0), 1) AS pct_insight
-FROM   main.bronze.projects
+FROM   main.bronze.silver_projects
 UNION ALL SELECT 'status', count(*),
        round(100 * count(status_category_key) / nullif(count(*), 0), 1),
        round(100 * count(status_name) / nullif(count(*), 0), 1)
-FROM   main.bronze.status
+FROM   main.bronze.silver_status
 UNION ALL SELECT 'application_roles', count(*),
        round(100 * count(number_of_seats) / nullif(count(*), 0), 1),
        round(100 * count(user_count) / nullif(count(*), 0), 1)
-FROM   main.bronze.application_roles;
+FROM   main.bronze.silver_application_roles;
 ```
 
 A column at 0% is either a payload shape this code did not anticipate or a
@@ -231,17 +231,17 @@ permission you do not have. `payload` still holds the whole object either way, s
 settle it there:
 
 ```sql
-SELECT payload FROM main.bronze.projects LIMIT 1;
+SELECT payload FROM main.bronze.silver_projects LIMIT 1;
 ```
 
 ### Delete audit
 
 Every tombstone is a permanent record in the raw layer, so deletions are fully
-auditable even though the curated row is gone:
+auditable even though the silver row is gone:
 
 ```sql
 SELECT _key AS issue_id, _extracted_at AS tombstoned_at, _run_id
-FROM   main.bronze.raw_issues
+FROM   main.bronze.bronze_issues
 WHERE  _op = 'D'
 ORDER  BY _extracted_at DESC;
 ```
@@ -250,7 +250,7 @@ And Jira's own side of it — who deleted what, when, from where:
 
 ```sql
 SELECT created_at, object_item_name AS issue_key, author_account_id, remote_address
-FROM   main.bronze.audit_records
+FROM   main.bronze.silver_audit_records
 WHERE  is_issue_delete
 ORDER  BY created_at DESC;
 ```
@@ -261,11 +261,11 @@ there is nothing to delete — but this is where a systematic problem would show
 
 ```sql
 SELECT a.created_at, a.object_item_name AS issue_key
-FROM   main.bronze.audit_records a
-LEFT   JOIN main.bronze.issues i ON i.issue_key = a.object_item_name
+FROM   main.bronze.silver_audit_records a
+LEFT   JOIN main.bronze.silver_issue_current i ON i.issue_key = a.object_item_name
 WHERE  a.is_issue_delete AND i.issue_id IS NULL
   AND  NOT EXISTS (
-         SELECT 1 FROM main.bronze.raw_issues r
+         SELECT 1 FROM main.bronze.bronze_issues r
          WHERE  r._op = 'D' AND r._extracted_at > a.created_at
        )
 ORDER  BY a.created_at DESC;
@@ -300,7 +300,7 @@ mechanism that restores an issue pulled back out of the project trash:
 WITH ops AS (
   SELECT _key, _op, _seq,
          lag(_op) OVER (PARTITION BY _key ORDER BY _seq) AS prev_op
-  FROM   main.bronze.raw_issues
+  FROM   main.bronze.bronze_issues
 )
 SELECT _key AS issue_id, count(*) AS resurrections
 FROM   ops WHERE prev_op = 'D' AND _op = 'U'
@@ -324,7 +324,7 @@ more than you think — usually watchers or comment top-ups.
 
 ```sql
 SELECT timestamp, event_type, message
-FROM   event_log(TABLE(main.bronze.issues))
+FROM   event_log(TABLE(main.bronze.silver_issue_current))
 WHERE  event_type IN ('flow_progress', 'update_progress')
   AND  timestamp > current_timestamp() - INTERVAL 6 HOURS
 ORDER  BY timestamp DESC LIMIT 50;
@@ -348,7 +348,7 @@ curl -s -u "$JIRA_EMAIL:$JIRA_TOKEN" \
 ```
 
 ```sql
-SELECT count(*) FROM main.bronze.issues WHERE project_key = 'ABC';
+SELECT count(*) FROM main.bronze.silver_issue_current WHERE project_key = 'ABC';
 ```
 
 Bronze slightly lower right after an hourly run is expected (index lag). Bronze

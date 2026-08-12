@@ -59,11 +59,11 @@ resources:
               - --max-deletes-per-run=5000
               # The audit sweep is the one part of this task that reads a table
               # the *pipeline* owns: it resolves the issue key in an ISSUE_DELETE
-              # record to the numeric id bronze is keyed on. Same variables the
-              # pipeline gets, so a rename cannot move one and not the other.
-              # Get this wrong by hand and every delete becomes unresolvable -
-              # which is why the sweep raises instead of reporting zero deletes
-              # it never looked up.
+              # record to the numeric id everything is keyed on, out of the
+              # bronze issues table. Same variables the pipeline gets, so a
+              # rename cannot move one and not the other. Get this wrong by hand
+              # and every delete becomes unresolvable - which is why the sweep
+              # raises instead of reporting zero deletes it never looked up.
               - --bronze-table-prefix=${var.bronze_table_prefix}
               - --bronze-table-suffix=${var.bronze_table_suffix}
           environment_key: default

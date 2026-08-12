@@ -12,23 +12,23 @@ Quick index — details below.
 | 6 | Eventually consistent search index | closed window + 90 min re-read overlap | `extract/incremental.py` |
 | 7 | JQL dates use the *token owner's* timezone | render watermarks in that zone | `state.jql_timestamp` |
 | 8 | JQL has minute resolution | floor watermarks, never round up | `state.floor_to_minute` |
-| 9 | Payload timestamps are offset-local | parse with `...SSSZ`, store instants | `10_issues.JIRA_TS` |
+| 9 | Payload timestamps are offset-local | parse with `...SSSZ`, store instants | `variant.JIRA_TS` |
 | 10 | Unstable pagination when sorting by `updated` | `ORDER BY created ASC` | `extract/incremental.py` |
 | 11 | Issue keys change on move | key everything on numeric `id` | all tables |
 | 12 | No delete feed for issues | read `ISSUE_DELETE` out of the audit log | `audit.py` |
 | 13 | **404 means "deleted" OR "no permission"** | never ask; the audit log says which | `audit.py` |
 | 23 | `/auditing/record` caps at 1000 and has no cursor | bounded windows, bisected on overflow | `audit._sweep` |
 | 24 | Audit records expire (1, 3 or 6 months) | an outage past retention loses those deletes | README §7 |
-| 25 | The audit log names the issue by *key* | resolve against `bronze.issues` | `audit._issue_id` |
+| 25 | The audit log names the issue by *key* | resolve against `bronze_issues`, newest payload wins | `audit._issue_id` |
 | 14 | Truncated child collections in search results | top up when `total` exceeds returned | `_emit_comments` |
-| 15 | Custom field schema drift | VARIANT, no inference | `00_raw.py` |
+| 15 | Custom field schema drift | VARIANT, no inference | `bronze/00_landing.py` |
 | 16 | Token permissions define the dataset | dedicated service account, documented | README §3 |
 | 17 | Endpoints unavailable on some sites/plans | per-spec tolerated status codes | `specs.FullSpec.tolerate` |
 | 18 | Archived projects look like deletions | `status=live,archived` | `specs.SPECS` |
-| 19 | ADF bodies are documents, not strings | keep as VARIANT | `20_issue_children` |
+| 19 | ADF bodies are documents, not strings | keep as VARIANT | `silver/25_issue_children` |
 | 20 | Concurrent runs corrupt watermarks | `max_concurrent_runs: 1` + `MERGE` | job YAML, `state.advance` |
 | 21 | Worklog feeds hide the last minute of changes | covered by the lookback overlap | `_worklog_feed` |
-| 22 | `/changelog/bulkfetch` dates history in epoch millis | parse the number, keep an ISO fallback | `20_issue_children.ts_epoch_or_iso` |
+| 22 | `/changelog/bulkfetch` dates history in epoch millis | parse the number, keep an ISO fallback | `variant.ts_epoch_or_iso` |
 
 ---
 
@@ -139,7 +139,7 @@ upper bound this makes a window scan repeatable.
 
 Moving an issue between projects changes its key (`ABC-12` → `XYZ-987`) and keeps
 its numeric id. Anything keyed on the key will duplicate the issue on every move.
-`bronze.issues` is keyed on `issue_id`, every child table joins on `issue_id`, and
+`silver_issue_current` is keyed on `issue_id`, every child joins on `issue_id`, and
 `issue_key` is just an attribute that follows the move.
 
 Deleting and recreating an issue produces a *new* id, so it correctly appears as a
@@ -186,13 +186,13 @@ which is why watchers need their own request.
 
 A Jira instance typically carries 200–600 custom fields, and `customfield_10123`
 can hold a string on one issue and an object on another. Schema inference on that
-produces a wide, brittle table. `raw_*` therefore stores the object as `VARIANT`,
+produces a wide, brittle table. `bronze_*` therefore stores the object as `VARIANT`,
 and `issue_field_values` normalises it into one row per populated field, with the
 value kept as `VARIANT` plus a `value_string` convenience column and a
 `value_json` text rendering. Nulls are not materialized — an empty field on every
 issue would otherwise dominate the table.
 
-Use `bronze.issue_fields` to map `customfield_*` ids to human names.
+Use `silver_issue_fields` to map `customfield_*` ids to human names.
 
 ## 16. The token defines the dataset
 
@@ -233,8 +233,9 @@ project keeps its row and its issues.
 A *deleted* project is the open edge. Its issues really are gone, but deleting a
 project is one administrative action, and the audit log records it as such — there
 is no reason to expect one `ISSUE_DELETE` record per issue in it. Nothing
-tombstones those issues, so they stay in `bronze.issues` until somebody notices.
-The record is in `bronze.audit_records`; see the runbook entry in
+tombstones those issues, so they stay in `silver_issue_current` until somebody
+notices.
+The record is in `silver_audit_records`; see the runbook entry in
 [README §9](../README.md#9-runbook) for how to find it and what to do.
 
 ## 19. Rich text is a document
@@ -301,7 +302,7 @@ fraction of a window that was never big enough to be split in the first place.
 
 The bisection halves share their seam, and both bounds are inclusive, so a record
 landing exactly on one is written twice. That is the safe direction:
-`bronze.audit_records` keeps the newest row per record id.
+`silver_audit_records` keeps the newest row per record id.
 
 ## 24. Audit records expire
 
@@ -311,7 +312,7 @@ find them.
 
 This is now the hard floor on delete detection. If ingestion stops for longer than
 the retention period, the `ISSUE_DELETE` records covering that gap expire before
-anything reads them, and those issues stay in `bronze.issues` forever. There is no
+anything reads them, and those issues stay in `silver_issue_current` forever. There is no
 sweep behind it any more to notice. Two consequences:
 
 - treat a long ingestion outage as a data-correctness incident, not just a
@@ -327,7 +328,7 @@ reaches, which is what happens after `jira_sync_state` is cleared.
 `objectItem` on an `ISSUE_DELETE` record is `{"name": "UTS-3", "typeName":
 "ISSUE_DELETE"}` — the issue **key**. Everything in this model is keyed on the
 numeric **id** precisely because keys move (§11), so the two have to be joined up,
-and the only place that mapping exists is `bronze.issues`.
+and the only place that mapping exists is the issue payloads in `bronze_issues`.
 
 `AssociatedItemBean` does document an `id` field, and it is used when present, but
 do not count on it: the observed shape for this event carries only the name.

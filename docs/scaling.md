@@ -29,7 +29,7 @@ parameters and create a third job that runs `jira-extract` with
 
 **2. Drop watchers.** One request per watched issue is the worst ratio in the whole
 extractor and watchers are rarely analysed. Remove `issue_watchers` from `CHILDREN`
-in `20_issue_children.py` and the `_emit_watchers(...)` call in
+in `silver/25_issue_children.py` and the `_emit_watchers(...)` call in
 `extract/incremental.py`'s `_emit_issue`.
 
 **3. Trim the fields you request.** `*all` is convenient and expensive. If you know
@@ -122,10 +122,11 @@ same keys.
 
 ## When the child materialized views get expensive
 
-`issue_field_values` and `issue_changelog` are the two that grow fastest — field
-values are `issues × populated_fields`, changelog is `issues × transitions ×
-fields_changed`. Both are materialized views defined as "latest snapshot per
-issue", which can mean a recompute over the whole `raw_*` history on refresh.
+`silver_issue_field_value` and `silver_issue_change` are the two that grow fastest
+— field values are `issues × populated_fields`, the changelog is
+`issues × transitions × fields_changed`. Both are materialized views defined as
+"latest snapshot per issue", which can mean a recompute over the whole `bronze_*`
+history on refresh.
 
 Two options, in increasing order of effort:
 
@@ -135,52 +136,60 @@ correctness. But prune by supersession, never by age:
 
 ```sql
 -- Safe: keeps exactly the newest snapshot per issue.
-DELETE FROM main.bronze.raw_issue_field_values AS r
-WHERE _seq < (SELECT max(_seq) FROM main.bronze.raw_issue_field_values x
+DELETE FROM main.bronze.bronze_issue_field_values AS r
+WHERE _seq < (SELECT max(_seq) FROM main.bronze.bronze_issue_field_values x
               WHERE x._parent_key = r._parent_key);
 ```
 
 ```sql
 -- WRONG. An issue not touched in 30 days has no snapshot left, so its field
 -- values vanish entirely the next time the view is rebuilt.
-DELETE FROM main.bronze.raw_issue_field_values
+DELETE FROM main.bronze.bronze_issue_field_values
 WHERE _extracted_at < current_timestamp() - INTERVAL 30 DAYS;
 ```
 
-The age-based form looks equivalent and is a data-loss bug: curated child tables
+The age-based form looks equivalent and is a data-loss bug: the silver child tables
 are defined as "the newest snapshot per parent", so deleting a parent's only
 snapshot deletes its children.
 
-Also mind **which** raw tables can be pruned at all. Pattern B and C sources are
-read in batch (`spark.read`), so deletes are fine. `raw_issues` and
-`raw_issue_worklogs` are read with `spark.readStream`, and deleting from them
+Also mind **which** bronze tables can be pruned at all. Pattern B, C and D sources
+are read in batch (`spark.read`), so deletes are fine. `bronze_issues` and
+`bronze_issue_worklogs` are read with `spark.readStream`, and deleting from them
 breaks the stream outright — see [pipeline.md §7](pipeline.md#7-refresh-semantics--read-this-before-clicking-anything).
-Don't prune those; the Volume files are the archive.
+`bronze_issues` is doubly off-limits: `silver_issue_scd2` reconstructs history out
+of exactly the superseded snapshots the "safe" prune above deletes, so pruning it
+silently truncates history rather than losing current state. Don't prune those;
+the Volume files are the archive.
 
 **b. Switch to streaming + AUTO CDC.** Trade correct child-delete detection for
 incremental processing. Replace the materialized view with the same pattern
-`issue_worklogs` uses: a `create_streaming_table` + `create_auto_cdc_flow` keyed on
-the child id. Deleted children then linger until you clean them up, which for
-changelog is fine (changelog entries are effectively immutable) and for field
-values is not (clearing a field would leave the old value behind).
+`silver_issue_worklog` uses: a `create_streaming_table` + `create_auto_cdc_flow`
+keyed on the child id. Deleted children then linger until you clean them up, which
+for the changelog is fine (changelog entries are effectively immutable) and for
+field values is not (clearing a field would leave the old value behind).
 
-A reasonable end state is: `issue_changelog` streaming (append-only anyway),
+A reasonable end state is: `silver_issue_change` streaming (append-only anyway),
 everything else left as snapshots.
 
 ## When silver gets expensive
 
 One dataset dominates, and it recomputes rather than updating incrementally.
 
-`silver_issue_current` is not it: standardisation is a two-pass `selectExpr` over
-the payload with no join and no shuffle, so it costs roughly a scan of
-`bronze.issues`. Carrying `payload` through adds storage, not compute — and since
-VARIANT is shredded columnar, a query that touches no payload path does not read
-it.
+`silver_issue_current` is not it, and for a structural reason: it is the one
+incremental dataset in the layer. Standardisation is a two-pass `selectExpr` over
+the payload with no join and no shuffle, applied to the rows arriving in this
+update rather than to everything ever landed, and AUTO CDC merges them on the key.
+Carrying `payload` through adds storage, not compute — and since VARIANT is
+shredded columnar, a query that touches no payload path does not read it.
 
-**`silver_issue_scd2`.** A window over the whole of `raw_issues` — every payload
+The cost it *does* carry is operational rather than per-update: it is a streaming
+target, so a change to `conf/<env>.yml` needs a full refresh of it, and that full
+refresh does re-merge the whole of `bronze_issues`.
+
+**`silver_issue_scd2`.** A window over the whole of `bronze_issues` — every payload
 ever landed, not just the current ones — so it grows with ingestion history
 rather than with the issue count. It keeps `payload` too, one per distinct state,
-which makes the table about the size of a deduplicated `raw_issues`: that is the
+which makes the table about the size of a deduplicated `bronze_issues`: that is the
 price of being able to reconstruct a whole issue as it stood on a given date,
 rather than only the columns somebody thought to standardise. Three levers, in
 order:
@@ -193,7 +202,7 @@ order:
    deleting the `issue_scd2` flow from `10_issue_tables.py` removes the expensive
    half of the layer. The changelog-derived fact — `silver_issue_change` — keeps
    answering "when did this change", which is the more common question anyway.
-3. **Prune `raw_issues`.** Do not. It is read with `spark.readStream`, so deleting
+3. **Prune `bronze_issues`.** Do not. It is read with `spark.readStream`, so deleting
    from it breaks the stream, per the section above.
 
 **`silver_issue_scd2_changelog`.** The other point-in-time table, and it scales

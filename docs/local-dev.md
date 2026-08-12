@@ -50,7 +50,7 @@ usually faster.
 
 ## The pipeline: run it in the workspace
 
-The nine files under `src/jira_lakehouse/pipelines/` are **not importable Python
+The eight files under `src/jira_lakehouse/pipelines/` are **not importable Python
 modules**, even though they sit inside the package. The pipeline runtime executes
 them as notebooks — `spark` is injected, there is no `__file__`, and the leading
 digits mean `import` could not reach them anyway. The numeric prefixes are reading
@@ -70,7 +70,7 @@ Three consequences worth knowing before you edit anything in there:
   to `**/*.py`. Everything under `pipelines/` is a pipeline source, full stop.
 - **Anything worth unit-testing belongs in the wheel instead.** A module needing a
   live `spark` at import time can only ever be exercised against a stub;
-  `jira_lakehouse.naming`, `silver/fieldmap.py` and `silver/schema.py` exist
+  `jira_lakehouse.naming` and the four `silver/` modules exist
   precisely so the naming rules, the mapping precedence and the column
   definitions do not.
 
@@ -88,20 +88,21 @@ server-side. Iterate like this:
    between runs, so re-running is cheap.
 4. Changed a projection and want the table rebuilt from the raw layer? **Full
    refresh** the affected table. It replays from the Volume — no Jira calls. That
-   is the whole point of keeping `raw_*` append-only.
+   is the whole point of keeping `bronze_*` append-only.
 
 The VS Code extension's Resource Explorer will deploy and run both the job and the
 pipeline, so you rarely need the CLI directly.
 
 ## A tight edit loop for projections
 
-Most of your time will go on `10_issues.py` / `20_issue_children.py` column lists.
-Don't iterate through pipeline runs for that — the raw table is already there:
+Most of your time will go on column lists — `schema.SYSTEM_COLUMNS`,
+`reference.REFERENCE`, the `CHILDREN` dicts. Don't iterate through pipeline runs
+for that; the bronze table is already there:
 
 ```sql
 SELECT try_variant_get(payload, '$.fields.customfield_10020', 'double') AS story_points,
        payload:fields.status.statusCategory.key::string                 AS cat
-FROM   main.bronze.raw_issues
+FROM   main.bronze.bronze_issues
 LIMIT 20;
 ```
 
@@ -114,7 +115,7 @@ rm -rf build dist src/*.egg-info          # see below before you skip this
 ruff check src tests                      # the pipeline sources live under src/ too
 python tests/test_client.py && python tests/test_registry_and_landing.py
 python tests/test_reference_projection.py && python tests/test_fieldmap.py
-python tests/test_table_naming.py
+python tests/test_child_projection.py && python tests/test_table_naming.py
 databricks bundle validate -t dev
 ```
 
@@ -126,20 +127,27 @@ the job and the pipeline install `../dist/*.whl` as a **glob** — a stale wheel
 next to the new one means the deploy installs two distributions that both claim
 the `jira-extract` console script. Clear both whenever a name changes.
 
-Those two are the exception to "pipeline code cannot run locally": they stub
-`spark` and `pyspark.pipelines` and execute the transformation modules for real.
+`test_table_naming.py` and `test_child_projection.py` are the exception to
+"pipeline code cannot run locally": they stub `spark` and `pyspark.pipelines` and
+execute the transformation modules for real.
 
-`test_reference_projection.py` catches an entity added to `specs.py` and
-forgotten, a duplicated column alias, an unbalanced paren, a key column typed
-BIGINT, and — the bug the old generic projection had on eighteen tables — a
-fan-out stamp read on an entity whose `FullSpec` never writes one.
+`test_reference_projection.py` needs no stubbing at all — the dimension
+projections live in the wheel, so it is a plain import. It catches an entity added
+to `specs.py` and forgotten, a duplicated column alias, an unbalanced paren, a key
+column typed BIGINT, and — the bug the old generic projection had on eighteen
+tables — a fan-out stamp read on an entity whose `FullSpec` never writes one.
 
-`test_table_naming.py` executes all nine modules — bronze and silver — *calls
+`test_table_naming.py` executes every pipeline module — bronze and silver — *calls
 every flow body*, and asserts no read points at a table nobody defines. That is
 the check that catches a prefix/suffix rename landing on the table definitions
 but not on the cross-table reads, which builds cleanly and silently empties the
 child tables. It also runs the real `conf/dev.yml` through the silver modules, so
 a mapping file that cannot be loaded fails here rather than on deploy.
+
+`test_child_projection.py` pins the per-issue column lists: aliases unique and
+balanced, `cluster_by` on a column that is actually selected, the changelog's
+`changed_at` reading epoch millis while everything else reads ISO-8601, and the
+worklog CDC source still carrying its key, `_op` and both sequence columns.
 
 `test_fieldmap.py` covers the custom field mapping without Spark: the three
 precedence rules, the whole `extract` grammar, `scd2.tracked_columns` validation,
@@ -169,17 +177,17 @@ Reference/lookup entity — one entry, no other changes:
 FullSpec(entity="labels", path="/rest/api/3/label", page_size=100),
 ```
 
-`00_raw.py` and `30_reference.py` both iterate the registry, so the raw streaming
-table and the curated materialized view appear on the next deploy. The curated
-one starts on the generic `id`/`name`/`description` projection and says so in its
-table comment; promote the fields you actually use by adding a `REFERENCE` entry
-in `30_reference.py`, using the edit loop above to get the paths right first.
+`bronze/00_landing.py` and `silver/30_dimensions.py` both iterate the registry, so
+the landing streaming table and the dimension view appear on the next deploy. The
+dimension starts on the generic `id`/`name`/`description` projection and says so
+in its table comment; promote the fields you actually use by adding a `REFERENCE`
+entry in `jira_lakehouse/silver/reference.py`, using the edit loop above to get
+the paths right first.
 
-A new per-issue child needs two edits: emit it in
-`extract/incremental.py`'s `_emit_issue`, then add a `CHILDREN` entry in
-`20_issue_children.py`. It inherits snapshot-based child deletes and cascade
-deletes automatically. Silver's `30_dimensions.py` also iterates `specs.py`, so a
-new reference entity gains its dimension view on the same deploy.
+A new per-issue child needs three edits: emit it in `extract/incremental.py`'s
+`_emit_issue`, add the entity to `specs.INCREMENTAL_ENTITIES` so it gets a landing
+table, then add a `CHILDREN` entry in `silver/25_issue_children.py`. It inherits
+snapshot-based child deletes and cascade deletes automatically.
 
 ## Adding a custom field to silver
 
@@ -199,7 +207,7 @@ Find the id per environment with:
 
 ```sql
 SELECT field_id, field_name, field_type
-FROM   main.bronze.issue_fields
+FROM   main.bronze.silver_issue_fields
 WHERE  is_custom AND field_name ILIKE '%acceptance%';
 ```
 

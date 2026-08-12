@@ -10,15 +10,19 @@ Two runtimes share this package, which is why it is laid out the way it is:
 
 ``silver/``
     The silver layer's vocabulary: `conf/<env>.yml` parsing and precedence
-    (`silver.fieldmap`) and the standardised column set (`silver.schema`).
-    Importable without a `spark`, which is what makes it unit-testable.
+    (`silver.fieldmap`), the standardised column set (`silver.schema`), the
+    dimension projections (`silver.reference`) and the rules for reading an
+    append-only bronze table as "current" (`silver.sources`). Importable without
+    a `spark`, which is what makes all four unit-testable.
 
 ``pipelines/``
-    Lakeflow declarative pipeline sources - bronze and silver. These are
-    *executed* by the pipeline as notebooks, never imported, and are excluded
-    from the wheel. Nothing but pipeline sources may live in there: the
-    pipelines API only accepts a bare trailing `**` in its `libraries.glob`, so
-    the glob cannot be narrowed to `.py`. See `docs/local-dev.md`.
+    Lakeflow declarative pipeline sources - one bronze module that lands the
+    Volume into `bronze_*` streaming tables, and the silver modules that derive
+    everything else from them. These are *executed* by the pipeline as notebooks,
+    never imported, and are excluded from the wheel. Nothing but pipeline sources
+    may live in there: the pipelines API only accepts a bare trailing `**` in its
+    `libraries.glob`, so the glob cannot be narrowed to `.py`. See
+    `docs/local-dev.md`.
 
 ``naming`` and ``specs``
     The contract both runtimes read. `naming` composes every table name;

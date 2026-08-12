@@ -49,9 +49,8 @@ accident:
 `SYSTEM_CHANGELOG_SOURCES`    replayed from the changelog
 + the canonical mapping
 `CHANGELOG_IMMUTABLE_COLUMNS` `created_at`, `creator_account_id` - cannot move
-`CHANGELOG_DERIVED_COLUMNS`   joined to a bronze reference table on a
-                              *reconstructed* id, so they follow it through
-                              history
+`CHANGELOG_DERIVED_COLUMNS`   joined to a silver dimension on a *reconstructed*
+                              id, so they follow it through history
 `CHANGELOG_COMPUTED_COLUMNS`  `updated_at`, `status_changed_at` - read off the
                               version's own position in the timeline
 ============================  ==============================================
@@ -71,16 +70,22 @@ to recover the starting set, then re-apply forwards. It has to be an ordered fol
 rather than set algebra, because an element added and then removed after the
 instant in question cancels out under union/except and must not.
 
-Where it reads, and why not from bronze
----------------------------------------
-`raw_issues` and `raw_issue_changelog`, the same landing tables
-`silver_issue_scd2` reads - not their bronze projections. Bronze cascades issue
-deletes into the child tables, so `bronze.issue_changelog` has no rows at all for
-a deleted issue, and reading it would give every deleted issue a single version
-claiming it looked that way from creation. Reading raw is what makes the delete
-semantics here identical to the SCD2 table's: the tombstone closes the last
-interval and sets `is_deleted`, the history in front of it survives, and a
-false-positive tombstone self-heals when the next upsert lands.
+The one thing this table must not do
+------------------------------------
+It reads `bronze_issues` and `bronze_issue_changelog` directly, and - alone among
+the silver datasets built at issue-child grain - it **does not cascade issue
+deletes**. Every other one passes `silver_issue_current` to
+`latest_child_snapshot` so that a tombstoned issue takes its children with it;
+this one passes `None`, deliberately.
+
+Cascading here would empty the history of exactly the issues whose history is
+most worth keeping. A deleted issue has no row on the current table, so the
+semi-join would drop its every changelog item, and the replay would fall back to
+the anchor alone: one version per deleted issue, claiming it looked that way from
+creation. Reading uncascaded is what makes the delete semantics here identical to
+`silver_issue_scd2`'s - the tombstone closes the last interval and sets
+`is_deleted`, the history in front of it survives, and a false-positive tombstone
+self-heals when the next payload lands.
 
 Known limits, all of them properties of the changelog rather than of this code:
 
@@ -89,30 +94,29 @@ Known limits, all of them properties of the changelog rather than of this code:
 * **The canonical mapping is resolved against the issue's project *today*.** An
   issue that moved between projects has its custom fields replayed through the
   destination project's rules. Same approximation `silver_issue_change` makes.
-* **The reference joins are against current reference data.** A status
+* **The dimension joins are against current reference data.** A status
   re-categorised in the workflow since then reports its category as it is now.
 """
 
 from pyspark import pipelines as dp
 from pyspark.sql.functions import expr
-from pyspark.sql.functions import max as sql_max
 
-from jira_lakehouse.naming import curated_namer, raw_namer, silver_namer
+from jira_lakehouse.naming import bronze_namer, silver_namer
 from jira_lakehouse.silver import schema as S
+from jira_lakehouse.silver.sources import deletion_state, latest_child_snapshot, newest_payload
 from jira_lakehouse.variant import ts_epoch_or_iso, v
 
-table_name = curated_namer(spark)  # noqa: F821
-raw_name = raw_namer(spark)  # noqa: F821
+bronze_name = bronze_namer(spark)  # noqa: F821
 silver_name = silver_namer(spark)  # noqa: F821
 
 # `globals().get`, not `__file__`: the pipeline loads this module as a notebook,
 # and a notebook has no `__file__`.
 CFG = S.silver_config(spark, globals().get("__file__"))  # noqa: F821
 
-RAW_ISSUES = raw_name("issues")
-RAW_CHANGELOG = raw_name("issue_changelog")
-STATUS = table_name("status")
-ISSUE_TYPES = table_name("issue_types")
+BRONZE_ISSUES = bronze_name("issues")
+BRONZE_CHANGELOG = bronze_name("issue_changelog")
+STATUS = silver_name("status")
+ISSUE_TYPES = silver_name("issue_types")
 
 ISSUE_SCD2_CHANGELOG = silver_name(S.ISSUE_SCD2_CHANGELOG)
 
@@ -234,50 +238,16 @@ def anchor_frame():
 
     The replay hangs off this in both directions: it is the fallback for a column
     the changelog never mentions, and the starting point the multi-value folds
-    run backwards from. Read from `raw_issues` rather than `bronze.issues` so a
-    deleted issue still has one - bronze has already removed it, and an issue
-    with no anchor would lose its whole history rather than gaining a tombstone.
+    run backwards from. `newest_payload` skips the tombstones *before* picking the
+    newest row rather than after, which is what leaves a deleted issue with an
+    anchor - an issue with none would lose its whole history rather than gaining a
+    tombstone.
     """
-    landed = spark.read.table(RAW_ISSUES)  # noqa: F821
-    newest = (
-        landed.where("_op IS NULL OR _op <> 'D'")
-        .selectExpr(
-            "_key AS issue_id",
-            "payload",
-            *AUDIT,
-            "row_number() OVER (PARTITION BY _key ORDER BY _seq DESC, _row_seq DESC) AS _rn",
-        )
-        .where("_rn = 1")
-        .selectExpr("issue_id", "payload", *AUDIT)
-    )
+    newest = newest_payload(spark, BRONZE_ISSUES)  # noqa: F821
     return CFG.standardise(newest).selectExpr(
         "issue_id",
         *[f"{column} AS {_anchor(column)}" for column in ANCHOR_COLUMNS],
         *AUDIT,
-    )
-
-
-def deletion_frame():
-    """Deleted iff the *newest* thing we hold for the issue is a tombstone.
-
-    Byte for byte what `silver_issue_scd2` does, deliberately: the two history
-    tables disagreeing about whether an issue is deleted would be worse than
-    either of them being wrong.
-    """
-    return (
-        spark.read.table(RAW_ISSUES)  # noqa: F821
-        .selectExpr(
-            "_key AS issue_id",
-            "_op",
-            "_extracted_at AS last_seen_at",
-            "row_number() OVER (PARTITION BY _key ORDER BY _seq DESC, _row_seq DESC) AS _rn",
-        )
-        .where("_rn = 1")
-        .selectExpr(
-            "issue_id",
-            "_op = 'D' AS issue_is_deleted",
-            "CASE WHEN _op = 'D' THEN last_seen_at END AS deleted_at",
-        )
     )
 
 
@@ -300,13 +270,15 @@ def changelog_items(spine):
     `status_name`, and `sprint_ids` and `sprint_names` read the two halves of one
     sprint item. That is the join fanning out, not a duplicate.
     """
-    raw = spark.read.table(RAW_CHANGELOG)  # noqa: F821
     # The extractor re-lands an issue's whole changelog every time it touches the
     # issue, so most of the table is repeats. The newest snapshot per issue is
     # the complete history; older ones are prefixes of it.
-    latest = raw.groupBy("_parent_key").agg(sql_max("_seq").alias("_seq"))
+    #
+    # `None` for the cascade: this is the table that must keep a deleted issue's
+    # history. See the module docstring - it is the one thing this file must not
+    # get wrong.
     items = (
-        raw.join(latest, ["_parent_key", "_seq"], "inner")
+        latest_child_snapshot(spark, BRONZE_CHANGELOG, None)  # noqa: F821
         .selectExpr(
             "_parent_key AS issue_id",
             f"{v('historyId')} AS history_id",
@@ -609,7 +581,12 @@ def issue_scd2_changelog():
         "AS _next_valid_from_at",
     )
 
-    return intervals.join(deletion_frame(), ["issue_id"], "left").selectExpr(
+    # Deleted iff the newest thing we hold for the issue is a tombstone. The same
+    # definition `silver_issue_scd2` uses, from `silver.sources` so that there is
+    # one of it: two history tables disagreeing about whether an issue is deleted
+    # would be worse than either of them being wrong.
+    deletions = deletion_state(spark, BRONZE_ISSUES)  # noqa: F821
+    return intervals.join(deletions, ["issue_id"], "left").selectExpr(
         "issue_id",
         # `updated_at` is the timestamp of the newest change this row reflects,
         # which is the instant the version opened. Jira's own `updated` also moves

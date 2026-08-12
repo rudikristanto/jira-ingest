@@ -2,51 +2,50 @@
 
 An importable module rather than a helper beside the pipeline sources, so it can
 be unit-tested: those sources need a live `spark` at import time, this does not.
-The extractor reads the curated pair too - the audit sweep has to find the issues
-table the pipeline publishes - so this is shared ground either way.
+The extractor reads the bronze pair too - the audit sweep has to find the issues
+table the pipeline lands - so this is shared ground either way.
 
-Three independent namespaces
-----------------------------
+Two independent namespaces
+--------------------------
 Each layer gets its **own** prefix/suffix pair, and that separation is the point
-rather than an accident of implementation. The layers are renamed for different
-reasons and at very different cost:
+rather than an accident of implementation. The two layers are renamed for very
+different reasons and at very different cost:
 
-* **Curated** (`jira.bronze_table_prefix` / `_suffix`, both empty by default)
-  covers `issues`, the per-issue children, `issue_worklogs` and the 22 reference
-  tables. Renaming them is cheap: they are materialized views and streaming
-  targets that rebuild from the raw layer with no Jira calls.
-* **Raw** (`jira.raw_table_prefix` / `_suffix`, defaulting to `raw` and empty)
-  covers the 29 landing tables. Renaming these is not cheap. A rename drops the
-  old streaming table and creates a new one with a fresh Auto Loader checkpoint,
-  so it re-reads every file in the Volume - and the AUTO CDC flows that consume
-  the raw issues and worklog tables by stream reset with it. It is correct, and
-  it assumes the Volume is still the full archive rather than something that has
-  been pruned.
+* **Bronze** (`jira.bronze_table_prefix` / `_suffix`, defaulting to `bronze` and
+  empty) covers the 29 landing tables - every payload the extractor ever wrote,
+  kept whole in a VARIANT column. Renaming these is the expensive one. A rename
+  drops the old streaming table and creates a new one with a fresh Auto Loader
+  checkpoint, so it re-reads every file in the Volume - and the AUTO CDC flows
+  that consume the bronze issues and worklog tables by stream reset with it. It
+  is correct, and it assumes the Volume is still the full archive rather than
+  something that has been pruned.
 * **Silver** (`jira.silver_table_prefix` / `_suffix`, defaulting to `silver` and
-  empty) covers the standardised issue tables, the per-issue facts and the
-  dimension views. Cheapest of the three: every silver dataset is a materialized
-  view over bronze, with no checkpoint to reset and no Jira calls to repeat.
+  empty) covers everything people query: the standardised issue tables, the
+  per-issue facts and children, the audit log and the 22 dimension views.
+  Cheaper: apart from the two AUTO CDC targets, every silver dataset is a
+  materialized view over bronze, with no Jira calls to repeat.
 
 Keeping them separate means you can namespace the tables people query without
 touching the replay buffer underneath, which is the common case. One shared knob
 would have made the cheap rename drag the expensive one along with it.
 
-Silver shares the schema with bronze rather than taking one of its own, because
-the layers are distinguished by name here - `silver_projects` next to `projects`.
-That is what makes the three-way collision check below load-bearing rather than
-theoretical: the silver dimension views reuse the bronze reference entity names
-exactly, so clearing the silver prefix collides with all 22 of them.
+Both layers share one schema and 23 of their entity names, which is what makes
+the collision check below load-bearing rather than theoretical: silver's
+dimension views reuse all 22 reference names verbatim - `silver_projects` over
+`bronze_projects` - and both layers carry an `audit_records`.
 
-`raw` and `silver` are *defaults*, not rules
---------------------------------------------
-Nothing here hardcodes a `raw_` or `silver_` infix. All three layers are named by
+`bronze` and `silver` are *defaults*, not rules
+-----------------------------------------------
+Nothing here hardcodes a `bronze_` or `silver_` infix. Both layers are named by
 exactly the same `compose`; the only difference is the prefix each one falls back
-to, which reproduces the names people already use. Set `raw_table_prefix` to
-`landing` and the tables are `landing_issues`. Set it to empty and they are
-`issues` - which collides with the curated table of the same name, so
-`assert_distinct` refuses that combination up front rather than letting the
-pipeline fail on a duplicate dataset. Same for `silver_table_prefix`, whose
-dimension views take the bronze reference entity names verbatim.
+to. Set `bronze_table_prefix` to `landing` and the tables are `landing_issues`.
+Clear either one on its own and the tables lose their prefix - `projects` next to
+`bronze_projects`, or `silver_projects` next to `projects` - which is legal,
+because the *other* layer is still carrying a prefix that tells them apart.
+
+Clear **both**, or set them to the same value, and all 23 shared names resolve
+twice. `assert_distinct` refuses that up front rather than letting the pipeline
+fail later on a duplicate dataset it can only describe by name.
 
 Not covered, both deliberately:
 
@@ -63,19 +62,19 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-CURATED_PREFIX_KEY = "jira.bronze_table_prefix"
-CURATED_SUFFIX_KEY = "jira.bronze_table_suffix"
-RAW_PREFIX_KEY = "jira.raw_table_prefix"
-RAW_SUFFIX_KEY = "jira.raw_table_suffix"
+BRONZE_PREFIX_KEY = "jira.bronze_table_prefix"
+BRONZE_SUFFIX_KEY = "jira.bronze_table_suffix"
 SILVER_PREFIX_KEY = "jira.silver_table_prefix"
 SILVER_SUFFIX_KEY = "jira.silver_table_suffix"
 
-#: Applied when the pipeline configuration does not set a raw prefix. Reproduces
-#: the historical `raw_<entity>` names; the curated pair defaults to empty.
-RAW_PREFIX_DEFAULT = "raw"
+#: Applied when the pipeline configuration does not set a bronze prefix. The only
+#: reason the landing tables are called `bronze_issues` rather than `issues`.
+BRONZE_PREFIX_DEFAULT = "bronze"
 
-#: Silver shares the schema with bronze, so it needs a prefix by default or its
-#: dimension views would collide with the bronze reference tables they read.
+#: Silver shares the schema with bronze and 23 of its entity names, so the two
+#: prefixes are what tell `silver_projects` from `bronze_projects`. Only one of
+#: them strictly has to be set; both are, because a schema where every table says
+#: which layer it belongs to is worth more than the four characters.
 SILVER_PREFIX_DEFAULT = "silver"
 
 
@@ -111,8 +110,7 @@ def _pair(spark: Any, prefix_key: str, suffix_key: str, prefix_default: str = ""
 
 #: `(setting for the prefix, setting for the suffix, prefix default)`, per layer.
 LAYERS: dict[str, tuple[str, str, str]] = {
-    "raw": (RAW_PREFIX_KEY, RAW_SUFFIX_KEY, RAW_PREFIX_DEFAULT),
-    "curated": (CURATED_PREFIX_KEY, CURATED_SUFFIX_KEY, ""),
+    "bronze": (BRONZE_PREFIX_KEY, BRONZE_SUFFIX_KEY, BRONZE_PREFIX_DEFAULT),
     "silver": (SILVER_PREFIX_KEY, SILVER_SUFFIX_KEY, SILVER_PREFIX_DEFAULT),
 }
 
@@ -122,11 +120,10 @@ def assert_distinct(pairs: dict[str, tuple[str, str]]) -> None:
 
     `compose` puts the entity in the middle, so two pairs collide for every
     entity exactly when they are equal after normalisation - and the entity sets
-    overlap heavily. Raw and curated share almost everything (`issues`, the
-    children, all 22 reference names); silver's dimension views reuse those same
-    22 reference names. Clearing `raw_table_prefix` without setting a curated
-    prefix, or clearing `silver_table_prefix`, are the two ways to reach this by
-    accident.
+    overlap heavily. Silver's dimension views reuse the 22 bronze reference
+    entity names verbatim, and both layers carry an `audit_records`. Clearing
+    both prefixes, or setting them to the same value, are the two ways to reach
+    this by accident.
 
     The pipeline would catch it too, as a duplicate-dataset graph error, but the
     message would name a table rather than the setting that caused it.
@@ -149,9 +146,9 @@ def _namer(spark: Any, layer: str) -> Callable[[str], str]:
     """Resolve one layer's pair, after checking it against every other layer.
 
     The check runs from whichever namer is reached first rather than from one
-    designated place, because the modules do not all use all three - and a
-    collision that only surfaced when somebody imported the right module would
-    be a worse bug than the one this prevents.
+    designated place, because the modules do not all use both - and a collision
+    that only surfaced when somebody imported the right module would be a worse
+    bug than the one this prevents.
     """
     pairs = {
         name: _pair(spark, prefix_key, suffix_key, default)
@@ -162,19 +159,15 @@ def _namer(spark: Any, layer: str) -> Callable[[str], str]:
     return lambda entity: compose(prefix, entity, suffix)
 
 
-def curated_namer(spark: Any) -> Callable[[str], str]:
-    """`table_name(entity)` for the curated layer - `issues`, `projects`, ..."""
-    return _namer(spark, "curated")
+def bronze_namer(spark: Any) -> Callable[[str], str]:
+    """`bronze_name(entity)` for the landing layer.
 
-
-def raw_namer(spark: Any) -> Callable[[str], str]:
-    """`raw_name(entity)` for the landing layer.
-
-    Takes the bare entity - `raw_name("issues")` - and applies only the
-    configured prefix and suffix. With the defaults that is `raw_issues`, but the
-    `raw` comes from `RAW_PREFIX_DEFAULT`, not from anything hardcoded here.
+    Takes the bare entity - `bronze_name("issues")` - and applies only the
+    configured prefix and suffix. With the defaults that is `bronze_issues`, but
+    the `bronze` comes from `BRONZE_PREFIX_DEFAULT`, not from anything hardcoded
+    here.
     """
-    return _namer(spark, "raw")
+    return _namer(spark, "bronze")
 
 
 def silver_namer(spark: Any) -> Callable[[str], str]:
@@ -182,6 +175,6 @@ def silver_namer(spark: Any) -> Callable[[str], str]:
 
     `silver_name("issue_current")` -> `silver_issue_current` with the defaults.
     The dimension views take the bronze entity name unchanged, so
-    `silver_name("projects")` -> `silver_projects` sits next to `projects`.
+    `silver_name("projects")` -> `silver_projects` sits next to `bronze_projects`.
     """
     return _namer(spark, "silver")
