@@ -7,10 +7,10 @@ as a mass deletion - and is now structurally impossible, because a permission
 change does not write an `ISSUE_DELETE` record. The new failures are quieter and
 all point the same way: a delete that is reported and silently not applied.
 
-So these tests are mostly about not losing deletes: the 1000-record ceiling the
-endpoint refuses to page past, the key-to-id resolution `bronze_issues` is needed
-for, and the run ordering that stops a stale search hit from resurrecting an
-issue that was just tombstoned.
+So these tests are mostly about not losing deletes: paging a window to the end
+when nothing in the response says where the end is, the key-to-id resolution
+`bronze_issues` is needed for, and the run ordering that stops a stale search hit
+from resurrecting an issue that was just tombstoned.
 
 No Jira, no Spark - a fake client serving a fixed set of audit records and an
 in-memory stand-in for the two Delta tables.
@@ -30,6 +30,7 @@ from jira_lakehouse.extract import settings as settings_mod
 from jira_lakehouse.extract.audit import (
     ISSUE_DELETE_TYPE,
     AuditExtractor,
+    AuditPagingStalled,
     BronzeIssuesUnreadable,
     audit_timestamp,
     extract_audit,
@@ -301,12 +302,13 @@ assert stats["issue_deletes"] == 1
 print("   PASS - only the ISSUE_DELETE acted on, all three kept\n")
 
 # --------------------------------------------------------------------------
-# 6. The 1000-record ceiling: bisect the window rather than truncate it
+# 6. A window bigger than one page is paged, not split
 #
-# The endpoint refuses to page past 1000 and offers no cursor. An implementation
-# that took the ceiling page and moved on would lose the rest of the window
-# silently - including any deletes in it. The signal has to be the number of
-# records actually handed over, since `total` cannot be believed.
+# The endpoint serves offsets past 1000 - verified against a live site, 23,516
+# records out of one unbounded walk - so a window holding more than a page is
+# simply paged to the end of it. What must never happen is stopping at the first
+# page and calling that the window: the delete here sits in it, and the records
+# after it would go silently missing.
 # --------------------------------------------------------------------------
 
 base = NOW - timedelta(hours=2)
@@ -320,27 +322,25 @@ spark = FakeSpark([("UTS-3", "10500")])
 stats, files, client, state = run(bulk, spark)
 
 ids = [r["_key"] for r in files["audit_records"]]
-print("6. 1501 records in the window, ceiling is 1000")
-print(f"   windows swept   : {stats['windows']} (split {stats['windows_split']} time(s))")
+print("6. 1501 records in one window, 1000 to a page")
+print(f"   windows swept   : {stats['windows']}, pages {stats['pages']}")
 print(f"   api calls       : {len(client.calls)}")
 print(f"   records landed  : {len(ids)} distinct: {len(set(ids))}")
-assert stats["windows_split"] >= 1, "a window over the ceiling must be split"
-# Halves share their seam, so a record landing on one is written twice. Landing
-# it twice is the safe direction, and `silver_audit_records` keeps the newest row
-# per record id; landing it zero times is the failure this test exists for.
 assert set(ids) == {str(r["id"]) for r in bulk}, "every record must be collected"
-assert len(ids) >= len(set(ids)), "duplicates at a seam are expected, gaps are not"
-assert stats["tombstoned"] == 1, "the delete buried in the overflow must still be found"
-for _start, _end, offset, limit in client.calls:
-    assert limit <= 1000 and offset < 1000, "never ask past the documented ceiling"
-print("   PASS - split until each half fit, nothing dropped\n")
+assert len(ids) == len(set(ids)) == 1501, "one window, paged: no duplication at all"
+assert stats["tombstoned"] == 1, "the delete past the first page must still be found"
+# Two full pages and the empty one that proves the window ended.
+assert len(client.calls) == 3, f"1501 records is three requests: {len(client.calls)}"
+assert [c[2] for c in client.calls] == [0, 1000, 1501], "offset advances by what arrived"
+print("   PASS - paged straight through, nothing dropped, nothing re-read\n")
 
 # --------------------------------------------------------------------------
 # 7. A page shorter than the limit is not the end of the window
 #
 # Jira is under no obligation to send 1000 rows just because we asked for 1000.
 # Paging until a page comes back *empty* survives that; stopping on a short page
-# does not, and the window is under the ceiling so no split would rescue it.
+# reports a fraction of the window as the whole of it. This is the reason the
+# extra request per window is worth paying for.
 # --------------------------------------------------------------------------
 
 spark = FakeSpark([("UTS-3", "10500")])
@@ -356,17 +356,15 @@ print(f"   api calls      : {len(client.calls)}")
 print(f"   records landed : {len(files['audit_records'])}")
 assert len(files["audit_records"]) == 251, "must page until the window is exhausted"
 assert stats["tombstoned"] == 1
-assert stats["windows_split"] == 0, "a window under the ceiling is never split"
 print("   PASS - paged past the server-side cap\n")
 
 # --------------------------------------------------------------------------
 # 7b. `total` is site-wide, so nothing may be decided on it
 #
-# The regression this exists for: `from`/`to` filter the records but not the
-# count, so `total` sits above the 1000 ceiling on any real site whatever window
-# is asked for. Splitting on it bisects every window down to MIN_WINDOW - ~2^17
-# requests for one day, an error logged at every leaf - while the window in front
-# of it holds five records.
+# `from`/`to` filter the records but not the count, so `total` sits above 1000 on
+# any real site whatever window is asked for. It is not a page count, not a
+# stopping condition, and not a signal that a window is too big - it is a
+# constant, and the sweep must not read it at all.
 # --------------------------------------------------------------------------
 
 spark = FakeSpark([("UTS-3", "10500")])
@@ -383,14 +381,51 @@ noisy.append(record(5999, NOW - timedelta(minutes=10), ISSUE_DELETE_TYPE, "UTS-3
 stats, files, client, state = run(noisy, spark)
 
 print("7b. total=1205 site-wide, 5 records inside the swept window")
-print(f"   api calls       : {len(client.calls)} (split {stats['windows_split']} time(s))")
+print(f"   api calls       : {len(client.calls)}")
 print(f"   records landed  : {len(files['audit_records'])}")
-assert stats["windows_split"] == 0, "a site-wide total must not trigger a single split"
-assert stats["windows_truncated"] == 0, "nothing was truncated - nothing to alert on"
-assert len(client.calls) <= 4, f"one window, one page, one empty page: {len(client.calls)}"
+assert len(client.calls) == 2, f"one window, one page, one empty page: {len(client.calls)}"
 assert len(files["audit_records"]) == 5, "the five records in the window, once each"
 assert stats["tombstoned"] == 1
-print("   PASS - the split decision reads records handed over, not `total`\n")
+print("   PASS - a site-wide total changes nothing about how the window is read\n")
+
+# --------------------------------------------------------------------------
+# 7c. An offset that stops advancing is not the end of the window
+#
+# The failure a record cap would actually look like, and the only one paging can
+# still hit: a page arrives full, and every record in it has already been seen.
+# Continuing would loop; stopping would report a fraction of the window as all of
+# it. Neither is acceptable, so it raises and the watermark stays put.
+# --------------------------------------------------------------------------
+
+
+class StuckClient(FakeClient):
+    """Serves the first page again for every offset past `clamp`."""
+
+    def __init__(self, records, clamp=1000):
+        super().__init__(records)
+        self.clamp = clamp
+
+    def get(self, path, *, params=None, **kw):
+        params = dict(params)
+        params["offset"] = min(params["offset"], self.clamp)
+        return super().get(path, params=params, **kw)
+
+
+stuck = StuckClient(bulk, clamp=0)
+state = FakeState(FakeSpark([("UTS-3", "10500")]), {"audit_records": NOW - timedelta(hours=2)})
+root = tempfile.mkdtemp()
+try:
+    with LandingWriter(root, "r1") as writer:
+        extract_audit(stuck, writer, state, cfg())
+except AuditPagingStalled as exc:
+    assert "stopped advancing" in str(exc), exc
+    print("7c. the site clamps offset and re-serves page one")
+    print(f"   api calls before it noticed : {len(stuck.calls)}")
+    assert len(stuck.calls) == 2, "noticed on the very next page, not after N of them"
+    assert state.advances == [], "a window that could not be finished must not check-point"
+else:
+    raise AssertionError("a stalled offset must not be reported as the end of the window")
+print("   PASS - detected on the record ids, not assumed from a number\n")
 
 # --------------------------------------------------------------------------
 # 8. Deletes outrank the issue rows landed earlier in the same run
@@ -540,6 +575,22 @@ stats, files, client, state = run(
 )
 assert stats["tombstoned"] == 2, stats
 print("    --max-deletes-per-run caps tombstones at", stats["tombstoned"])
+
+# --audit-from-days overrides the watermark rather than deleting it, which is how
+# a span is re-read on purpose: to reconcile the landed count against the
+# endpoint, or to pick up deletes deferred while bronze was unpublished.
+spark = FakeSpark([])
+stats, files, client, state = run(
+    [], spark,
+    conf=cfg(audit_from_days=3),
+    watermarks={"audit_records": NOW - timedelta(hours=2)},
+)
+assert client.calls[0][0] <= NOW - timedelta(days=3), (
+    f"the sweep must start 3 days back, not at the watermark: {client.calls[0][0]}"
+)
+assert stats["windows"] == 3, f"3 days at audit_chunk_days=1 is 3 windows: {stats}"
+assert state.advances[-1][1] <= NOW, "and it still check-points up to the run start"
+print("    --audit-from-days re-reads a span without touching the watermark")
 print("   PASS\n")
 
 # --------------------------------------------------------------------------
@@ -593,8 +644,14 @@ print("   PASS\n")
 
 settings_mod._secret = lambda scope, key: "not-a-real-token"
 ARGV = ["--site-url=https://acme.atlassian.net", "--secret-scope=s", "--catalog=main"]
-built = settings_mod.build_settings([*ARGV, "--audit-chunk-days=7", "--audit-initial-days=90"])
+built = settings_mod.build_settings(
+    [*ARGV, "--audit-chunk-days=7", "--audit-initial-days=90", "--audit-from-days=180"]
+)
 assert (built.audit_chunk_days, built.audit_initial_days) == (7, 90)
+assert built.audit_from_days == 180
+# Off unless asked for: a default that re-read a span every run would quietly
+# multiply the request count of every deployment that took the default.
+assert settings_mod.build_settings(ARGV).audit_from_days == 0
 # The CLI default must be the pipeline's default, or a hand-run extract looks for
 # a table the pipeline never created.
 assert settings_mod.build_settings(ARGV).issues_table == "main.bronze.bronze_issues"
@@ -627,9 +684,13 @@ for flag in ("--bronze-table-prefix=${var.bronze_table_prefix}",
 for setting in ("jira.bronze_table_prefix: ${var.bronze_table_prefix}",
                 "jira.bronze_table_suffix: ${var.bronze_table_suffix}"):
     assert setting in pipeline_yml, f"the pipeline must be configured with {setting}"
+assert "--audit-from-days=${var.audit_from_days}" in job_yml, (
+    "the re-read knob has to be reachable from the bundle, or forcing a re-read "
+    "means editing the wheel"
+)
 assert "raw_table_prefix" not in pipeline_yml, "the raw layer is gone"
 assert "jira-reconcile" not in job_yml, "the reconcile job is gone"
 assert "delete-confirm-runs" not in job_yml, "the quarantine is gone"
-print("12. --audit-chunk-days / --audit-initial-days reach Settings")
+print("12. the audit knobs reach Settings and the job passes them")
 print("    extract task and pipeline read the bronze naming knobs from one variable")
 print("   PASS")

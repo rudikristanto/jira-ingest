@@ -17,7 +17,7 @@ Quick index — details below.
 | 11 | Issue keys change on move | key everything on numeric `id` | all tables |
 | 12 | No delete feed for issues | read `ISSUE_DELETE` out of the audit log | `audit.py` |
 | 13 | **404 means "deleted" OR "no permission"** | never ask; the audit log says which | `audit.py` |
-| 23 | `/auditing/record` caps at 1000 and has no cursor | bounded windows, bisected on overflow | `audit._sweep` |
+| 23 | `/auditing/record` reports a site-wide `total`, and no cursor | page bounded windows until a page is empty | `audit._sweep` |
 | 24 | Audit records expire (1, 3 or 6 months) | an outage past retention loses those deletes | README §7 |
 | 25 | The audit log names the issue by *key* | resolve against `bronze_issues`, newest payload wins | `audit._issue_id` |
 | 14 | Truncated child collections in search results | top up when `total` exceeds returned | `_emit_comments` |
@@ -281,52 +281,64 @@ wrong without anything failing.
 per Atlassian's own example, seconds - told apart by magnitude, since guessing
 wrong dates every change to 1970), anything else goes through the ISO parse.
 
-## 23. The audit log will not page past 1000 records
+## 23. Nothing the audit log says about paging is true
 
-`GET /rest/api/3/auditing/record` takes `offset` and `limit` — and then refuses to
-hand over more than **1000 records** for one query. There is no `nextPageToken` to
-fall back on, so a window holding more than the ceiling has records in it that no
-amount of paging will reach; you must ask a narrower question instead.
-
-The only lever is the window. Every sweep is bounded by `from`/`to`, and a window
-that comes back **filled to the ceiling** is bisected and re-read as two halves,
-as many times as it takes. A window that comes back short was complete, and costs
-nothing.
+`GET /rest/api/3/auditing/record` takes `offset` and `limit` and returns a
+`total`. Only the first two mean anything.
 
 ### `total` counts the whole site, whatever `from`/`to` say
 
-The response carries a `total`, and it is the obvious thing to decide on. It is
-also wrong: the bounds filter the `records` correctly and are then **ignored by
-the count**, which always reports the size of the site's entire audit log
+The response's `total` is the obvious thing to decide on, and it is wrong: the
+bounds filter the `records` correctly and are then **ignored by the count**, which
+always reports the size of the site's entire audit log
 ([community report](https://community.atlassian.com/forums/Jira-questions/Filtering-the-Audit-Log-via-API/qaq-p/2359059)).
+Verified here: a bounded query holding 5 records reported the same `total` as an
+unbounded one holding 23,516.
 
-On any site older than a few weeks that number sits permanently above 1000, so
-`total > 1000` is not "this window is too big", it is a constant. A sweep that
-splits on it splits *every* window, and keeps splitting, because halving a window
-never moves a number that was never about the window — all the way down to the
-`MIN_WINDOW` floor. One day at that floor is ~2¹⁷ leaves and a few hundred
-thousand requests to collect a handful of records, with an alarming and untrue
-"records are unreachable through this endpoint" logged at every leaf.
+So `total` is a constant, not a measurement. It is not a page count, not a
+stopping condition, and not a signal that a window is too big. `_page` does not
+return it at all.
 
-So the split decision reads **how many records were actually handed over**, which
-is the only honest count available, and `_page` does not return `total` at all.
+### There is no 1000-record ceiling
 
-A quieter version of the same trap: asking for `limit=1000` does not oblige Jira
-to send 1000. A page shorter than the limit is not the end of the window either,
-so `_page_through` stops on an *empty* page — costing one extra request per
-window, and immune to a server-side cap below what we asked for.
+This document used to claim the endpoint would not serve past offset 1000, and
+`audit.py` bisected any window whose `total` exceeded it. Both halves were wrong,
+and the combination was expensive: since `total` is never about the window,
+*every* window bisected, all the way to a one-second floor — ~2¹⁷ leaves and a few
+hundred thousand requests for a single day, with an alarming and untrue "records
+are unreachable through this endpoint" logged at every leaf.
 
-The bisection halves share their seam, and both bounds are inclusive, so a record
-landing exactly on one is written twice; so is everything the ceiling page landed
-before the window was found to be over the ceiling. That is the safe direction:
+The premise was never true either. An unbounded offset walk against a live site
+returned **23,516 distinct records** across 24 pages, no clamping, no repeats.
+Nothing in Atlassian's Jira documentation states an offset cap; the widely-cited
+"1000 record limitation" KB is
+[Confluence's](https://support.atlassian.com/confluence/kb/how-to-fetch-audit-logs-via-rest-api-beyond-1000-record-limitation/),
+a different product, and the
+[Jira pagination thread](https://community.developer.atlassian.com/t/pagination-on-audit-record-rest-api-3-auditing-record/27241)
+warns only that records *age out* under you (§24), not that offset stops serving.
+
+A window is therefore just paged. No bisection, no ceiling, no minimum window.
+
+### The one honest stopping condition is an empty page
+
+Not `total`, which is a constant. Not a short page either: asking for
+`limit=1000` does not oblige Jira to send 1000, and a server-side cap below the
+limit is indistinguishable from the end of the window until you ask for the next
+page and get nothing back. That costs one extra request per window and is the
+only way to tell the two apart.
+
+What *can* still go wrong is an offset that stops advancing — a clamp, or a page
+served twice — which would either loop forever or report a fraction of a window as
+all of it. `_sweep` holds the record ids it has seen in the window and raises
+`AuditPagingStalled` on a page that adds none, the same shape as the
+repeated-cursor guard in `client.paginate_token`. Detected on the ids, not assumed
+from a number.
+
+Windows still overlap at their seams (both bounds inclusive), so a record landing
+exactly on one is written twice. That is the safe direction:
 `silver_audit_records` keeps the newest row per record id. Tombstones are the one
-thing de-duplicated in the extractor, because a re-read delete would otherwise be
-counted twice against `--max-deletes-per-run`.
-
-Sub-second bounds only mean anything if they are *sent*: `audit_timestamp` renders
-real milliseconds, because zeroing them would render both halves of a sub-second
-split as the same query and the recursion would keep splitting a request that had
-stopped changing.
+thing de-duplicated inside the extractor, because a re-read delete would otherwise
+be counted twice against `--max-deletes-per-run`.
 
 ## 24. Audit records expire
 

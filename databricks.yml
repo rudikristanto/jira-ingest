@@ -105,13 +105,23 @@ variables:
     default: "30"
   audit_chunk_days:
     description: >-
-      Size of one audit-log window. /auditing/record refuses to page past 1000
-      records and offers no cursor, so a window that comes back filled to that
-      cap is bisected until each half fits, re-reading what it already landed.
-      A smaller chunk means fewer splits on a busy site. Steady state is a
-      single window either way, so this only matters while catching up after an
+      Size of one check-pointed audit-log window. Granularity of resume and
+      nothing more - /auditing/record pages by offset, so a window costs one
+      request per 1000 records in it plus one, however wide it is. Steady state
+      is a single window, so this only matters while catching up after an
       outage.
     default: "1"
+  audit_from_days:
+    description: >-
+      Re-read the audit log from this many days back, ignoring the watermark.
+      0 is the steady state. Set it to reconcile what has landed against what
+      the endpoint will hand over, or to re-read a span whose deletes were
+      deferred because bronze had not been published yet - re-reading is free of
+      consequence, since records are keyed by id and silver_audit_records keeps
+      the newest row per key.
+      *** This branch ships it at 180 on purpose: it is the comparison run.
+      Set it back to 0 before merging, or every run re-reads six months. ***
+    default: "180"
   audit_initial_days:
     description: >-
       How far back the audit sweep reaches when it has no watermark. Only comes

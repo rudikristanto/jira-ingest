@@ -47,8 +47,13 @@ class Settings:
     requests_per_second: float = 8.0  # client-side throttle (well under burst caps)
     max_retries: int = 6
     max_deletes_per_run: int = 5000  # safety cap on tombstones emitted per run
-    audit_chunk_days: int = 1  # size of one audit window before bisection
+    audit_chunk_days: int = 1  # size of one check-pointed audit window
     audit_initial_days: int = 30  # how far back the audit sweep starts with no watermark
+    #: Force the audit sweep to start this many days back, watermark or not. 0 =
+    #: off, and off is the steady state. For re-reading a span on purpose - after
+    #: a spell where deletes were deferred, or to reconcile the landed record
+    #: count against the endpoint - without deleting the watermark to get it.
+    audit_from_days: int = 0
     full_refresh_reference: bool = True
     initial_load_from: str | None = None  # ISO date, e.g. "2020-01-01"; None = all history
 
@@ -138,10 +143,9 @@ def build_settings(argv: list[str] | None = None) -> Settings:
         "--audit-chunk-days",
         type=int,
         default=1,
-        help="Size of one audit-log window. The endpoint refuses to page past 1000 "
-        "records, so any window holding more is bisected until it fits; a smaller "
-        "chunk on a busy site means fewer of those splits. Steady state is one "
-        "window either way.",
+        help="Size of one check-pointed audit-log window. Granularity of resume, "
+        "nothing more: the endpoint pages by offset, so a window costs one request "
+        "per 1000 records in it plus one. Steady state is a single window.",
     )
     p.add_argument(
         "--audit-initial-days",
@@ -151,6 +155,15 @@ def build_settings(argv: list[str] | None = None) -> Settings:
         "matters after the state table is cleared - on a genuine first run bronze "
         "holds nothing an audit record could delete. Anything older than the "
         "site's audit retention (1, 3 or 6 months) comes back empty regardless.",
+    )
+    p.add_argument(
+        "--audit-from-days",
+        type=int,
+        default=0,
+        help="Re-read the audit log from this many days back, ignoring the "
+        "watermark. 0 (the default) uses the watermark normally. For reconciling "
+        "the landed records against the endpoint, or re-reading a span whose "
+        "deletes were deferred, without deleting the watermark to do it.",
     )
     args = p.parse_args(argv)
 
@@ -171,6 +184,7 @@ def build_settings(argv: list[str] | None = None) -> Settings:
         max_deletes_per_run=args.max_deletes_per_run,
         audit_chunk_days=args.audit_chunk_days,
         audit_initial_days=args.audit_initial_days,
+        audit_from_days=args.audit_from_days,
         bronze_table_prefix=args.bronze_table_prefix,
         bronze_table_suffix=args.bronze_table_suffix,
     )

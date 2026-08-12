@@ -175,7 +175,7 @@ tests/                               pure-Python, no Databricks or Jira needed
   test_child_projection.py           per-issue projections, timestamps, CDC source
   test_fieldmap.py                   mapping precedence, extract grammar, conf files
   test_table_naming.py               prefix/suffix across every pipeline module
-  test_audit.py                      the delete path: ceiling, key lookup, run order
+  test_audit.py                      the delete path: paging, key lookup, run order
 ```
 
 > **`pipelines/` is in the package but not in the wheel.** Those eight files are
@@ -406,8 +406,8 @@ work:
   backfill cannot starve them.
 - **The audit log.** `/auditing/record` takes ISO-8601 `from`/`to`, so it needs
   none of the JQL timezone or minute-resolution machinery. It is check-pointed per
-  window, and a window that comes back filled to the endpoint's 1000-record cap is
-  bisected. It runs *after* issues, which [§7](#7-how-deletes-work) explains.
+  window, and each window is paged by offset until a page comes back empty. It
+  runs *after* issues, which [§7](#7-how-deletes-work) explains.
 
 ### Backfill
 
@@ -490,13 +490,13 @@ the same closed-window, check-pointed shape the issue extractor uses, with its o
 watermark. **Every** record is landed, not just the issue ones — see
 `silver_audit_records` in [§5](#5-what-lands-in-bronze).
 
-**2. Split when the window is too big.** The endpoint caps at 1000 records per
-query and has no cursor, so a window that comes back *filled to the cap* is
-bisected and re-read as two halves until each fits. The response's `total` looks
-like the right thing to test and is not: it counts the whole site's audit log and
-ignores `from`/`to` entirely, so it never drops however small the window gets
-([§23](docs/jira-api-pitfalls.md)). The number of records actually handed over is
-the only honest signal, so that is what the split reads.
+**2. Page it to the end.** Offset paging, 1000 to a page, stopping on an **empty**
+page — the only honest signal the endpoint offers. Not the response's `total`,
+which counts the whole site's audit log and ignores `from`/`to` entirely, so it
+never drops however small the window gets; and not a short page, since asking for
+1000 does not oblige Jira to send 1000 ([§23](docs/jira-api-pitfalls.md)). An
+offset that stops advancing — a page holding only records already seen — raises
+rather than being read as the end of the window.
 
 **3. Resolve the key.** `objectItem.name` is the issue **key**, and every table
 here is keyed on the numeric **id** because keys move between projects. The

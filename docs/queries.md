@@ -287,7 +287,8 @@ log. The fields to watch:
 | `tombstoned` | deletes applied this run |
 | `unresolved` | `ISSUE_DELETE` records whose issue key is not in bronze — normally issues that were never ingested |
 | `ambiguous` | a key mapping to two issue ids; nothing was deleted for these |
-| `windows_split` | windows that exceeded the endpoint's 1000-record ceiling and were bisected |
+| `pages` | requests spent on records; one window is `records/1000 + 1` of them |
+| `deferred` | deletes left for a later run because the bronze issues table did not exist yet |
 
 `unresolved` climbing steadily while `tombstoned` stays at zero is the signature of
 a broken key lookup — check that the extract task is resolving the right `issues`

@@ -22,20 +22,27 @@ runs last (see `run_order` in `cli.extract`): issues, children and worklogs have
 already landed and check-pointed by then, so a token that loses admin costs you
 the delete signal and an alert, not the run's data.
 
-**It caps at 1000 records per query and has no cursor.** `offset`/`limit` exist,
-but a window holding more than 1000 records cannot be paged through, and the API
-will not hand the rest over. The fix is to make the window smaller: every sweep
-is bounded by `from`/`to`, and a window that fills the ceiling is bisected until
-each half fits.
+**It pages by offset, and nothing it reports about paging can be trusted.**
+`offset`/`limit` work - a bounded window pages to exhaustion the way any offset
+API does - but the `total` alongside them is the record count for the *whole
+site*, ignoring `from`/`to` entirely (docs/jira-api-pitfalls.md §23). So there is
+exactly one honest stopping condition, and it is an **empty page**. Not `total`,
+which is a constant. Not a short page either: asking for 1000 does not oblige
+Jira to send 1000, and a server-side cap below the limit is indistinguishable
+from the end of the window until you ask for the next page and get nothing.
 
-**Its `total` is a lie.** `from`/`to` filter the `records` correctly, but `total`
-comes back as the record count for the *whole site*, ignoring the bounds entirely
-(see docs/jira-api-pitfalls.md §23). On any real site that is permanently above
-the ceiling, so a sweep that decided to bisect on `total` would bisect every
-window all the way to `MIN_WINDOW` - tens of thousands of requests to collect a
-handful of records - and then log a scary, wrong "records are unreachable" at
-every leaf. The only trustworthy count is the number of records we were actually
-handed, so that is what the split decision reads.
+This code used to believe the endpoint would not serve past offset 1000, and
+bisected any window whose `total` exceeded it. Both halves of that were wrong -
+`total` is never about the window, so every window bisected to the one-second
+floor, tens of thousands of requests to collect a handful of records - and the
+premise was never true either: offset pages straight past 1000 on a live site.
+The bisection is gone; a window is now just paged.
+
+What remains is the failure that a cap *would* have looked like: a page that
+comes back full of records we have already seen, which is what a clamped offset
+does. That is detected on the record ids rather than assumed from a number, and
+it raises rather than truncating quietly - the same shape as the repeated-cursor
+guard in `client.paginate_token`.
 
 **Records expire.** Site audit log retention is configurable at 1, 3 or 6 months.
 A delete that happened outside the retained window is not in the log and no query
@@ -108,16 +115,9 @@ AUDIT_PATH = "/rest/api/3/auditing/record"
 #: the name of the raw table the pipeline builds from it.
 ENTITY = "audit_records"
 
-#: The API's own ceiling, in both roles it plays: the largest `limit` it honours,
-#: and the point past which `offset` stops being able to reach records at all.
+#: The largest `limit` the endpoint honours. Not a ceiling on the window: offset
+#: pages past it, so this only decides how many requests a window costs.
 PAGE_LIMIT = 1000
-MAX_RECORDS_PER_WINDOW = 1000
-
-#: A window is never bisected below this. Reaching it means the endpoint handed
-#: back a full 1000 records for a window one second wide, which takes a bulk
-#: operation to produce; the floor is also what stops the recursion if a site
-#: ever starts ignoring `from`/`to` outright.
-MIN_WINDOW = timedelta(seconds=1)
 
 #: `objectItem.typeName` for "somebody deleted this issue". Matched on the type
 #: name rather than on `summary` ("Deleted Jira issue") or `category` ("issue")
@@ -142,6 +142,18 @@ _BY_KEY_COLUMNS = (
 
 #: Newest row only, and only if it is a payload rather than a tombstone.
 _BY_KEY_FILTER = "_rn = 1 AND (_op IS NULL OR _op <> 'D') AND issue_id IS NOT NULL"
+
+
+class AuditPagingStalled(RuntimeError):
+    """A page came back holding nothing that had not already arrived.
+
+    Offset paging is only sound while the offset advances. A window that keeps
+    handing back records we have, forever, is a server-side clamp or a wrapped
+    cursor, and continuing would either loop or quietly stop short of the end of
+    the window. Neither may be reported as "that was the whole window", so this
+    fails the run: the audit watermark then stays where it is and the window is
+    re-read once somebody has looked.
+    """
 
 
 class BronzeIssuesUnreadable(RuntimeError):
@@ -178,11 +190,12 @@ def audit_timestamp(dt: datetime) -> str:
     are not truncated to minute resolution - two of the three timezone traps in
     docs/jira-api-pitfalls.md simply do not apply on this endpoint.
 
-    Milliseconds are carried through rather than zeroed. Bisection produces
-    sub-second bounds, and rendering them all as `.000` would collapse both
-    halves onto the same query: the recursion would keep splitting while the
-    request it sends stops changing. Anything finer than a millisecond is
-    floored away, which widens `to` downwards into an overlap rather than a gap.
+    Milliseconds are carried through rather than zeroed. Jira's own records are
+    stamped to the millisecond, so zeroing a bound moves it - by up to a second,
+    silently, in whichever direction the bound happens to be. Windows are day-
+    sized and minute-aligned today, so it never comes up; it is one line, and it
+    stops being true the moment anything hands this a finer bound. Anything below
+    a millisecond floors away, which widens `to` into an overlap, never a gap.
     """
     utc = dt.astimezone(UTC)
     return f"{utc:%Y-%m-%dT%H:%M:%S}.{utc.microsecond // 1000:03d}{utc:%z}"
@@ -212,8 +225,7 @@ class AuditExtractor:
         self._tombstoned: set[str] = set()
         self.stats: dict[str, int] = {
             "windows": 0,
-            "windows_split": 0,
-            "windows_truncated": 0,
+            "pages": 0,
             "records": 0,
             "issue_deletes": 0,
             "tombstoned": 0,
@@ -237,6 +249,19 @@ class AuditExtractor:
         # retention simply comes back empty.
         fallback = self.run_start - timedelta(days=self.cfg.audit_initial_days)
         start = window_start(wm, self.cfg.lookback, fallback)
+
+        if self.cfg.audit_from_days:
+            # An explicit re-read, ignoring the watermark rather than deleting it.
+            # Re-reading is free of consequence - records are keyed by id and
+            # `silver_audit_records` keeps the newest row per key - and the
+            # watermark still advances per window, so a run that is killed
+            # resumes rather than starting the whole span again.
+            start = self.run_start - timedelta(days=self.cfg.audit_from_days)
+            log.info(
+                "audit: --audit-from-days=%s overrides the watermark (%s) - "
+                "re-reading from %s",
+                self.cfg.audit_from_days, wm, start,
+            )
 
         windows = plan_windows(start, self.run_start, self.cfg.audit_chunk_days)
         if not windows:
@@ -294,64 +319,42 @@ class AuditExtractor:
     def _sweep(self, w_start: datetime, w_end: datetime) -> int:
         """Land every audit record in [w_start, w_end]. Returns how many.
 
-        Reads the window to the ceiling first and only then asks whether it was
-        big enough to be hiding anything, because the count of records handed
-        over is the one honest number here - `total` is site-wide (§23) and
-        deciding on it bisects every window down to `MIN_WINDOW` forever.
+        Offset paging, stopping on an **empty** page. Not on `total`, which
+        counts the whole site; and not on a short page, because asking for 1000
+        does not oblige Jira to send 1000 and a server-side cap below the limit
+        looks exactly like the end of the window until the next page comes back
+        with nothing in it. One extra request per window buys that distinction.
 
-        A window that came back short of the ceiling is complete by definition
-        and costs nothing extra. One that filled it is bisected and both halves
-        re-read, which re-lands the rows already collected; that duplication is
-        the same one the seams produce, and `silver_audit_records` keeps the
-        newest row per record id.
-
-        Each page is landed and its deletes applied before the next is requested,
-        so nothing here grows with the size of the window. A first run reaching
-        `audit_initial_days` back on a busy site is a lot of records; only one
-        page of them is ever held.
+        The record ids of the window are held while it is being read, which is
+        the one thing here that grows with the window: it is what tells a page
+        that advanced from a page that was served again, and there is no number
+        in the response that can be asked instead. Each page is landed and its
+        deletes applied before the next is requested, so the payloads themselves
+        are never accumulated.
         """
-        landed = self._page_through(w_start, w_end)
-        if landed < MAX_RECORDS_PER_WINDOW:
-            return landed
-
-        if (w_end - w_start) > MIN_WINDOW:
-            mid = w_start + (w_end - w_start) / 2
-            log.info(
-                "audit: %s records between %s and %s filled the %s ceiling - "
-                "splitting the window at %s",
-                landed, w_start, w_end, MAX_RECORDS_PER_WINDOW, mid,
-            )
-            self.stats["windows_split"] += 1
-            return landed + self._sweep(w_start, mid) + self._sweep(mid, w_end)
-
-        # A full ceiling page for a window this narrow. Either a bulk operation
-        # really did write >1000 audit records inside one second, or the site has
-        # stopped honouring `from`/`to`; both mean records exist that no query
-        # can reach, so this is an alert rather than a note.
-        self.stats["windows_truncated"] += 1
-        log.error(
-            "audit: %s records between %s and %s fill the %s ceiling and the "
-            "window (%s) cannot be halved again - any record past the ceiling "
-            "in it is unreachable through this endpoint",
-            landed, w_start, w_end, MAX_RECORDS_PER_WINDOW, w_end - w_start,
-        )
-        return landed
-
-    def _page_through(self, w_start: datetime, w_end: datetime) -> int:
-        """Land the window page by page, up to the ceiling. Returns how many.
-
-        Stops on an empty page rather than on a short one: asking for 1000 does
-        not oblige Jira to send 1000, and a server-side cap below what we
-        requested would otherwise look exactly like the end of the window.
-        """
+        seen: set[str] = set()
         offset = 0
-        while offset < MAX_RECORDS_PER_WINDOW:
+        while True:
             records = self._page(w_start, w_end, offset=offset)
             if not records:
-                break
+                return offset
+
+            ids = {str(record.get("id")) for record in records}
+            if ids <= seen:
+                raise AuditPagingStalled(
+                    f"offset {offset} in {w_start.isoformat()}..{w_end.isoformat()} "
+                    f"returned {len(records)} record(s), none of them new. The offset "
+                    f"has stopped advancing - a server-side clamp, or a page served "
+                    f"twice - so the rest of this window cannot be reached by paging "
+                    f"and must not be reported as the end of it. The watermark stays "
+                    f"where it is; narrow --audit-chunk-days so each window needs "
+                    f"fewer pages, and the next run re-reads this one."
+                )
+
+            seen |= ids
             self._land(records)
             offset += len(records)
-        return offset
+            self.stats["pages"] += 1
 
     def _land(self, records: list[dict[str, Any]]) -> None:
         for record in records:
@@ -519,6 +522,7 @@ __all__ = [
     "ENTITY",
     "ISSUE_DELETE_TYPE",
     "AuditExtractor",
+    "AuditPagingStalled",
     "BronzeIssuesUnreadable",
     "audit_timestamp",
     "extract_audit",

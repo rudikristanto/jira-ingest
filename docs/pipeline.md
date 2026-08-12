@@ -472,8 +472,8 @@ outside every window we will ever ask for.
 
 So there is no delete mechanism to build, and the only work left is
 de-duplication. The same record lands more than once by design: every run re-reads
-the `lookback` overlap, and a sweep that had to bisect a window shares the seam
-between the halves, so a record can arrive twice *within one run* as well as
+the `lookback` overlap, and consecutive windows share their seam because both
+bounds are inclusive, so a record can arrive twice *within one run* as well as
 across runs. `_seq` is constant per run and `_row_seq` breaks ties inside it, so
 newest-wins on the pair collapses both cases. The rows are identical either way —
 what would otherwise break is `COUNT(*)`.

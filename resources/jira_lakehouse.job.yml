@@ -56,6 +56,7 @@ resources:
               - --initial-load-from=${var.initial_load_from}
               - --audit-chunk-days=${var.audit_chunk_days}
               - --audit-initial-days=${var.audit_initial_days}
+              - --audit-from-days=${var.audit_from_days}
               - --max-deletes-per-run=5000
               # The audit sweep is the one part of this task that reads a table
               # the *pipeline* owns: it resolves the issue key in an ISSUE_DELETE
