@@ -58,8 +58,11 @@ WHERE  n.value:type::string = 'text'
 GROUP  BY comment_id, issue_id;
 ```
 
-That handles one nesting level. Bullet lists and tables nest deeper — worth a
-recursive UDF in silver rather than repeating this everywhere.
+That handles one nesting level. Bullet lists and tables nest deeper, so for a
+field you read often, map it as a canonical column with
+`extract: "adf_text($)"` instead — it walks the whole document, keeps the text in
+order, and picks up mentions and emoji as well.
+[extract-syntax.md §1.3](extract-syntax.md) has the details.
 
 **People have `display_name`, not `name`.** Jira's GDPR migration removed
 `name`/`username` from user objects, so `users`, `user_group` and

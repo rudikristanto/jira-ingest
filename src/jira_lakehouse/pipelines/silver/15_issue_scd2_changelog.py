@@ -17,10 +17,13 @@ What a version is here
 A new row whenever a **tracked** column changes, and only then. Columns outside
 the tracked set still move - they are replayed exactly the same way - but their
 new values do not open a row; they are carried into whichever version the next
-tracked change opens. `scd2.tracked_columns` in `conf/<env>.yml` is the setting,
-shared with `silver_issue_scd2` so that "which columns are worth a version" is
-stated once. Only its *resolution* differs: `*` there means every standardised
-column, here every column this table publishes.
+tracked change opens. `issue_scd2_changelog.tracked_columns` in `conf/<env>.yml`
+is the setting - this table's own block, independent of the one
+`silver_issue_scd2` reads, because this table publishes a smaller column set and
+a list that is right for one is not necessarily meaningful for the other. `*`
+here means every column *this* table publishes, minus `updated_at`. A name this
+table has no column for is dropped, with an error row saying so, and opens no
+version.
 
 Two consequences worth being blunt about, because both look like bugs:
 
@@ -462,8 +465,9 @@ def set_value_sql(column: str) -> str:
         "changelog rather than from the payloads we landed - so it sees transitions "
         "that happened between extractor runs, which "
         f"{silver_name(S.ISSUE_SCD2)} cannot. Which columns open a version is "
-        "`scd2.tracked_columns` in the environment's mapping file, shared with that "
-        "table; changes to untracked columns are carried into the next version rather "
+        f"`{S.ISSUE_SCD2_CHANGELOG}.tracked_columns` in the environment's mapping file - "
+        "this table's own block, independent of that table's; changes to untracked "
+        "columns are carried into the next version rather "
         "than opening one. Columns Jira keeps no history for - `payload`, the comment, "
         "watch, vote and subtask counts, the aggregate rollups and `project_name` - are "
         f"not published here; read {silver_name(S.ISSUE_SCD2)} for those."

@@ -29,22 +29,40 @@
 mapping_version: 1
 environment: dev
 
-# Which columns make a new row in the two history tables -- silver_issue_scd2
-# and silver_issue_scd2_changelog. One setting for both, because "which columns
-# are worth a version" is a statement about the business, not about how the
-# history was reconstructed; two lists kept in step by hand is how they drift.
+# Which columns make a new row in each history table. One block per table, named
+# for the table it configures: silver_issue_scd2 and silver_issue_scd2_changelog.
 #
-# "*" -- every standardised column, system and canonical -- is the default and
-# the answer that cannot silently lose history. Narrow it once you know what you
-# care about; a mapping error row appears if a name here is not a real silver
-# column.
+# Separate lists because the two tables publish different column sets. The SCD2
+# table carries every standardised column; the changelog table carries only what
+# Jira keeps a changelog for -- no payload, no comment/watch/vote counts, no
+# rollups -- so a list that is right for one is not necessarily meaningful for
+# the other.
 #
-# The two tables resolve it differently, and say so in silver_field_mapping_error
-# rather than leaving you to work it out. silver_issue_scd2_changelog can only
-# version on what Jira keeps a changelog for, so a name like comment_count is
-# honoured there by an `info` row explaining that it still versions the SCD2
-# table, and updated_at is refused outright -- it moves on every changelog entry.
-scd2:
+# "*" is the default and means "every column this table publishes". It is the
+# answer that cannot silently lose history; narrow it once you know what you care
+# about.
+#
+# A name that is not a column of the table it is written under is dropped, and
+# gets an `error` row in silver_field_mapping_error saying so. It opens no
+# version -- there is nothing there to change -- and the rest of the list still
+# works. Two cases that look like typos and are not:
+#
+#   * comment_count, vote_count, watch_count, project_name, payload and the
+#     aggregate_* rollups exist on silver_issue_scd2 only. Jira records no
+#     history for them, so the changelog table does not publish them at all.
+#   * updated_at is published by both, but cannot open a version on the
+#     changelog table: it is that row's own timestamp, so every entry moves it
+#     and every entry would be a version.
+#
+# Check it after every change:
+#
+#   SELECT * FROM main.bronze.silver_field_mapping_error
+#   WHERE check_name LIKE '%tracked%';
+
+issue_scd2:
+  tracked_columns: ["*"]
+
+issue_scd2_changelog:
   tracked_columns: ["*"]
 
 canonical_fields:
@@ -115,6 +133,105 @@ canonical_fields:
     sources:
       - projects: ["*"]
         field_id: customfield_11018
+
+  # -------------------------------------------------------------------------
+  # Worked examples, one per Jira value shape. The JSON above each rule is what
+  # the field looks like inside `payload:fields`; docs/extract-syntax.md has the
+  # full samples, what each expression compiles to, and -- the question these
+  # examples do not answer on their own -- what a NULL or an absent key does to
+  # each one.
+  # -------------------------------------------------------------------------
+
+  # 1. Single option: {"id": "10496", "self": "...", "value": "Pending"}
+  #    Two columns off one field id. Legal because they read different
+  #    sub-paths (rule 3): the id survives a rename in Jira, the value is what a
+  #    human recognises, and neither is a substitute for the other.
+  - name: approval_status_id
+    type: string
+    description: "Option id behind approval_status. Stable across renames -- group
+      and join on this, label with approval_status."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10678
+        extract: "$.id"
+
+  - name: approval_status
+    type: string
+    description: "Approval state as displayed, e.g. 'Pending'."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10678
+        extract: "$.value"
+
+  # 2. Multi-select: [{"id": "...", "value": "..."}, {"id": "...", ...}]
+  #    The same pair one level out. `$[*]` reads across the array, so the type
+  #    has to be array<...>; a scalar type here is an error, not a silent first
+  #    element.
+  - name: affected_system_ids
+    type: array<string>
+    description: "Option ids of every system this issue touches."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10129
+        extract: "$[*].id"
+
+  - name: affected_systems
+    type: array<string>
+    description: "The same systems by display value, in the order Jira sent them.
+      Do not pair the two arrays by position: an element missing the key is
+      dropped rather than left NULL, so the lengths can differ."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10129
+        extract: "$[*].value"
+
+  # 3. Rich text (Atlassian Document Format), the prose inside it:
+  #    {"content": {"type": "doc", "content": [{"text": "Test123", ...}]}}
+  #    `adf_text` walks the whole document and joins every text node, because a
+  #    path can only reach a fixed position: `$.content.content[0].text` returns
+  #    "Test123" here and the first fragment of the first paragraph in general --
+  #    one bolded word mid-sentence and the rest of the line is gone.
+  - name: acceptance_criteria
+    type: string
+    description: "Acceptance criteria as plain text. The ADF document itself is
+      still in payload:fields.customfield_11229 for anything needing the markup."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11229
+        extract: "adf_text($.content)"
+
+  # 4. Date: "2027-12-31". No extract, no time component invented.
+  - name: contract_end_date
+    type: date
+    sources:
+      - projects: ["*"]
+        field_id: customfield_15473
+
+  # 5. Instant: "2026-08-15T22:30:00.000+0300". Parsed *with* the offset.
+  - name: maintenance_window_at
+    type: timestamp
+    description: "Planned maintenance start, in UTC once parsed."
+    sources:
+      - projects: ["*"]
+        field_id: customfield_14567
+
+  # 6. Plain string: "NNAA".
+  #    Jira's own sample uses customfield_10234, which is `story_points` in
+  #    conf/uat.yml -- and tests/test_fieldmap.py refuses an id that appears in
+  #    two environment files, since that is what a copied-and-not-re-checked
+  #    conf file looks like. Use whatever the id is on the dev site.
+  - name: change_code
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10237
+
+  # 7. Number: 5. bigint for a count, double if it can be fractional.
+  - name: escalation_level
+    type: bigint
+    sources:
+      - projects: ["*"]
+        field_id: customfield_14557
 
   # NOTE: customfield_11016 holds a T-shirt size in OPS, not story points.
   # It is claimed here for OPS only, which stops it being coerced to double under

@@ -194,10 +194,11 @@ price of being able to reconstruct a whole issue as it stood on a given date,
 rather than only the columns somebody thought to standardise. Three levers, in
 order:
 
-1. **Narrow `scd2.tracked_columns`.** With the default `"*"` an aggregate rollup
-   like `aggregate_time_spent_seconds` ticking on a busy parent creates a version
-   nobody wanted. Naming the ten columns you actually reason about cuts the output
-   rows, though not the scan.
+1. **Narrow `issue_scd2.tracked_columns`.** With the default `"*"` an aggregate
+   rollup like `aggregate_time_spent_seconds` ticking on a busy parent creates a
+   version nobody wanted. Naming the ten columns you actually reason about cuts
+   the output rows, though not the scan. Each history table has its own block, so
+   this does not touch `silver_issue_scd2_changelog`.
 2. **Accept the SCD1 table alone.** If nobody asks point-in-time questions,
    deleting the `issue_scd2` flow from `10_issue_tables.py` removes the expensive
    half of the layer. The changelog-derived fact — `silver_issue_change` — keeps
@@ -214,8 +215,8 @@ window pass carrying about three expressions per published column over every
 transaction of every issue. Two of its frames are unbounded in both directions, so
 one issue's whole transaction history sits in memory at a time. The issue edited
 four hundred times is fine; if an update starts spilling, that is the first thing
-to look at. Narrowing `scd2.tracked_columns` helps here too — it cuts the output
-rows, though as above not the scan — and deleting
+to look at. Narrowing `issue_scd2_changelog.tracked_columns` helps here too — it
+cuts the output rows, though as above not the scan — and deleting
 `15_issue_scd2_changelog.py` removes the table outright. Nothing else in silver
 reads it.
 

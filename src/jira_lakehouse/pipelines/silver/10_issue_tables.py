@@ -183,8 +183,9 @@ dp.create_auto_cdc_flow(
     comment=(
         "One row per distinct tracked state per issue, with a validity interval, and "
         "the verbatim `payload` that produced that state. Which columns count as a "
-        "state change is `scd2.tracked_columns` in the environment's mapping file; "
-        "the default '*' tracks every standardised column, and never `payload`. "
+        f"state change is `{S.ISSUE_SCD2}.tracked_columns` in the environment's mapping "
+        "file - this table's own block; the default '*' tracks every standardised "
+        "column, and never `payload`. "
         "State history is at extraction granularity - use "
         f"{silver_name(S.ISSUE_CHANGE)} for exact transition times."
     ),

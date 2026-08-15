@@ -844,7 +844,7 @@ add the entity to `specs.INCREMENTAL_ENTITIES`, then add a `CHILDREN` entry in
 `silver/25_issue_children.py`. It inherits snapshot child deletes and cascade
 deletes automatically.
 
-**Get SCD2 history on issues** — it is already there twice, both with the same
+**Get SCD2 history on issues** — it is already there twice, each with its own
 configurable tracked-column set ([silver.md §4](silver.md)). `silver_issue_scd2`
 is built from `bronze_issues`, so history is reconstructed retroactively for
 everything already landed — a nice property of keeping bronze append-only — but

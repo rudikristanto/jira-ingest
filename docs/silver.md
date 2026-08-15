@@ -105,7 +105,9 @@ failure with no other symptom.
 mapping_version: 1
 environment: dev
 
-scd2:
+issue_scd2:                           # one block per history table
+  tracked_columns: ["*"]
+issue_scd2_changelog:
   tracked_columns: ["*"]
 
 canonical_fields:
@@ -159,15 +161,23 @@ and over historical payloads in the SCD2 build.
 
 ### 2.2 The `extract` grammar
 
-Five forms, and nothing else. An `extract` this does not recognise is a
-configuration error rather than something passed through to Spark to fail later.
+Which *part* of a field's value the column reads, since a Jira custom field is
+rarely a scalar. An `extract` the grammar does not recognise is a configuration
+error rather than something passed through to Spark to fail later.
 
 | `type` | `extract` | reads |
 |---|---|---|
-| scalar or temporal | *(omitted)* | the field's value |
-| scalar or temporal | `$.value`, `$.child.value` | one key of an object-valued field |
-| `array<T>` | *(omitted)* or `$[*]` | an array-valued field |
-| `array<T>` | `$[*].id` | one key from each array element |
+| scalar or temporal | *(omitted)*, `$` | the field's value |
+| scalar or temporal | `$.value`, `$.content.content[0].text` | one value at a path |
+| `array<T>` | *(omitted)*, `$`, `$[*]` | an array-valued field |
+| `array<T>` | `$[*].id`, `$.a.b[*].c` | one value per array element |
+| `string` | `adf_text($)`, `adf_text($.content)` | the prose in a rich-text field |
+
+A path is `$` followed by any number of `.key`, `[0]` and `[*]` segments. It
+selects one value, unless it crosses an array with `[*]` and then it selects one
+per element — which is the whole type rule: exactly one `[*]` needs `array<T>`,
+no `[*]` needs a scalar. Two would be an array of arrays, and the only Jira shape
+that wants that is a document, which `adf_text` flattens properly.
 
 Types: `string`, `bigint`, `int`, `double`, `boolean`, `date`, `timestamp`, and
 `array<>` of the first five.
@@ -178,41 +188,66 @@ date-only fields as `2026-07-30` and datetime fields as
 the offset on the second, which is wrong by the token owner's UTC offset and,
 because it is *consistently* wrong, looks fine.
 
-### 2.3 `scd2.tracked_columns`
+**[docs/extract-syntax.md](extract-syntax.md) is the full reference**: a worked
+example for each of the seven shapes a Jira custom field arrives in — option,
+multi-select, rich text, date, instant, string, number — the compiled SQL for
+each, and what a NULL, an absent key or a value of the wrong shape does to every
+one of them.
 
-Which columns make a new row in **both** history tables — `silver_issue_scd2`
-and `silver_issue_scd2_changelog`. One setting, because "which columns are worth
-a version" is a statement about the business rather than about how the history
-was reconstructed, and two lists kept in step by hand is how they drift.
+### 2.3 `tracked_columns`, per history table
 
-`["*"]` — the default — means every standardised column, system and canonical. An
-explicit list narrows it:
+Which columns make a new row. **One block per table, named for the table**, since
+the two publish different column sets:
 
 ```yaml
-scd2:
+issue_scd2:
+  tracked_columns: ["*"]
+
+issue_scd2_changelog:
   tracked_columns: [status_name, assignee_account_id, story_points, due_date, sprint_ids]
 ```
 
-Names are validated against the columns silver actually publishes, so a typo
-becomes a mapping-error row rather than a column that silently never triggers a
-version. Four behaviours worth knowing:
+`["*"]` — the default for either block, and what you get when a block is absent —
+means *every column that table publishes*. On `silver_issue_scd2` that is every
+standardised column, system and canonical; on `silver_issue_scd2_changelog` it is
+the smaller set Jira keeps a changelog for (§4), minus `updated_at`.
 
-- **`payload` cannot be tracked.** It holds every field Jira returned, including
-  rollups like `aggregatetimespent` that move whenever a nearby issue does, so
-  hashing it would make nearly every extraction a new version and turn the SCD2
-  table back into a copy of `bronze_issues`. Naming it produces an explicit error row
-  rather than silently doing nothing.
-- **A list where nothing resolves falls back to `*`.** Hashing an empty column
-  list would collapse every issue to one row and look like it was working.
-- **The two tables resolve the same list differently, and say so.** `*` means
-  every standardised column on the SCD2 table and every column the changelog
-  table *publishes* on that one — a smaller set (§4). A name the changelog table
-  cannot honour, such as `comment_count`, gets an `info` row
-  (`unreconstructible_tracked_column`) saying it still versions `silver_issue_scd2`.
-- **`updated_at` cannot open a version on the changelog table.** It is that row's
-  own timestamp, so every changelog entry moves it and tracking it would put a
-  version on all of them. Naming it produces `untrackable_changelog_column` —
-  `info`, not `error`, because it is a perfectly reasonable SCD2 tracked column.
+The two lists are independent: narrowing one leaves the other on `*`.
+
+> **This used to be one shared `scd2.tracked_columns`.** That key is no longer
+> read — a file still carrying it gets a `retired_setting` info row naming the
+> two blocks that replaced it, and both tables track everything until it is
+> split. The share was the problem: a name only one table could honour had to be
+> silently reinterpreted for the other, so a typo and a deliberate cross-table
+> name looked identical.
+
+**A name that is not a column of the table it is written under is dropped**, with
+an `error` row naming it. It opens no version — there is nothing there to change —
+and the rest of the list keeps working. Four cases, each with its own check name
+so the row says *why*:
+
+| Written under | Name | Check |
+|---|---|---|
+| either | a typo | `unknown_tracked_column` |
+| `issue_scd2` | `payload` | `untrackable_column` |
+| `issue_scd2_changelog` | `comment_count`, `vote_count`, `watch_count`, `project_name`, the `aggregate_*` rollups, `payload` | `unreconstructible_tracked_column` — Jira records no history, so that table does not publish them at all |
+| `issue_scd2_changelog` | `updated_at` | `untrackable_changelog_column` — published, but it is that row's own timestamp, so every entry would be a version |
+
+The last two are real columns of `silver_issue_scd2` and belong in *its* block;
+the error message says so.
+
+**`payload` can never be tracked** on either table. It holds every field Jira
+returned, including rollups like `aggregatetimespent` that move whenever a nearby
+issue does, so hashing it would make nearly every extraction a new version and
+turn the SCD2 table back into a copy of `bronze_issues`.
+
+**A list where nothing resolves falls back to `*`, at `error`.** That is the one
+place the layer deliberately does *more* than you asked: tracking nothing would
+collapse the table to one row per issue and read as a working table, and the
+versions missed meanwhile cannot be recovered once the payloads that produced
+them age out of bronze — while extra versions can always be narrowed later. The
+error row is the loud part; check for `empty_tracked_columns` and
+`empty_changelog_tracked_columns`.
 
 ### 2.4 What `payload` is for
 
@@ -290,13 +325,15 @@ Empty is the healthy state. Six checks, three severities:
 | `unknown_field_id` | error | **the headline check** — the id does not exist on this site, which is what a rule copied from another environment looks like |
 | `unknown_project` | error | a rule is scoped to a project Jira does not have, or the token cannot see |
 | `environment_mismatch` | error | the file says `prd`, the deployment says `uat` |
-| `unsupported_type`, `unsupported_extract`, `duplicate_canonical_name`, `unknown_tracked_column`, … | error | static problems in the file |
+| `unsupported_type`, `unsupported_extract`, `duplicate_canonical_name`, … | error | static problems in the file |
+| `unknown_tracked_column`, `unreconstructible_tracked_column`, `untrackable_changelog_column`, `untrackable_column` | error | a `tracked_columns` block names a column that table does not have; it is dropped and opens no version there (§2.3) |
+| `empty_tracked_columns`, `empty_changelog_tracked_columns` | error | nothing in a block resolved, so that table tracks every column instead (§2.3) |
 | `type_mismatch` | warning | declared `double`, Jira says `option` — the cast returns NULL rather than failing |
 | `field_never_populated` | warning | the id exists but no issue in that project ever had a value; usually a rule written against the wrong project |
 | `ambiguous_claim` | warning | two canonical names read the same sub-path of the same field |
 | `shadowed_by_project_rule` | info | rule 2 fired — records *why* a column is NULL in one project |
 | `unmapped_common_field` | info | a custom field with values in **every** project that nobody has standardised yet: the to-do list for the mapping |
-| `unreconstructible_tracked_column`, `untrackable_changelog_column` | info | a tracked column `silver_issue_scd2_changelog` cannot version on; it still versions `silver_issue_scd2` (§2.3) |
+| `retired_setting` | info | the file still carries the shared `scd2.tracked_columns`, which is no longer read (§2.3) |
 
 ```sql
 SELECT severity, check_name, canonical_name, project_key, field_id, message
@@ -662,7 +699,8 @@ beyond that. See [scaling.md](scaling.md). Neither is load-bearing for the rest 
 the layer — nothing in silver reads either one — so deleting `issue_scd2` from
 `10_issue_tables.py`, or the whole of `15_issue_scd2_changelog.py`, removes that
 cost outright and, per §7, removes the table from the schema on the next update.
-Narrowing `scd2.tracked_columns` is the cheaper first move, and it helps both.
+Narrowing `tracked_columns` is the cheaper first move, and each table's block can
+be narrowed on its own.
 
 ---
 
@@ -700,10 +738,23 @@ project has never used it.
    the landing tables — no Jira calls.
 4. Check `silver_field_mapping_error`.
 
-**The SCD2 table has one row per issue and nothing else**
+**A history table has one row per issue and nothing else**
 
-`scd2.tracked_columns` resolved to nothing, or to columns that never change.
-Check for `unknown_tracked_column` and `empty_tracked_columns` in the error table.
+That table's `tracked_columns` resolved to columns that never change — or, if the
+block names columns the table does not have, they were dropped and the fallback
+tracked everything, which is a different symptom. Either way the error table
+says which:
+
+```sql
+SELECT check_name, canonical_name, message
+FROM   main.bronze.silver_field_mapping_error
+WHERE  check_name LIKE '%tracked%';
+```
+
+`unknown_tracked_column`, `unreconstructible_tracked_column` and
+`untrackable_changelog_column` each name a column that was dropped from a block
+and now opens no version there; `empty_tracked_columns` means nothing in a block
+survived.
 
 **The SCD2 table has a version per extraction run**
 

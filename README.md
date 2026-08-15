@@ -163,6 +163,7 @@ src/jira_lakehouse/                  ← everything Python, one package
 docs/
   pipeline.md                        how the declarative pipeline works, in depth
   silver.md                          the mapping file, the three issue tables, the facts
+  extract-syntax.md                  conf/<env>.yml `extract`: every Jira value shape
   jira-api-pitfalls.md               rate limits, consistency, timezones, gotchas
   queries.md                         how to query VARIANT + monitoring SQL
   local-dev.md                       edit loop, adding a table, before-PR checks
@@ -351,8 +352,8 @@ Clearing just one is fine.
 Plus `jira_sync_state` — the extractor's watermark table. Owned by the extractor,
 not the pipeline, so a pipeline full refresh does not silently trigger a backfill.
 
-SCD2 history on issues comes in two flavours, both driven by the same
-configurable tracked-column set — see [docs/silver.md §4](docs/silver.md).
+SCD2 history on issues comes in two flavours, each with its own configurable
+tracked-column set — see [docs/silver.md §4](docs/silver.md).
 `silver_issue_scd2` is what we observed, at extraction granularity;
 `silver_issue_scd2_changelog` replays Jira's own changelog into the same shape,
 so a change that happened between two runs is a version there and is invisible on
@@ -633,6 +634,11 @@ optional for `silver_issue_current`: it is an AUTO CDC target, so a new column
 arrives NULL on every row already merged. The names must match across the three
 files, and the test enforces that: a canonical name in one and not another is a
 column that appears and disappears with the deploy target.
+
+Which `type` and `extract` the entry needs depends on the shape Jira sends —
+option, multi-select, rich text, date, instant, string, number.
+[docs/extract-syntax.md](docs/extract-syntax.md) has a worked example of each,
+and of what a NULL or a missing key does to it.
 
 **Audit the deletes**
 Every delete the pipeline applied has a record on both sides. Jira's:

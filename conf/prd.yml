@@ -18,9 +18,12 @@
 mapping_version: 1
 environment: prd
 
-# Drives both history tables -- silver_issue_scd2 and
-# silver_issue_scd2_changelog. See conf/dev.yml for how each resolves it.
-scd2:
+# One block per history table, each with its own list. See conf/dev.yml for what
+# each table can be tracked on and why the two differ.
+issue_scd2:
+  tracked_columns: ["*"]
+
+issue_scd2_changelog:
   tracked_columns: ["*"]
 
 canonical_fields:
@@ -80,6 +83,67 @@ canonical_fields:
     sources:
       - projects: ["*"]
         field_id: customfield_10558
+
+  # The shape examples. Same names and types as conf/dev.yml, production's own
+  # ids -- see the comments there, and docs/extract-syntax.md.
+  - name: approval_status_id
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10740
+        extract: "$.id"
+
+  - name: approval_status
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10740
+        extract: "$.value"
+
+  - name: affected_system_ids
+    type: array<string>
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10743
+        extract: "$[*].id"
+
+  - name: affected_systems
+    type: array<string>
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10743
+        extract: "$[*].value"
+
+  - name: acceptance_criteria
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10746
+        extract: "adf_text($.content)"
+
+  - name: contract_end_date
+    type: date
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10749
+
+  - name: maintenance_window_at
+    type: timestamp
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10752
+
+  - name: change_code
+    type: string
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10755
+
+  - name: escalation_level
+    type: bigint
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10758
 
   - name: tshirt_size
     type: string

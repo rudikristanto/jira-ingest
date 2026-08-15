@@ -20,6 +20,7 @@ import tempfile
 sys.path.insert(0, "src")
 
 from jira_lakehouse.silver.fieldmap import (
+    ADF_MAX_DEPTH,
     SEVERITY_ERROR,
     SEVERITY_INFO,
     SEVERITY_WARNING,
@@ -34,6 +35,8 @@ from jira_lakehouse.silver.schema import (
     CHANGELOG_IMMUTABLE_COLUMNS,
     CHANGELOG_OMITTED_COLUMNS,
     CHANGELOG_UNTRACKABLE_COLUMNS,
+    ISSUE_SCD2,
+    ISSUE_SCD2_CHANGELOG,
     PAYLOAD_COLUMN,
     SYSTEM_CHANGELOG_SOURCES,
     SYSTEM_COLUMN_NAMES,
@@ -229,6 +232,27 @@ canonical_fields:
   - name: scalar_over_array
     type: string
     sources: [{projects: ["*"], field_id: customfield_10, extract: "$[*].id"}]
+  - name: indexed
+    type: string
+    sources: [{projects: ["*"], field_id: customfield_11, extract: "$.content.content[0].text"}]
+  - name: nested_pluck
+    type: array<string>
+    sources: [{projects: ["*"], field_id: customfield_12, extract: "$.content.content[*].text"}]
+  - name: nested_array
+    type: array<string>
+    sources: [{projects: ["*"], field_id: customfield_13, extract: "$.value[*]"}]
+  - name: whole_value
+    type: string
+    sources: [{projects: ["*"], field_id: customfield_14, extract: "$"}]
+  - name: document
+    type: string
+    sources: [{projects: ["*"], field_id: customfield_15, extract: "adf_text($.content)"}]
+  - name: two_wildcards
+    type: array<string>
+    sources: [{projects: ["*"], field_id: customfield_16, extract: "$[*].content[*].text"}]
+  - name: document_typed_wrong
+    type: array<string>
+    sources: [{projects: ["*"], field_id: customfield_17, extract: "adf_text($)"}]
 """
         )
     )
@@ -247,6 +271,41 @@ assert g["plucked"] == (
 assert g["day"] == "try_to_date(try_variant_get(payload, '$.fields.customfield_6', 'string'))"
 assert "SSSZ" in g["instant"] and "coalesce(" in g["instant"]
 
+# A path is segments, not a fixed set of shapes: keys, `[0]` and one `[*]` in
+# any combination. An index keeps the read scalar, so it goes straight into the
+# VARIANT path Spark already understands.
+assert g["indexed"] == (
+    "try_variant_get(payload, '$.fields.customfield_11.content.content[0].text', 'string')"
+)
+# A `[*]` anywhere is the array boundary: everything left of it locates the
+# array, everything right of it is read from each element.
+assert g["nested_pluck"] == (
+    "filter(transform(try_variant_get(payload, '$.fields.customfield_12.content.content', "
+    "'array<variant>'), x -> try_variant_get(x, '$.text', 'string')), v -> v IS NOT NULL)"
+)
+# Nothing to the right of it: the array itself, at a nested path.
+assert g["nested_array"] == "try_variant_get(payload, '$.fields.customfield_13.value', 'array<string>')"
+# A bare `$` is "the whole value", the same as omitting `extract` entirely - and
+# is treated as the same claim when two canonical fields want one field id.
+assert g["whole_value"] == "try_variant_get(payload, '$.fields.customfield_14', 'string')"
+
+# ADF: every text node in document order, not the first fragment of the first
+# paragraph. Depth-bounded because SQL has no recursion.
+adf = g["document"]
+assert adf.startswith("nullif(concat_ws(' ', filter(transform(")
+assert adf.count("array_compact(array(") == ADF_MAX_DEPTH + 1, "the walk is not ADF_MAX_DEPTH deep"
+assert adf.count("flatten(transform(") == ADF_MAX_DEPTH, "a level descends without flattening"
+# `coalesce(..., array())` on every descent: `flatten` over an array holding one
+# NULL is NULL, so a childless node would otherwise erase its siblings' words.
+assert adf.count("coalesce(flatten(") == ADF_MAX_DEPTH
+assert "try_variant_get(payload, '$.fields.customfield_15.content')" in adf
+# A mention, an emoji and a status lozenge are words too, and they live in
+# `attrs.text` rather than `text`.
+assert adf.count("'$.attrs.text', 'string'") == ADF_MAX_DEPTH + 1
+# Trimmed and emptied before the join - ADF has no significant whitespace
+# between nodes - and an empty document is NULL, like every other unset field.
+assert "w -> trim(w)), w -> w <> ''" in adf and adf.endswith("), '')")
+
 # Bad configuration degrades to a typed NULL column and a reported error, never
 # to a missing column - a query written against silver keeps parsing.
 assert g["bad_type"] == "CAST(NULL AS STRING)"
@@ -254,7 +313,84 @@ assert problems(grammar, "unsupported_type")[0].severity == SEVERITY_ERROR
 assert g["bad_extract"] == "CAST(NULL AS STRING)"
 assert problems(grammar, "unsupported_extract")[0].severity == SEVERITY_ERROR
 assert problems(grammar, "extract_returns_array")[0].canonical_name == "scalar_over_array"
-print("extract grammar: 7 supported forms, 3 rejections, all still publishing a column")
+# Two `[*]` would flatten an array of arrays into one column. The only Jira
+# shape that wants that is a document, and adf_text does it to any depth.
+two = problems(grammar, "multiple_array_wildcards")
+assert two and two[0].canonical_name == "two_wildcards" and "adf_text" in two[0].message
+assert g["two_wildcards"] == "CAST(NULL AS ARRAY<STRING>)"
+# Flattening a document yields prose, so the column has to be a string.
+assert problems(grammar, "adf_text_needs_string")[0].canonical_name == "document_typed_wrong"
+assert g["document_typed_wrong"] == "CAST(NULL AS ARRAY<STRING>)"
+print("extract grammar: paths, plucks, indices, adf_text, 5 rejections, all still a column")
+
+
+# ===========================================================================
+# The seven Jira value shapes, end to end
+# ===========================================================================
+#
+# One canonical field per shape a Jira custom field actually arrives in, taken
+# from the worked examples in conf/dev.yml. This is the test that fails if the
+# grammar stops covering one of them; docs/extract-syntax.md is the prose.
+
+shapes = dict(CONFIGS["dev"].canonical_columns)
+by_name = {f.name: f for f in MAPS["dev"].fields}
+
+# 1. Single option object -> id and value as two columns off one field id.
+assert shapes["approval_status_id"] == (
+    "try_variant_get(payload, '$.fields.customfield_10678.id', 'string')"
+)
+assert shapes["approval_status"] == (
+    "try_variant_get(payload, '$.fields.customfield_10678.value', 'string')"
+)
+assert not dev.resolution.shadowed.get("approval_status"), "complementary reads clashed"
+
+# 2. Array of option objects -> the same pair, one level out.
+assert "'$.id', 'string')), v -> v IS NOT NULL)" in shapes["affected_system_ids"]
+assert "'$.value', 'string')), v -> v IS NOT NULL)" in shapes["affected_systems"]
+assert "'$.fields.customfield_10129', 'array<variant>'" in shapes["affected_system_ids"]
+
+# 3. ADF -> the prose inside it.
+assert shapes["acceptance_criteria"].startswith("nullif(concat_ws(' ',")
+
+# 4/5. A date stays a date; an instant keeps Jira's offset rather than dropping it.
+assert shapes["contract_end_date"] == (
+    "try_to_date(try_variant_get(payload, '$.fields.customfield_15473', 'string'))"
+)
+assert shapes["maintenance_window_at"].startswith("coalesce(try_to_timestamp(")
+assert "SSSZ" in shapes["maintenance_window_at"]
+
+# 6/7. The two that need no extract at all.
+assert shapes["change_code"] == "try_variant_get(payload, '$.fields.customfield_10237', 'string')"
+assert shapes["escalation_level"] == (
+    "try_variant_get(payload, '$.fields.customfield_14557', 'bigint')"
+)
+
+# Every one of them is a `try_`, which is the null story: an absent key, a JSON
+# null and a value of the wrong shape all land as NULL in the column rather than
+# failing the update. Nothing in the expression can raise.
+for name in (
+    "approval_status_id", "approval_status", "affected_system_ids", "affected_systems",
+    "acceptance_criteria", "contract_end_date", "maintenance_window_at", "change_code",
+    "escalation_level",
+):
+    assert "try_variant_get" in shapes[name] or "try_to_" in shapes[name], name
+    assert "CAST(NULL" not in shapes[name], f"{name} did not resolve"
+
+# And the changelog replay reads the right half of each item: an `.id` extract
+# wants Jira's machine value, everything else the display string.
+side = {s.column: s.side for s in dev.changelog_site_sources}
+assert side["approval_status_id"] == "id" and side["approval_status"] == "text"
+assert side["affected_system_ids"] == "id" and side["affected_systems"] == "text"
+assert side["acceptance_criteria"] == "text"
+# A multi-value custom field is logged as one comma-separated string, so it is a
+# scalar lookup with a splitting finish, not the add/remove fold.
+mode = {s.column: s.mode for s in dev.changelog_site_sources}
+assert mode["affected_system_ids"] == "scalar"
+typed = {s.column: s.typed_sql("x") for s in dev.changelog_site_sources}
+assert "split(x, ',')" in typed["affected_systems"]
+assert typed["contract_end_date"] == "try_to_date(x)"
+assert typed["escalation_level"] == "try_cast(x AS BIGINT)"
+print("seven Jira value shapes: every one resolves, and replays from the changelog")
 
 
 # ===========================================================================
@@ -277,12 +413,12 @@ print("referenced field ids cover every site-wide and project-scoped claim")
 
 
 # ===========================================================================
-# scd2.tracked_columns
+# issue_scd2.tracked_columns
 # ===========================================================================
 
 # The default tracks every standardised column, and deliberately not the verbatim
 # payload, which moves whenever any field on the issue does.
-assert dev.field_map.tracks_everything
+assert dev.field_map.tracks_everything(ISSUE_SCD2)
 assert set(dev.tracked_columns) == set(SYSTEM_COLUMN_NAMES) | set(dev.canonical_names)
 assert PAYLOAD_COLUMN not in dev.tracked_columns
 
@@ -291,7 +427,7 @@ narrow = build_config(
         write(
             """
 mapping_version: 1
-scd2:
+issue_scd2:
   tracked_columns: [status_name, story_points, payload, not_a_column]
 canonical_fields:
   - name: story_points
@@ -302,19 +438,27 @@ canonical_fields:
     )
 )
 assert narrow.tracked_columns == ("status_name", "story_points")
-assert problems(narrow, "unknown_tracked_column")[0].canonical_name == "not_a_column"
+# A name this table has no column for is dropped and reported: it cannot open a
+# version, so leaving it in the list would only misdescribe what the table does.
+unknown = problems(narrow, "unknown_tracked_column")
+assert unknown[0].canonical_name == "not_a_column" and unknown[0].severity == SEVERITY_ERROR
+assert ISSUE_SCD2 in unknown[0].message, "the message does not say which table"
 # `payload` gets its own message: it is a real column, just not a trackable one.
 untrackable = problems(narrow, "untrackable_column")
 assert untrackable and "every field Jira returned" in untrackable[0].message
+# The rest of the list still works - one bad name does not invalidate the block.
+assert "CAST(status_name AS STRING)" in narrow.state_hash_sql
 
-# A tracked list where nothing resolves falls back to everything. Hashing an
-# empty column list would collapse every issue to one SCD2 row and look correct.
+# A tracked list where nothing resolves falls back to everything, and says so at
+# `error`. Hashing an empty column list would collapse every issue to one SCD2
+# row and look correct; the versions lost meanwhile are not recoverable once the
+# payloads that produced them age out of bronze, and extra versions are.
 empty = build_config(
     load_field_map(
         write(
             """
 mapping_version: 1
-scd2:
+issue_scd2:
   tracked_columns: [nonsense]
 canonical_fields:
   - name: alpha
@@ -325,7 +469,51 @@ canonical_fields:
     )
 )
 assert set(empty.tracked_columns) == set(SYSTEM_COLUMN_NAMES) | {"alpha"}
-assert problems(empty, "empty_tracked_columns")[0].severity == SEVERITY_WARNING
+assert problems(empty, "empty_tracked_columns")[0].severity == SEVERITY_ERROR
+
+# The two blocks are independent: narrowing one leaves the other on its default.
+one_sided = build_config(
+    load_field_map(
+        write(
+            """
+mapping_version: 1
+issue_scd2:
+  tracked_columns: [status_name]
+canonical_fields:
+  - name: alpha
+    type: string
+    sources: [{projects: ["*"], field_id: customfield_1}]
+"""
+        )
+    )
+)
+assert one_sided.tracked_columns == ("status_name",)
+assert one_sided.field_map.tracks_everything(ISSUE_SCD2_CHANGELOG)
+assert set(one_sided.changelog_tracked_columns) == set(one_sided.changelog_trackable_columns)
+assert not [p for p in one_sided.problems if p.severity == SEVERITY_ERROR]
+
+# And the retired shared setting is not read. It is named rather than lumped in
+# with unknown_setting, because it is a *working* list in every file written
+# before the split and ignoring it silently reverts both tables to '*'.
+legacy = build_config(
+    load_field_map(
+        write(
+            """
+mapping_version: 1
+scd2:
+  tracked_columns: [status_name]
+canonical_fields:
+  - name: alpha
+    type: string
+    sources: [{projects: ["*"], field_id: customfield_1}]
+"""
+        )
+    )
+)
+retired = problems(legacy, "retired_setting")
+assert retired and retired[0].severity == SEVERITY_INFO
+assert ISSUE_SCD2 in retired[0].message and ISSUE_SCD2_CHANGELOG in retired[0].message
+assert set(legacy.tracked_columns) == set(SYSTEM_COLUMN_NAMES) | {"alpha"}
 
 # The hash is what decides "a distinct state". Arrays are sorted first, so Jira
 # handing the same sprint list back in a different order is not a new version.
@@ -430,10 +618,10 @@ fallback = changelog_field_id_sql("field_id", "field_name")
 assert fallback.startswith("coalesce(field_id, CASE lower(trim(field_name))")
 assert "WHEN 'key' THEN 'Key'" in fallback
 
-# One setting, two tables. `*` resolves to every column *this* table publishes -
-# minus `updated_at`, which moves on every single changelog entry and would put a
+# Its own block, and `*` there means every column *this* table publishes - minus
+# `updated_at`, which moves on every single changelog entry and would put a
 # version on all of them.
-assert dev.field_map.tracks_everything
+assert dev.field_map.tracks_everything(ISSUE_SCD2_CHANGELOG)
 assert set(dev.changelog_tracked_columns) == set(published) - set(
     CHANGELOG_UNTRACKABLE_COLUMNS
 )
@@ -454,7 +642,7 @@ derived_only = build_config(
         write(
             """
 mapping_version: 1
-scd2:
+issue_scd2_changelog:
   tracked_columns: [status_category_key]
 canonical_fields:
   - name: alpha
@@ -470,17 +658,20 @@ assert "CAST(status_category_key AS STRING)" in derived_only.changelog_state_has
 assert not problems(derived_only, "unreconstructible_tracked_column"), (
     "a derived column is reconstructible - it follows the id it is derived from"
 )
+# The SCD2 block was not written, so that table keeps the default.
+assert derived_only.field_map.tracks_everything(ISSUE_SCD2)
 
-# An explicit list is shared with the SCD2 table, so it will name columns this
-# one cannot honour. That is reported, not treated as an error - it is a
-# perfectly good SCD2 tracked column.
-shared = build_config(
+# A column this table does not publish is a mistake *in this block* now that the
+# lists are separate, so it is an error rather than the info row it used to get
+# under the shared setting - and it opens no version here, which is the point.
+# The three ways to get it wrong each say something different.
+wrong = build_config(
     load_field_map(
         write(
             """
 mapping_version: 1
-scd2:
-  tracked_columns: [status_name, comment_count, updated_at, story_points]
+issue_scd2_changelog:
+  tracked_columns: [status_name, comment_count, updated_at, not_a_column, story_points]
 canonical_fields:
   - name: story_points
     type: double
@@ -489,14 +680,22 @@ canonical_fields:
         )
     )
 )
-assert shared.tracked_columns == ("status_name", "comment_count", "updated_at", "story_points")
-assert shared.changelog_tracked_columns == ("status_name", "story_points")
-no_history = problems(shared, "unreconstructible_tracked_column")
+assert wrong.changelog_tracked_columns == ("status_name", "story_points")
+# Published by silver_issue_scd2, but Jira keeps no history for it.
+no_history = problems(wrong, "unreconstructible_tracked_column")
 assert no_history and no_history[0].canonical_name == "comment_count"
-assert no_history[0].severity == SEVERITY_INFO, "a valid SCD2 column is not an error here"
-untrackable = problems(shared, "untrackable_changelog_column")
+assert no_history[0].severity == SEVERITY_ERROR
+assert ISSUE_SCD2 in no_history[0].message, "the message does not name where it does work"
+# Published here, but it is this row's own timestamp.
+untrackable = problems(wrong, "untrackable_changelog_column")
 assert untrackable and untrackable[0].canonical_name == "updated_at"
-assert untrackable[0].severity == SEVERITY_INFO
+assert untrackable[0].severity == SEVERITY_ERROR
+# Not a column of anything - an ordinary typo.
+unknown = problems(wrong, "unknown_tracked_column")
+assert unknown and unknown[0].canonical_name == "not_a_column"
+assert unknown[0].severity == SEVERITY_ERROR
+# None of the three reached the other table's list, which was never written.
+assert set(wrong.tracked_columns) == set(SYSTEM_COLUMN_NAMES) | {"story_points"}
 
 # And a list where nothing survives the narrowing falls back to everything, for
 # the same reason the SCD2 one does: a history keyed on nothing collapses every
@@ -506,7 +705,7 @@ nothing_left = build_config(
         write(
             """
 mapping_version: 1
-scd2:
+issue_scd2_changelog:
   tracked_columns: [comment_count, vote_count]
 canonical_fields:
   - name: alpha
@@ -519,7 +718,7 @@ canonical_fields:
 assert set(nothing_left.changelog_tracked_columns) == set(
     nothing_left.changelog_trackable_columns
 )
-assert problems(nothing_left, "empty_changelog_tracked_columns")[0].severity == SEVERITY_WARNING
+assert problems(nothing_left, "empty_changelog_tracked_columns")[0].severity == SEVERITY_ERROR
 print(
     "changelog table:", len(published), "columns published,",
     len(dev.changelog_recovered_columns), "replayed,",

@@ -150,7 +150,7 @@ balanced, `cluster_by` on a column that is actually selected, the changelog's
 worklog CDC source still carrying its key, `_op` and both sequence columns.
 
 `test_fieldmap.py` covers the custom field mapping without Spark: the three
-precedence rules, the whole `extract` grammar, `scd2.tracked_columns` validation,
+precedence rules, the whole `extract` grammar, `tracked_columns` validation,
 and the invariant the design rests on — that `dev.yml`, `uat.yml` and `prd.yml`
 declare the *same canonical names with the same types and different field ids*.
 A canonical name in one file and not another is a silver column that appears and

@@ -61,8 +61,9 @@ from ..specs import FULL_REFRESH_ENTITIES
 from .fieldmap import (
     JIRA_TS,
     SCALAR_TYPES,
+    SCD2_CHANGELOG_TABLE,
+    SCD2_TABLE,
     SEVERITY_ERROR,
-    SEVERITY_INFO,
     SEVERITY_WARNING,
     CanonicalField,
     FieldMap,
@@ -80,10 +81,13 @@ from .fieldmap import (
 # Dataset names
 # ---------------------------------------------------------------------------
 
-#: The issue tables, in the three flavours the layer exists to provide.
+#: The issue tables, in the three flavours the layer exists to provide. The two
+#: history tables take their names from `fieldmap`, which is also where the
+#: mapping file's per-table `tracked_columns` blocks are keyed by them - one
+#: definition, so the block name in `conf/<env>.yml` is always the table name.
 ISSUE_CURRENT = "issue_current"
-ISSUE_SCD2 = "issue_scd2"
-ISSUE_SCD2_CHANGELOG = "issue_scd2_changelog"
+ISSUE_SCD2 = SCD2_TABLE
+ISSUE_SCD2_CHANGELOG = SCD2_CHANGELOG_TABLE
 
 #: The facts around the issue spine, at transaction grain. Each is a *reshaping*
 #: of one bronze table - the changelog, the links, the worklogs - into the grain
@@ -760,9 +764,9 @@ def build_config(field_map: FieldMap) -> SilverConfig:
     )
     tracked, problems = _resolve_tracked(field_map, tuple(name for name, _ in canonical))
 
-    # Two passes, because the changelog table's tracked list is the SCD2 one
-    # narrowed to what a changelog can actually reconstruct - and that narrowing
-    # needs a config to ask. Build one with the answer unset, then fill it in.
+    # Two passes, because validating the changelog table's tracked list needs to
+    # know which columns that table publishes, and that is a property of the
+    # config. Build one with the answer unset, then fill it in.
     draft = SilverConfig(
         field_map=field_map,
         resolution=resolution,
@@ -771,7 +775,7 @@ def build_config(field_map: FieldMap) -> SilverConfig:
         changelog_tracked_columns=(),
         problems=(),
     )
-    changelog_tracked, changelog_problems = _resolve_changelog_tracked(field_map, draft, tracked)
+    changelog_tracked, changelog_problems = _resolve_changelog_tracked(field_map, draft)
     return SilverConfig(
         field_map=field_map,
         resolution=resolution,
@@ -785,7 +789,7 @@ def build_config(field_map: FieldMap) -> SilverConfig:
 def _resolve_tracked(
     field_map: FieldMap, canonical_names: tuple[str, ...]
 ) -> tuple[tuple[str, ...], list[MappingProblem]]:
-    """Turn `scd2.tracked_columns` into a concrete, validated column list.
+    """Turn `issue_scd2.tracked_columns` into a concrete, validated column list.
 
     `*` means every standardised column - system and canonical - and deliberately
     *not* `payload`. It holds every field Jira returned, including the rollups
@@ -795,21 +799,21 @@ def _resolve_tracked(
     rather than silently doing nothing.
     """
     available = SYSTEM_COLUMN_NAMES + canonical_names
-    if field_map.tracks_everything:
+    if field_map.tracks_everything(ISSUE_SCD2):
         return available, []
 
     problems: list[MappingProblem] = []
     kept: list[str] = []
-    for column in field_map.tracked_columns:
+    for column in field_map.tracked_for(ISSUE_SCD2):
         if column == PAYLOAD_COLUMN:
             problems.append(
                 MappingProblem(
                     SEVERITY_ERROR,
                     "untrackable_column",
-                    f"`scd2.tracked_columns` names {column!r}, which cannot be tracked: "
-                    "it holds every field Jira returned, including rollups that move "
-                    "whenever a nearby issue does, so every extraction would produce a "
-                    "new version. Track the standardised column you care about instead, "
+                    f"`{ISSUE_SCD2}.tracked_columns` names {column!r}, which cannot be "
+                    "tracked: it holds every field Jira returned, including rollups that "
+                    "move whenever a nearby issue does, so every extraction would produce "
+                    "a new version. Track the standardised column you care about instead, "
                     "or map the custom field to a canonical name.",
                 )
             )
@@ -819,9 +823,9 @@ def _resolve_tracked(
                 MappingProblem(
                     SEVERITY_ERROR,
                     "unknown_tracked_column",
-                    f"`scd2.tracked_columns` names {column!r}, which is not a silver "
-                    "issue column. It is ignored, so changes to it will not create a "
-                    "new version. Canonical names available here: "
+                    f"`{ISSUE_SCD2}.tracked_columns` names {column!r}, which is not a "
+                    f"column of {ISSUE_SCD2}. It is dropped, so changes to it open no "
+                    "version there. Canonical names available here: "
                     + (", ".join(canonical_names) or "(none)"),
                     canonical_name=column,
                 )
@@ -832,11 +836,14 @@ def _resolve_tracked(
     if not kept:
         problems.append(
             MappingProblem(
-                SEVERITY_WARNING,
+                SEVERITY_ERROR,
                 "empty_tracked_columns",
-                "no column in `scd2.tracked_columns` resolved, so every column is "
-                "tracked instead. A history keyed on nothing would collapse every "
-                "issue to one row and look like the SCD2 table was working.",
+                f"no column in `{ISSUE_SCD2}.tracked_columns` is a column of "
+                f"{ISSUE_SCD2}, so every column is tracked instead. A history keyed on "
+                "nothing would collapse every issue to one row and look like the table "
+                "was working, and the versions you would lose meanwhile are not "
+                "recoverable once the payloads that produced them age out of bronze. "
+                "Fix the list.",
             )
         )
         return available, problems
@@ -845,55 +852,72 @@ def _resolve_tracked(
 
 
 def _resolve_changelog_tracked(
-    field_map: FieldMap, config: SilverConfig, scd2_tracked: tuple[str, ...]
+    field_map: FieldMap, config: SilverConfig
 ) -> tuple[tuple[str, ...], list[MappingProblem]]:
-    """`scd2.tracked_columns` again, narrowed to what a changelog can replay.
+    """The same, for `issue_scd2_changelog.tracked_columns`.
 
-    One setting drives both history tables, because "which columns are worth a
-    version" is a statement about the business rather than about how the history
-    was reconstructed - keeping two lists in step by hand is how they drift.
-    What the two tables cannot share is the *resolution*: `*` on the SCD2 table
-    means every standardised column, and here it can only mean every column this
-    table publishes.
+    Its own block rather than a share of the SCD2 one, because this table
+    publishes a *smaller* column set - only what Jira keeps a changelog for -
+    and the difference is not a detail somebody writing the file should have to
+    hold in their head. `*` therefore means every column **this** table
+    publishes, not every standardised column.
 
-    Anything named that this table cannot honour is reported at `info`, not
-    `error`. It is a perfectly good SCD2 tracked column; the row exists so that
-    "why did `comment_count` never open a version here" has an answer other than
-    reading this function.
+    Which is also why a name it cannot honour is an `error` here. Under the
+    shared setting `comment_count` was a reasonable thing to write and an `info`
+    row explaining that it still versioned the other table; written in this
+    table's own block it is simply wrong, so it is dropped, reported, and opens
+    no version - the rest of the list still works.
     """
     trackable = config.changelog_trackable_columns
-    if field_map.tracks_everything:
+    if field_map.tracks_everything(ISSUE_SCD2_CHANGELOG):
         return trackable, []
 
     allowed = set(trackable)
     published = set(config.changelog_columns)
+    standardised = set(config.standard_columns)
     problems: list[MappingProblem] = []
     kept: list[str] = []
-    for column in scd2_tracked:
+    for column in field_map.tracked_for(ISSUE_SCD2_CHANGELOG):
         if column in allowed:
             kept.append(column)
             continue
         if column in published:
             problems.append(
                 MappingProblem(
-                    SEVERITY_INFO,
+                    SEVERITY_ERROR,
                     "untrackable_changelog_column",
-                    f"`scd2.tracked_columns` names {column!r}, which "
-                    f"{ISSUE_SCD2_CHANGELOG} publishes but cannot version on: it moves "
-                    "on every changelog entry, so a version per change would make the "
-                    f"tracked list meaningless. It still versions {ISSUE_SCD2}.",
+                    f"`{ISSUE_SCD2_CHANGELOG}.tracked_columns` names {column!r}, which "
+                    "that table publishes but cannot version on: it moves on every "
+                    "changelog entry, so a version per change would make the tracked "
+                    f"list meaningless. It is dropped. Name it under `{ISSUE_SCD2}` "
+                    "instead if that is where you wanted it.",
+                    canonical_name=column,
+                )
+            )
+            continue
+        if column in standardised or column == PAYLOAD_COLUMN:
+            problems.append(
+                MappingProblem(
+                    SEVERITY_ERROR,
+                    "unreconstructible_tracked_column",
+                    f"`{ISSUE_SCD2_CHANGELOG}.tracked_columns` names {column!r}, which "
+                    "Jira keeps no change history for, so that table neither publishes "
+                    "it nor opens a version when it moves. It is dropped. "
+                    f"{ISSUE_SCD2} does publish it - name it under `{ISSUE_SCD2}` and "
+                    "read that table for this column at a point in time.",
                     canonical_name=column,
                 )
             )
             continue
         problems.append(
             MappingProblem(
-                SEVERITY_INFO,
-                "unreconstructible_tracked_column",
-                f"`scd2.tracked_columns` names {column!r}, which Jira keeps no change "
-                f"history for, so {ISSUE_SCD2_CHANGELOG} neither publishes it nor opens "
-                f"a version when it moves. {ISSUE_SCD2} still tracks it - read that "
-                "table for this column at a point in time.",
+                SEVERITY_ERROR,
+                "unknown_tracked_column",
+                f"`{ISSUE_SCD2_CHANGELOG}.tracked_columns` names {column!r}, which is "
+                "not a column of any silver issue table. It is dropped, so changes to "
+                "it open no version. Canonical names available here: "
+                + (", ".join(config.canonical_names) or "(none)")
+                + f". For the system columns, see {ISSUE_SCD2_CHANGELOG} itself.",
                 canonical_name=column,
             )
         )
@@ -901,12 +925,14 @@ def _resolve_changelog_tracked(
     if not kept:
         problems.append(
             MappingProblem(
-                SEVERITY_WARNING,
+                SEVERITY_ERROR,
                 "empty_changelog_tracked_columns",
-                "no column in `scd2.tracked_columns` can be replayed from the changelog, "
-                f"so {ISSUE_SCD2_CHANGELOG} tracks every column it publishes instead. A "
-                "history keyed on nothing would collapse every issue to one row and look "
-                "like the table was working.",
+                f"no column in `{ISSUE_SCD2_CHANGELOG}.tracked_columns` can be replayed "
+                "from the changelog, so every column that table publishes is tracked "
+                "instead. A history keyed on nothing would collapse every issue to one "
+                "row and look like the table was working, and the versions you would "
+                "lose meanwhile cannot be recovered from a changelog that has moved on. "
+                "Fix the list.",
             )
         )
         return trackable, problems

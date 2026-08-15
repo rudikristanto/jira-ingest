@@ -28,8 +28,10 @@ The file
     mapping_version: 1
     environment: dev
 
-    scd2:
-      tracked_columns: ["*"]        # or an explicit list of silver column names
+    issue_scd2:                     # one block per history table, independently
+      tracked_columns: ["*"]        # or an explicit list of that table's columns
+    issue_scd2_changelog:
+      tracked_columns: ["*"]
 
     canonical_fields:
       - name: story_points
@@ -47,6 +49,12 @@ The file
           - projects: ["*"]
             field_id: customfield_11020
             extract: "$[*].id"
+
+`type` and `extract` together say which *part* of a field's value the column
+reads, and as what - a Jira custom field is rarely a scalar. `expression_for`
+below is the whole grammar; `docs/extract-syntax.md` is the same thing as prose,
+with a worked example per Jira value shape and what each one does with a NULL or
+an absent key.
 
 Three rules decide what a canonical column actually resolves to, and they are the
 whole reason this module exists rather than a dict literal:
@@ -94,6 +102,14 @@ import yaml
 #: what the bundle targets are wired to.
 KNOWN_ENVIRONMENTS = ("dev", "uat", "prd")
 
+#: The two history tables, and the top-level key each one is configured under.
+#: `schema.ISSUE_SCD2` and `schema.ISSUE_SCD2_CHANGELOG` are these same strings -
+#: assigned from here, since `schema` imports this module and not the reverse -
+#: so the name in the file and the name of the table cannot drift apart.
+SCD2_TABLE = "issue_scd2"
+SCD2_CHANGELOG_TABLE = "issue_scd2_changelog"
+HISTORY_TABLES = (SCD2_TABLE, SCD2_CHANGELOG_TABLE)
+
 #: Jira renders timestamps in the API user's timezone with a +HHMM offset, e.g.
 #: 2026-07-30T09:15:22.123+0800. Same constant as the bronze projections: parse
 #: the offset instead of dropping it, or every timestamp is silently shifted.
@@ -110,10 +126,22 @@ _ARRAY_TYPE = re.compile(r"^array<([a-z]+)>$")
 _FIELD_ID = re.compile(r"^[A-Za-z0-9_]+$")
 _CANONICAL_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 _PROJECT_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
-#: `$.value`, `$.child.value` - reach into an object.
-_OBJECT_PATH = re.compile(r"^\$((?:\.[A-Za-z0-9_]+)+)$")
-#: `$[*]`, `$[*].id` - the array itself, or one key plucked from each element.
-_ARRAY_PATH = re.compile(r"^\$\[\*\]((?:\.[A-Za-z0-9_]+)*)$")
+#: One step of an `extract` path: an object key, one array element by position,
+#: or the wildcard that reads across every element. A path is `$` followed by any
+#: number of these - `$.value`, `$[*].id`, `$.content.content[0].text`.
+_PATH_SEGMENT = re.compile(r"\.[A-Za-z0-9_]+|\[[0-9]+\]|\[\*\]")
+_WILDCARD = "[*]"
+#: `adf_text($)`, `adf_text($.content)` - flatten an Atlassian Document Format
+#: value to the prose inside it. The one form that is not a path, because no path
+#: expresses "every text node, however deeply nested".
+_ADF_TEXT = re.compile(r"^adf_text\(\s*(\$.*?)\s*\)$")
+
+#: How deep `adf_text` descends before it stops. ADF nests one level per
+#: structural element, so 8 covers a text node inside a paragraph inside a table
+#: cell inside a row inside a table (5) with room to spare. Text below the floor
+#: is not collected - a bound is unavoidable, since SQL has no recursion, and a
+#: generous one costs only expression size.
+ADF_MAX_DEPTH = 8
 
 SEVERITY_ERROR = "error"
 SEVERITY_WARNING = "warning"
@@ -188,6 +216,10 @@ class CanonicalField:
         return self.type.upper() if is_supported_type(self.type) else "STRING"
 
 
+def _default_tracked() -> dict[str, tuple[str, ...]]:
+    return {table: ("*",) for table in HISTORY_TABLES}
+
+
 @dataclass(frozen=True)
 class FieldMap:
     """A parsed, validated `conf/<env>.yml`."""
@@ -196,13 +228,18 @@ class FieldMap:
     version: int
     path: str
     fields: tuple[CanonicalField, ...] = ()
-    #: `("*",)` or an explicit list of silver column names.
-    tracked_columns: tuple[str, ...] = ("*",)
+    #: table name -> `("*",)` or an explicit list of that table's column names.
+    #: Every table in `HISTORY_TABLES` has an entry, whatever the file said.
+    tracked_columns: dict[str, tuple[str, ...]] = dataclass_field(
+        default_factory=_default_tracked
+    )
     problems: tuple[MappingProblem, ...] = ()
 
-    @property
-    def tracks_everything(self) -> bool:
-        return "*" in self.tracked_columns
+    def tracked_for(self, table: str) -> tuple[str, ...]:
+        return self.tracked_columns.get(table, ("*",))
+
+    def tracks_everything(self, table: str) -> bool:
+        return "*" in self.tracked_for(table)
 
 
 def is_supported_type(declared: str) -> bool:
@@ -331,8 +368,26 @@ def load_field_map(path: str | Path, environment: str | None = None) -> FieldMap
         )
         version = 0
 
-    known_keys = {"mapping_version", "environment", "canonical_fields", "scd2"}
+    known_keys = {"mapping_version", "environment", "canonical_fields", *HISTORY_TABLES}
     for unknown in sorted(set(raw) - known_keys):
+        if unknown == "scd2":
+            # The one rename worth naming, because the old key is a *working*
+            # setting in every file written before the split, and dropping it
+            # silently reverts both tables to tracking every column - which
+            # looks like the history tables getting slower for no reason.
+            problems.append(
+                MappingProblem(
+                    SEVERITY_INFO,
+                    "retired_setting",
+                    "`scd2.tracked_columns` was one list for both history tables and "
+                    "is no longer read. Each table now has its own top-level block - "
+                    + " and ".join(f"`{table}.tracked_columns`" for table in HISTORY_TABLES)
+                    + " - so that a name one of them cannot honour is a mistake in that "
+                    "table's list rather than something to reinterpret. Until you split "
+                    "it, both tables track every column.",
+                )
+            )
+            continue
         problems.append(
             MappingProblem(
                 SEVERITY_INFO,
@@ -352,7 +407,7 @@ def load_field_map(path: str | Path, environment: str | None = None) -> FieldMap
     fields, field_problems = _parse_fields(entries)
     problems.extend(field_problems)
 
-    tracked, tracked_problems = _parse_scd2(raw.get("scd2"))
+    tracked, tracked_problems = _parse_history_tables(raw)
     problems.extend(tracked_problems)
 
     return FieldMap(
@@ -540,47 +595,79 @@ def _parse_sources(
     return tuple(sources), problems
 
 
-def _parse_scd2(raw: Any) -> tuple[tuple[str, ...], list[MappingProblem]]:
-    """`scd2.tracked_columns`: which columns make a new SCD2 version.
+def _parse_history_tables(raw: dict) -> tuple[dict[str, tuple[str, ...]], list[MappingProblem]]:
+    """`<table>.tracked_columns` for each history table, independently.
 
-    Defaults to `["*"]` - track everything - because that is the answer that
-    cannot silently lose history. Narrowing it is an optimisation you make on
-    purpose once you know which columns you care about.
+    One block per table rather than one shared list, because the two tables
+    publish different column sets and answer different questions. Sharing the
+    setting meant the changelog table silently reinterpreting names it could not
+    honour, and "why did `comment_count` never open a version there" having no
+    answer short of reading the resolver.
+
+    Defaults to `["*"]` per table - track everything - because that is the answer
+    that cannot silently lose history. Narrowing it is an optimisation you make
+    on purpose once you know which columns you care about.
     """
+    tracked = _default_tracked()
+    problems: list[MappingProblem] = []
+    for table in HISTORY_TABLES:
+        names, table_problems = _parse_tracked_columns(raw.get(table), table)
+        tracked[table] = names
+        problems.extend(table_problems)
+    return tracked, problems
+
+
+def _parse_tracked_columns(
+    raw: Any, table: str
+) -> tuple[tuple[str, ...], list[MappingProblem]]:
+    """One table's block. Anything unusable falls back to `*` and says so."""
     if raw is None:
         return ("*",), []
     if not isinstance(raw, dict):
         return ("*",), [
             MappingProblem(
                 SEVERITY_WARNING,
-                "malformed_scd2",
-                f"`scd2` is a {type(raw).__name__}, not a mapping; tracking every column.",
+                "malformed_table_settings",
+                f"`{table}` is a {type(raw).__name__}, not a mapping; tracking every "
+                f"column of {table}. It takes one key, `tracked_columns`.",
             )
         ]
+
+    problems = [
+        MappingProblem(
+            SEVERITY_INFO,
+            "unknown_setting",
+            f"`{table}.{unknown}` is not understood and was ignored.",
+        )
+        for unknown in sorted(set(raw) - {"tracked_columns"})
+    ]
 
     tracked = raw.get("tracked_columns", ["*"])
     if isinstance(tracked, str):
         tracked = [tracked]
     if not isinstance(tracked, list) or not tracked:
-        return ("*",), [
+        problems.append(
             MappingProblem(
                 SEVERITY_WARNING,
                 "malformed_tracked_columns",
-                "`scd2.tracked_columns` is empty or not a list; tracking every column.",
+                f"`{table}.tracked_columns` is empty or not a list; tracking every "
+                f"column of {table}.",
             )
-        ]
+        )
+        return ("*",), problems
 
     names = tuple(dict.fromkeys(str(t).strip() for t in tracked if str(t).strip()))
     if "*" in names and len(names) > 1:
-        return ("*",), [
+        problems.append(
             MappingProblem(
                 SEVERITY_WARNING,
                 "redundant_tracked_columns",
-                "`scd2.tracked_columns` mixes '*' with explicit names; '*' already "
+                f"`{table}.tracked_columns` mixes '*' with explicit names; '*' already "
                 "covers them, so the names are ignored.",
             )
-        ]
-    return names or ("*",), []
+        )
+        return ("*",), problems
+    return names or ("*",), problems
 
 
 # ---------------------------------------------------------------------------
@@ -641,8 +728,8 @@ class Resolution:
 
 
 def _normalised_extract(extract: str | None) -> str:
-    """`None` and `$[*]` both mean "the whole value", for conflict purposes."""
-    if not extract or extract == "$[*]":
+    """`None`, `$` and `$[*]` all mean "the whole value", for conflict purposes."""
+    if not extract or extract in ("$", "$[*]"):
         return ""
     return extract
 
@@ -818,6 +905,36 @@ def _report_equal_specificity_claims(
 # ---------------------------------------------------------------------------
 
 
+def parse_path(extract: str) -> tuple[str, ...] | None:
+    """`$.a[0].b` -> `('.a', '[0]', '.b')`. `None` when it is not a path at all.
+
+    Segment-wise rather than one regular expression per shape, because the useful
+    paths are combinations - `$.content.content[0].text` walks two keys, an index
+    and a key - and enumerating the combinations is how a grammar ends up
+    rejecting the one shape somebody's field actually has.
+    """
+    if not extract.startswith("$"):
+        return None
+    segments: list[str] = []
+    position = 1
+    while position < len(extract):
+        segment = _PATH_SEGMENT.match(extract, position)
+        if segment is None:
+            return None
+        segments.append(segment.group(0))
+        position = segment.end()
+    return tuple(segments)
+
+
+#: The whole grammar in one sentence, for the error message that rejects
+#: everything else. Kept beside the parser so the two cannot drift.
+_GRAMMAR_HINT = (
+    "omit it to read the field itself, or give a path built from `.key`, `[0]` and "
+    "at most one `[*]` - `$.value`, `$.content.content[0].text`, `$[*]`, `$[*].id` - "
+    "or `adf_text($.path)` for an Atlassian Document Format value"
+)
+
+
 def expression_for(
     field: CanonicalField, source: Source
 ) -> tuple[str, MappingProblem | None]:
@@ -827,15 +944,21 @@ def expression_for(
     recognise is a configuration error rather than something to pass through to
     Spark and find out at runtime:
 
-    ==================  ==============  ==================================
-    type                extract         reads
-    ==================  ==============  ==================================
-    scalar / temporal   (none)          the field's value
-    scalar / temporal   ``$.value``     one key of an object-valued field
-    ``array<T>``        (none)          an array-valued field
-    ``array<T>``        ``$[*]``        the same
-    ``array<T>``        ``$[*].id``     one key from each array element
-    ==================  ==============  ==================================
+    ==================  =========================  ============================
+    type                extract                    reads
+    ==================  =========================  ============================
+    scalar / temporal   (none)                     the field's value
+    scalar / temporal   ``$.value``                one key of an object
+    scalar / temporal   ``$.a.b[0].c``             any path with no ``[*]``
+    ``array<T>``        (none), ``$``, ``$[*]``    an array-valued field
+    ``array<T>``        ``$[*].id``                one key per element
+    ``array<T>``        ``$.a.b[*].c``             the same, nested
+    ``string``          ``adf_text($.content)``    the prose in a rich-text field
+    ==================  =========================  ============================
+
+    A path selects *one* value unless it crosses an array with ``[*]``, and then
+    it selects one per element - which is the whole of the type rule: exactly one
+    ``[*]`` needs ``array<T>``, no ``[*]`` needs a scalar.
     """
     if not is_supported_type(field.type):
         return f"CAST(NULL AS {field.spark_type})", None  # already reported at parse time
@@ -846,35 +969,85 @@ def expression_for(
     if extract is None:
         return read_sql(path, field.type), None
 
-    object_path = _OBJECT_PATH.match(extract)
-    if object_path:
-        return read_sql(f"{path}{object_path.group(1)}", field.type), None
+    document = _ADF_TEXT.match(extract)
+    if document:
+        return _adf_expression(field, source, path, document.group(1))
 
-    array_path = _ARRAY_PATH.match(extract)
-    if array_path:
-        if not field.is_array:
-            return read_sql(path, field.type), MappingProblem(
-                SEVERITY_ERROR,
-                "extract_returns_array",
-                f"{field.name!r} declares type {field.type!r} but its extract "
-                f"{extract!r} reads across an array. Declare array<{field.type}>, or "
-                "use an object path.",
-                canonical_name=field.name,
-                field_id=source.field_id,
-            )
-        pluck = array_path.group(1)
-        if not pluck:
-            return read_sql(path, field.type), None
-        return pluck_sql(path, pluck, field.element_type or "string"), None
+    segments = parse_path(extract)
+    if segments is None:
+        return f"CAST(NULL AS {field.spark_type})", MappingProblem(
+            SEVERITY_ERROR,
+            "unsupported_extract",
+            f"{field.name!r} has extract {extract!r}, which is not a supported form: "
+            + _GRAMMAR_HINT
+            + ".",
+            canonical_name=field.name,
+            field_id=source.field_id,
+        )
 
-    return f"CAST(NULL AS {field.spark_type})", MappingProblem(
-        SEVERITY_ERROR,
-        "unsupported_extract",
-        f"{field.name!r} has extract {extract!r}, which is not one of the supported "
-        "forms: omit it, `$.key` (possibly nested), `$[*]`, or `$[*].key`.",
-        canonical_name=field.name,
-        field_id=source.field_id,
-    )
+    wildcards = [index for index, segment in enumerate(segments) if segment == _WILDCARD]
+    if len(wildcards) > 1:
+        # Two wildcards mean an array of arrays flattened into one column, and
+        # the only Jira shape that wants it is a document - which `adf_text`
+        # already does properly, to any depth, rather than to exactly two.
+        return f"CAST(NULL AS {field.spark_type})", MappingProblem(
+            SEVERITY_ERROR,
+            "multiple_array_wildcards",
+            f"{field.name!r} has extract {extract!r}, which crosses "
+            f"{len(wildcards)} arrays. One `[*]` per extract: it is what makes the "
+            "column an array of the values under it. For a rich-text field, use "
+            "`adf_text($)`.",
+            canonical_name=field.name,
+            field_id=source.field_id,
+        )
+
+    if not wildcards:
+        return read_sql(f"{path}{''.join(segments)}", field.type), None
+
+    if not field.is_array:
+        return read_sql(path, field.type), MappingProblem(
+            SEVERITY_ERROR,
+            "extract_returns_array",
+            f"{field.name!r} declares type {field.type!r} but its extract "
+            f"{extract!r} reads across an array. Declare array<{field.type}>, or "
+            "select one element with `[0]` instead of `[*]`.",
+            canonical_name=field.name,
+            field_id=source.field_id,
+        )
+
+    at = wildcards[0]
+    array_path = f"{path}{''.join(segments[:at])}"
+    pluck = "".join(segments[at + 1 :])
+    if not pluck:
+        return read_sql(array_path, field.type), None
+    return pluck_sql(array_path, pluck, field.element_type or "string"), None
+
+
+def _adf_expression(
+    field: CanonicalField, source: Source, path: str, inner: str
+) -> tuple[str, MappingProblem | None]:
+    """`adf_text($.content)`: the argument is an ordinary path to the document."""
+    segments = parse_path(inner)
+    if segments is None or _WILDCARD in segments:
+        return f"CAST(NULL AS {field.spark_type})", MappingProblem(
+            SEVERITY_ERROR,
+            "unsupported_extract",
+            f"{field.name!r} has extract {source.extract!r}. `adf_text` takes a plain "
+            f"path to the document - `adf_text($)` or `adf_text($.content)` - and "
+            f"{inner!r} is not one: it must select a single value, so no `[*]`.",
+            canonical_name=field.name,
+            field_id=source.field_id,
+        )
+    if field.type != "string":
+        return f"CAST(NULL AS {field.spark_type})", MappingProblem(
+            SEVERITY_ERROR,
+            "adf_text_needs_string",
+            f"{field.name!r} declares type {field.type!r} and reads {source.extract!r}. "
+            "Flattening a document yields prose, so the column has to be `string`.",
+            canonical_name=field.name,
+            field_id=source.field_id,
+        )
+    return adf_text_sql(f"{path}{''.join(segments)}"), None
 
 
 def _variant(path: str, typ: str) -> str:
@@ -901,6 +1074,9 @@ def read_sql(path: str, typ: str) -> str:
 def pluck_sql(path: str, key_path: str, element_type: str) -> str:
     """`$[*].id` over an array of objects, e.g. the sprint field.
 
+    `key_path` is whatever the wildcard left behind - `.id`, `.child.value`,
+    `[0].text` - so the same builder serves `$[*].id` and `$.a.b[*].c.d`.
+
     NULL in, NULL out - `transform` over a NULL array is NULL, which keeps "the
     field is not set" distinct from "the field is set to an empty list". Elements
     that lack the key are dropped rather than becoming NULL holes in the array.
@@ -908,6 +1084,65 @@ def pluck_sql(path: str, key_path: str, element_type: str) -> str:
     array = _variant(path, "array<variant>")
     element = f"try_variant_get(x, '${key_path}', '{element_type}')"
     return f"filter(transform({array}, x -> {element}), v -> v IS NOT NULL)"
+
+
+#: An empty `array<string>`, spelled so its type is not inferred from context:
+#: it is what a node with no children contributes, and `concat` needs both sides
+#: to agree on an element type.
+_NO_WORDS = "CAST(array() AS ARRAY<STRING>)"
+
+
+def adf_text_sql(path: str, depth: int = ADF_MAX_DEPTH) -> str:
+    """The prose inside an Atlassian Document Format value, as one string.
+
+    ADF is a tree - `doc` holds paragraphs and lists and tables, and the words
+    are in leaves somewhere below - so `::string` on one of these gives you JSON
+    rather than prose, and `$.content[0].content[0].text` gives you the first
+    fragment of the first paragraph and silently drops the rest. Any formatting
+    at all splits a sentence into several text nodes: one bolded word in the
+    middle of a line makes three.
+
+    So this walks the tree instead, and joins every leaf in document order. SQL
+    has no recursion, so the walk is unrolled to `depth` levels at build time
+    (`ADF_MAX_DEPTH`); text below that is not collected.
+
+    Fragments are trimmed and empties dropped before the join, because ADF
+    carries no significant whitespace between nodes - without it, that bolded
+    word shows up surrounded by double spaces. An empty document yields NULL
+    rather than `''`, so it reads like every other unset field in the layer.
+    """
+    words = _adf_words(f"try_variant_get(payload, '{path}')", depth)
+    trimmed = f"filter(transform({words}, w -> trim(w)), w -> w <> '')"
+    return f"nullif(concat_ws(' ', {trimmed}), '')"
+
+
+def _adf_words(node: str, depth: int, level: int = 0) -> str:
+    """One level of the walk: this node's own words, then its children's.
+
+    `concat` rather than a branch, because "does this node have text" and "does
+    it have children" are independent questions and a node answering neither -
+    a horizontal rule, an image - has to contribute an empty list rather than a
+    NULL. `coalesce` on the descent is the same argument one level up: `flatten`
+    over an array holding a single NULL is NULL, so one childless node would
+    otherwise erase every word beside it.
+
+    `attrs.text` is read alongside `text` because the inline nodes that are not
+    text nodes still render as words - a mention is `@Fred`, an emoji `:warning:`,
+    a status lozenge `In Progress` - and losing them silently mid-sentence is
+    exactly the kind of quiet wrongness the rest of this layer avoids.
+    """
+    text = (
+        f"coalesce(try_variant_get({node}, '$.text', 'string'), "
+        f"try_variant_get({node}, '$.attrs.text', 'string'))"
+    )
+    words = f"array_compact(array({text}))"
+    if depth <= 0:
+        return words
+    child = f"n{level}"
+    children = f"try_variant_get({node}, '$.content', 'array<variant>')"
+    below = _adf_words(child, depth - 1, level + 1)
+    descend = f"coalesce(flatten(transform({children}, {child} -> {below})), {_NO_WORDS})"
+    return f"concat({words}, {descend})"
 
 
 # ---------------------------------------------------------------------------
@@ -1009,7 +1244,11 @@ def referenced_field_ids(resolution: Resolution) -> list[str]:
 
 
 __all__ = [
+    "ADF_MAX_DEPTH",
+    "HISTORY_TABLES",
     "KNOWN_ENVIRONMENTS",
+    "SCD2_CHANGELOG_TABLE",
+    "SCD2_TABLE",
     "SEVERITY_ERROR",
     "SEVERITY_INFO",
     "SEVERITY_WARNING",
@@ -1019,12 +1258,14 @@ __all__ = [
     "Resolution",
     "ResolvedSource",
     "Source",
+    "adf_text_sql",
     "column_sql",
     "expression_for",
     "is_supported_type",
     "load_field_map",
     "mapping_catalogue_rows",
     "mapping_override_rows",
+    "parse_path",
     "pluck_sql",
     "read_sql",
     "referenced_field_ids",
