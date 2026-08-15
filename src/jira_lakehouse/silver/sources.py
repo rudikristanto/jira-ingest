@@ -8,6 +8,13 @@ copies drifted: `silver_issue_scd2` and `silver_issue_scd2_changelog` carried th
 same twelve lines of deletion logic with a comment on one of them explaining that
 it had to stay byte for byte identical to the other. That comment is this module.
 
+`silver_issue_scd2` has since become an AUTO CDC target and gets its deletes from
+`apply_as_deletes` instead, so `deletion_state` has one caller left. It stays here
+rather than moving into `15_issue_scd2_changelog.py`: the rule it spells is still
+shared - the streaming tables just express it in the flow rather than in SQL - and
+a copy that drifted from `apply_as_deletes` is the failure this module exists to
+prevent.
+
     newest_row_per_key      one row per `_key`, newest wins
     newest_payload          the newest payload per issue, tombstones ignored
     deletion_state          is the newest thing we hold for this issue a tombstone
@@ -94,9 +101,12 @@ def deletion_state(spark: Any, table: str) -> Any:
     Deleted iff the *newest* thing we hold is a tombstone. Stated that way round
     on purpose: a payload landing after a tombstone makes the issue alive again,
     which is how a tombstone written in error - or an issue somebody pulled back
-    out of the project trash - heals itself with no intervention. The same rule
-    `apply_as_deletes` applies to `silver_issue_current`, so the history tables
-    and the current snapshot cannot disagree about who is deleted.
+    out of the project trash - heals itself with no intervention.
+
+    This is the batch spelling of the rule `apply_as_deletes` applies on the two
+    streaming issue tables, so `silver_issue_scd2_changelog` - which computes its
+    history itself and is the one caller left - cannot disagree with them about
+    who is deleted.
     """
     return (
         spark.read.table(table)

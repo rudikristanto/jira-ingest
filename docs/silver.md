@@ -61,10 +61,11 @@ isolation, splitting is a `libraries.glob` change plus a second pipeline resourc
 the silver modules do not care.
 
 ```
-   bronze_issues ──────────────► silver_issue_current    silver_issue_scd2
-        │  (full landed history)         (AUTO CDC)           ▲
-        ├────────────────────────────────────────────────────-┤
-        │                                                     │
+   bronze_issues ──────────────► silver_issue_current      (AUTO CDC SCD1)
+        │  (full landed history)
+        ├────────────────────────► silver_issue_scd2_states (AUTO CDC SCD2)
+        │                                  └──► silver_issue_scd2  (projection)
+        │
         ├──────────────────────────────┬► silver_issue_scd2_changelog
    bronze_issue_changelog ─────────────┘      ▲ (silver_status,
         │                                     │  silver_issue_types)
@@ -348,8 +349,8 @@ ORDER  BY check_name;
 
 | | grain | built from | columns |
 |---|---|---|---|
-| `silver_issue_current` | one row per issue | `bronze_issues`, merged | all |
-| `silver_issue_scd2` | one row per state we **observed** | `bronze_issues`, all of it | all |
+| `silver_issue_current` | one row per issue | `bronze_issues`, streamed | all |
+| `silver_issue_scd2` | one row per state we **observed** | `bronze_issues`, streamed | all |
 | `silver_issue_scd2_changelog` | one row per state Jira **recorded** | `bronze_issues` + `bronze_issue_changelog` | fewer (§4.1) |
 
 All three read the same landing table; what differs is how much of it they use.
@@ -359,52 +360,85 @@ and the verbatim `payload` (§2.4). The third carries a subset, in the same orde
 
 ### `silver_issue_current` — one row per issue id
 
-The one silver dataset that is not a materialized view. An `AUTO CDC` flow streams
-`bronze_issues` through the standardisation and merges it on `issue_id`, keeping
-the highest `(_seq, _row_seq)` per key and turning a tombstone into a real row
-removal. Incremental, which matters because this is the largest table and the one
-everything else joins.
+An `AUTO CDC` flow streams `bronze_issues` through the standardisation and merges
+it on `issue_id`, keeping the highest `(_seq, _row_seq)` per key and turning a
+tombstone into a real row removal. Incremental, which matters because this is the
+largest table and the one everything else joins.
 
 The price: **a change to `conf/<env>.yml` needs a full refresh of this table.** A
-new canonical column arrives NULL on every row the flow already merged. The other
-two recompute from bronze on the next update and need nothing.
+new canonical column arrives NULL on every row the flow already merged.
 
 ### `silver_issue_scd2` — one row per distinct tracked state per issue
 
-Reads all of `bronze_issues` — every payload the extractor ever landed — hashes the
-tracked columns, keeps rows whose hash differs from their predecessor, and dates
-the survivors.
+The same stream, with `state_hash` computed on the way past, into an `AUTO CDC`
+**SCD Type 2** flow that tracks history on the digest alone. A payload whose
+tracked columns are unchanged updates the open row; one that moves the digest
+closes it and opens the next.
 
 | Column | |
 |---|---|
-| `version_number` | 1, 2, 3 … per issue |
 | `valid_from_at` / `valid_to_at` | the interval; `valid_to_at` is NULL for the current version |
-| `is_current`, `is_deleted` | |
-| `state_observed_at` | the `updated` on the payload that produced this state |
-| `is_extrapolated_start` | see below |
+| `is_current` | |
 | `state_hash` | the digest that defined this state, for debugging |
 | `payload` | the verbatim Jira object *as of this version*, not the current one |
 
-Three things are worth being blunt about.
+Two tables, not one: the flow's target is `silver_issue_scd2_states`, where the
+interval is still `__START_AT` / `__END_AT` and typed as the sequence struct.
+`silver_issue_scd2` is a projection over it that unwraps those into timestamps —
+no window, no join. Query the second; the first is internal and its comment says
+so.
+
+Four things are worth being blunt about.
 
 **It is *observed* state history, at extraction granularity.** If a tracked
 column changed twice between two hourly runs, only the later value was ever
 visible to us, and the table shows one version. No window function fixes that —
 which is why `silver_issue_scd2_changelog` exists (§4.1).
 
-**Version 1 starts at `created_at`, not at the payload's `updated`.** During a
-backfill those differ by however long the issue existed before ingestion started,
-and dating version 1 from the payload leaves a hole in front of every issue where
-"as of" queries return nothing. `is_extrapolated_start` marks the rows where that
-extrapolation happened, and `state_observed_at` keeps the honest timestamp next
-to it.
+**A change to `conf/<env>.yml` needs a full refresh of this table too, and the
+failure is worse here.** On `silver_issue_current` a stale mapping means one
+column is NULL on old rows. Here the mapping feeds `state_hash`, and `state_hash`
+decides where one version ends and the next begins — so a stale mapping makes the
+**row set** wrong, not a column. Same for any edit to `issue_scd2.tracked_columns`.
+
+**An untracked column on a closed interval shows its value as the state
+*ended*.** The SCD2 flow updates the open row in place when nothing tracked
+moved, so the row carries the last payload that produced the state rather than
+the first. With `tracked_columns: ["*"]` the untracked set is `payload` and the
+audit tail; narrow the list and it reaches further.
 
 **A delete is the end of an interval, not a state.** A tombstone carries no
 payload, so publishing it as a version would produce a row where every business
-column is NULL — indistinguishable from an issue that was blanked. Instead it
-closes the last interval and sets `is_deleted`, and because a later upsert is
-simply a newer version, a false-positive tombstone self-heals here exactly as it
-does on `silver_issue_current`.
+column is NULL — indistinguishable from an issue that was blanked. Instead
+`apply_as_deletes` closes the open interval and leaves the history in front of it,
+and because a later payload simply opens a newer version, a false-positive
+tombstone self-heals here exactly as it does on `silver_issue_current`.
+
+There is no `is_deleted` column: a deleted issue has *no* open row, so
+`is_current` is false on every row it has. `silver_issue_current` answers the same
+question by absence.
+
+#### What this table does not publish
+
+`version_number`, `is_deleted`, `is_extrapolated_start` and `state_observed_at`
+were each a window over an issue's whole history, which is what made the table a
+full recompute. `AUTO CDC` computes none of them, and rebuilding them in the
+projection would put the shuffle straight back.
+
+| Gone | Instead |
+|---|---|
+| `version_number` | `row_number() OVER (PARTITION BY issue_id ORDER BY valid_from_at)` — the intervals are contiguous |
+| `is_deleted` | no open row for the issue; or its absence from `silver_issue_current` |
+| `state_observed_at` | `valid_from_at`, which is now the same value |
+| `is_extrapolated_start` | — see below |
+
+**Version 1 now starts when we first observed the issue, not at `created_at`.**
+During a backfill those differ by however long the issue existed before ingestion
+started, so "as of" queries return nothing for the window in front of an issue's
+first extraction. The gap is still visible — `created_at` is on every row, and
+`valid_from_at > created_at` on the earliest version marks it — it is just no
+longer filled in. `silver_issue_scd2_changelog` still backdates, and still
+publishes all four columns, because it computes its history itself.
 
 ```sql
 -- Every issue as it stood at the end of Q1.
@@ -415,15 +449,23 @@ WHERE  valid_from_at <= '2026-03-31'
 
 ### 4.1 `silver_issue_scd2_changelog` — the same history, without the gap
 
-Same shape, same `version_number` / `valid_from_at` / `valid_to_at` /
-`is_current` / `is_deleted` / `state_hash`, and the same query above works
-against it unchanged. The difference is where the states come from: Jira's
-changelog rather than the payloads we happened to land. **A change that happened
-between two runs is a version here and is invisible on the SCD2 table.** If the
-job runs hourly and somebody moves an issue through three statuses in ten
-minutes, this table has three rows and the SCD2 table has one.
+Same `valid_from_at` / `valid_to_at` / `is_current` / `state_hash`, and the same
+query above works against it unchanged. The difference is where the states come
+from: Jira's changelog rather than the payloads we happened to land. **A change
+that happened between two runs is a version here and is invisible on the SCD2
+table.** If the job runs hourly and somebody moves an issue through three statuses
+in ten minutes, this table has three rows and the SCD2 table has one.
 
-It carries four columns the SCD2 table does not, all from the changelog itself:
+It is still a materialized view, computing an issue's whole history from the
+changelog on every update, which is why it can afford the two windowed columns
+the SCD2 table gave up: it also publishes `version_number` and `is_deleted`. It
+needs no `is_extrapolated_start`, because its version 1 is a synthetic creation
+row dated from `created_at` — genuinely the issue's first state, not an
+extrapolation from the first payload we happened to land. When the exact start of
+an issue's history matters, this is the table to read.
+
+It carries four more columns the SCD2 table does not, all from the changelog
+itself:
 
 | Column | |
 |---|---|

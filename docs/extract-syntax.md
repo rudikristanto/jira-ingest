@@ -604,10 +604,12 @@ LIMIT  50;
 ```
 
 **Adding a field is one entry in all three `conf/*.yml`**, each with that
-environment's own id. Then deploy and **full-refresh** `silver_issue_current`: it
-is an `AUTO CDC` target, so a new column arrives NULL on every row already
-merged. The other silver tables are materialized views and pick the change up on
-the next update.
+environment's own id. Then deploy and **full-refresh both `AUTO CDC` targets**:
+`silver_issue_current`, where a new column otherwise arrives NULL on every row
+already merged, and `silver_issue_scd2_states`, where the mapping feeds the state
+digest and a stale one leaves the SCD2 row set wrong rather than one column NULL.
+The other silver tables are materialized views and pick the change up on the next
+update.
 
 **After deploying**, `silver_field_mapping_error` empty is the healthy state, and
 the field's own row in `silver_field_mapping` says what it resolved to per

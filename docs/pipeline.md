@@ -92,16 +92,17 @@ tie, and AUTO CDC would pick one arbitrarily.
       ▼            ▼              ▼                 ▼                  ▼
  silver/10_    silver/25_     silver/20_      silver/30_         silver/40_
  issue_tables  issue_children issue_facts     dimensions         audit
- AUTO CDC SCD1 latest         latest snapshot latest run         newest per
-      │        snapshot       + AUTO CDC           │             record id
-      ▼        per parent     for worklogs         ▼                  │
- silver_issue_     │               │        silver_projects           ▼
-   current         ▼               ▼          silver_boards    silver_audit_
-   (the spine) silver_issue_ silver_issue_    silver_status …      records
-   silver_issue_  comment       change         (22 dimensions)
-     scd2         watcher       link
-   silver_issue_  field_value   worklog
-     scd2_changelog
+ AUTO CDC      latest         latest snapshot latest run         newest per
+ SCD1 + SCD2   snapshot       + AUTO CDC           │             record id
+      │        per parent     for worklogs         ▼                  │
+      ▼             │               │        silver_projects          ▼
+ silver_issue_      ▼               ▼          silver_boards    silver_audit_
+   current      silver_issue_ silver_issue_    silver_status …      records
+   (the spine)    comment       change         (22 dimensions)
+   silver_issue_   watcher       link
+     scd2          field_value   worklog
+
+ silver/15_issue_scd2_changelog → silver_issue_scd2_changelog (MV, replayed)
 ```
 
 `silver_issue_current` is the spine. Every other silver dataset that carries
@@ -257,15 +258,56 @@ payload Jira sent us resolves an issue*, checked on arrival.
 `tests/test_table_naming.py` pins the guard, because an expectation that fires on
 every delete gets deleted rather than fixed.
 
-> **The one price of Pattern A on a standardised table.** A change to
-> `conf/<env>.yml` needs a **full refresh of `silver_issue_current`**. A new
-> canonical column arrives NULL on every row already merged; only rows streaming
-> through afterwards get it filled in. Everything else in silver is a materialized
-> view, where the same change is picked up on the next update for free.
+> **The price of Pattern A on a standardised table.** A change to
+> `conf/<env>.yml` needs a **full refresh of both issue tables**. A new canonical
+> column arrives NULL on every row already merged; only rows streaming through
+> afterwards get it filled in. The rest of silver is materialized views, where the
+> same change is picked up on the next update for free.
+>
+> On `silver_issue_scd2` it is worse than a NULL column, because the mapping feeds
+> `state_hash` and `state_hash` decides where one version ends and the next
+> begins: a stale mapping there makes the **row set** wrong. Same for any edit to
+> `issue_scd2.tracked_columns`. See Pattern A′ below.
 
-Switching to SCD2 is one character: `stored_as_scd_type=2`, and the target gains
-`__START_AT` / `__END_AT`. You almost certainly want `silver_issue_scd2` instead,
-which is richer and does not disturb the spine — see [silver.md §4](silver.md).
+### Pattern A′ — AUTO CDC SCD2 (`silver_issue_scd2`)
+
+```python
+dp.create_auto_cdc_flow(
+    target=ISSUE_SCD2_STATES,
+    source="issue_states",              # the same stream, plus state_hash
+    keys=["issue_id"],
+    sequence_by=SEQUENCE,               # struct(business time, _seq, _row_seq)
+    apply_as_deletes=expr("_op = 'D'"), # closes the interval, keeps the history
+    except_column_list=["_op"],
+    stored_as_scd_type=2,
+    track_history_column_list=["state_hash"],
+)
+```
+
+The same pattern with the type changed and two additions, both load-bearing.
+
+**`track_history_column_list=["state_hash"]`** is how `issue_scd2.tracked_columns`
+survives the move. The digest already means "a distinct state", so tracking
+history on it alone opens a version exactly when a tracked column moves. A payload
+that changes only untracked columns updates the open row **in place** — which is
+also why an untracked column on a *closed* interval shows its value as the state
+ended rather than as it began.
+
+**`sequence_by` is a struct** because it does two jobs at once: it orders the merge
+*and* becomes `__START_AT` / `__END_AT`. Landing order has to win the ordering —
+Jira's search index is eventually consistent, so a payload's own `updated` cannot
+say which of two we saw last — but landing order dates an interval in
+extractor-run coordinates, which answers no point-in-time question. So the struct
+carries `coalesce(updated_at, _extracted_at)` first and `(_seq, _row_seq)` behind
+it as the tiebreak.
+
+That makes `__START_AT` a struct, which is why the flow's target
+(`silver_issue_scd2_states`) is internal and `silver_issue_scd2` is a projection
+over it unwrapping `__START_AT.at` into `valid_from_at`. The projection is
+row-local — no window, no join — which is the whole reason the windowed columns
+`version_number`, `is_deleted`, `is_extrapolated_start` and `state_observed_at`
+were dropped rather than rebuilt there. [silver.md §4](silver.md) says what to use
+instead of each.
 
 ### Pattern B — latest snapshot per parent (the per-issue children)
 
@@ -483,13 +525,15 @@ what would otherwise break is `COUNT(*)`.
 | Pattern | Tables | Delete mechanism |
 |---|---|---|
 | A — AUTO CDC SCD1 | `silver_issue_current` | tombstones from `ISSUE_DELETE` audit records |
+| A′ — AUTO CDC SCD2 | `silver_issue_scd2` (via `silver_issue_scd2_states`) | the same tombstones, closing the interval instead of removing the row |
 | A + B | `silver_issue_worklog` | `/worklog/deleted` + cascade |
 | B — snapshot per parent | `silver_issue_comment`, `silver_issue_watcher`, `silver_issue_field_value`, `silver_issue_change`, `silver_issue_link` | absence from newest parent snapshot + cascade |
 | C — latest run | the 22 dimension views | absence from newest full refresh |
 | D — newest per key | `silver_audit_records` | none; the records are immutable |
 
-The three history tables are not in this table because they are not about current
-state at all — they read bronze's whole history on purpose. See
+`silver_issue_scd2_changelog` is not in this table. It is the one history table
+still built as a materialized view, reading bronze's whole history on purpose and
+getting its deletes from `sources.deletion_state` rather than from a flow. See
 [silver.md §4](silver.md).
 
 ---
@@ -502,7 +546,7 @@ same rule, from **two independent pairs** of bundle variables:
 | Layer | Variables | Defaults | Covers |
 |---|---|---|---|
 | Bronze | `bronze_table_prefix` / `bronze_table_suffix` | `bronze` / `` | the 30 landing streaming tables |
-| Silver | `silver_table_prefix` / `silver_table_suffix` | `silver` / `` | the 13 facts (including internal `issue_worklog_scd`) and the 22 dimension views |
+| Silver | `silver_table_prefix` / `silver_table_suffix` | `silver` / `` | the 14 facts (including internal `issue_worklog_scd` and `issue_scd2_states`) and the 22 dimension views |
 
 Empty parts drop out with their separator. **There is no hardcoded `bronze_` or
 `silver_` anywhere** — the landing tables are called `bronze_issues` purely
@@ -531,7 +575,7 @@ Because the renames cost wildly different amounts, and you almost always want
 only the cheap one.
 
 **Silver is cheap.** Materialized views that rebuild from the landing layer with
-no Jira calls. The two AUTO CDC targets are streaming tables and will re-merge
+no Jira calls. The three AUTO CDC targets are streaming tables and will re-merge
 bronze's history from the beginning, which is work but not *new* work.
 
 **Bronze is not.** These are streaming tables reading a Volume. A rename **drops
@@ -692,9 +736,17 @@ the source or your rate-limit budget. Change a projection, full-refresh, done.
 
 A full refresh of `silver_issue_current` replays every `U` and `D` in
 `bronze_issues` in sequence order and converges to the identical final state,
-tombstones included. It is also the one you have to remember: it is a streaming
-target, so a **custom-field mapping change is not picked up without it** (§5,
-Pattern A).
+tombstones included. It is also one of the two you have to remember: it is a
+streaming target, so a **custom-field mapping change is not picked up without it**
+(§5, Pattern A).
+
+`silver_issue_scd2_states` is the other, and it is the one that bites. Full
+refresh replays the same rows through the SCD2 flow and converges the same way —
+but a mapping change moves `state_hash`, which is what decides where one version
+ends and the next begins, so skipping the refresh leaves the **row set** wrong
+rather than one column NULL. Editing `issue_scd2.tracked_columns` does the same.
+Refresh the states table, not the projection over it: `silver_issue_scd2` is a
+materialized view and follows on the next update by itself.
 
 ### The pruning trap
 
@@ -803,6 +855,7 @@ is expressed in. The original string is always still in `payload`.
 | A column is all null | wrong VARIANT path | run the `try_variant_get` against `bronze_*` in a SQL editor |
 | A *canonical* column is all null | the mapping, not the pipeline | `silver_field_mapping_error` — see [silver.md §10](silver.md) |
 | A new canonical column is null on old rows only | `silver_issue_current` is an AUTO CDC target | full-refresh it (§5, Pattern A) |
+| SCD2 version boundaries look wrong after a mapping edit | `state_hash` moved but `silver_issue_scd2_states` was not refreshed | full-refresh the states table (§7) |
 | Rows dropped by expectations | malformed envelope — our bug | event log `data_quality`, then `landing.py` |
 | Child table missing rows for one issue | that issue is not in `silver_issue_current` | the semi-join is doing its job; is it tombstoned? |
 | Child rows are stale | a newer snapshot exists but the MV has not refreshed | `SELECT max(_seq) FROM bronze_… WHERE _parent_key = …` vs the published row |

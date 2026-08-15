@@ -104,6 +104,13 @@ ISSUE_WORKLOG = "issue_worklog"
 #: read, and its comment says so.
 ISSUE_WORKLOG_SCD = "issue_worklog_scd"
 
+#: Internal: issue states after AUTO CDC SCD2, with the interval still spelled
+#: `__START_AT` / `__END_AT` and typed as the sequence struct. Same reason as
+#: `ISSUE_WORKLOG_SCD` - an AUTO CDC target has to be a real streaming table -
+#: and `ISSUE_SCD2` is the one to read, being the same rows with the interval
+#: unwrapped into timestamps.
+ISSUE_SCD2_STATES = "issue_scd2_states"
+
 #: The per-issue child collections, at their own grain. Straight projections
 #: rather than reshapings - the grain Jira returns is already the grain you want -
 #: so they are named for the row rather than for the collection: one comment, one
@@ -128,6 +135,7 @@ SILVER_FACTS = (
     FIELD_MAPPING_ERROR,
     ISSUE_CURRENT,
     ISSUE_SCD2,
+    ISSUE_SCD2_STATES,
     ISSUE_SCD2_CHANGELOG,
     ISSUE_CHANGE,
     ISSUE_COMMENT,
@@ -986,6 +994,7 @@ __all__ = [
     "ISSUE_LINK",
     "ISSUE_SCD2",
     "ISSUE_SCD2_CHANGELOG",
+    "ISSUE_SCD2_STATES",
     "ISSUE_WATCHER",
     "ISSUE_WORKLOG",
     "ISSUE_WORKLOG_SCD",

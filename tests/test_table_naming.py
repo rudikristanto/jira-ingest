@@ -42,8 +42,10 @@ LAYER_DIRS = ("bronze", "silver")
 # log, and one dimension view per reference entity.
 SILVER = [*SILVER_FACTS, *dimension_entities()]
 
-# Views, not tables in the schema, so they must never be renamed.
-TEMP_VIEWS = ["issue_changes", "worklog_changes"]
+# Views, not tables in the schema, so they must never be renamed. One per AUTO
+# CDC flow: `issue_changes` and `issue_states` are two streams over the same
+# bronze table, feeding the SCD1 and SCD2 issue tables respectively.
+TEMP_VIEWS = ["issue_changes", "issue_states", "worklog_changes"]
 
 
 class _Any:

@@ -153,7 +153,7 @@ src/jira_lakehouse/                  ← everything Python, one package
 
   pipelines/silver/                  ← the same pipeline, layer 2
     00_field_map.py                  resolved mapping + mapping-error tables
-    10_issue_tables.py               issue_current (AUTO CDC) + issue_scd2 (history)
+    10_issue_tables.py               issue_current (AUTO CDC SCD1) + issue_scd2 (SCD2)
     15_issue_scd2_changelog.py       the same history replayed from Jira's changelog
     20_issue_facts.py                changes, links, worklogs
     25_issue_children.py             comments, watchers, field values
@@ -307,7 +307,7 @@ happened"; aggregation and the definitions it needs are gold's job.
 | Table | Grain / model | |
 |---|---|---|
 | `silver_issue_current` | one row per issue, SCD1 via `AUTO CDC` | the spine. Keyed on the numeric issue **id**, never the key, because keys move between projects. System fields + canonical custom fields + the verbatim `payload` |
-| `silver_issue_scd2` | one row per distinct tracked state we **observed** | which columns count as a change is configurable, `*` for all |
+| `silver_issue_scd2` | one row per distinct tracked state we **observed**, SCD2 via `AUTO CDC` | which columns count as a change is configurable, `*` for all. A projection over the internal `silver_issue_scd2_states`, which is the flow's target |
 | `silver_issue_scd2_changelog` | one row per distinct tracked state Jira **recorded** | the same shape, replayed from the changelog, so changes between runs are versions too; fewer columns, because the changelog covers fewer |
 | `silver_issue_change` | one changelog item | classified, with dates and numbers parsed — status transitions, sprint moves and scope changes all live here. *Extra vs. the managed connector* |
 | `silver_issue_link` | one directed link | `relationship` reads as a sentence, with the issue as subject |
@@ -360,11 +360,13 @@ so a change that happened between two runs is a version there and is invisible o
 the first. `silver_issue_current` deliberately stays SCD1: one current row per
 issue is what every child table semi-joins for cascade deletes.
 
-> **One operational consequence of `silver_issue_current` being an AUTO CDC
-> target rather than a materialized view:** a change to `conf/<env>.yml` needs a
-> **full refresh** of it. A new canonical column arrives NULL on every row already
-> merged. Everything else in silver is a materialized view and picks the change up
-> on the next update for free.
+> **One operational consequence of both issue tables being AUTO CDC targets
+> rather than materialized views:** a change to `conf/<env>.yml` needs a **full
+> refresh** of `silver_issue_current` and of `silver_issue_scd2_states`. A new
+> canonical column otherwise arrives NULL on every row already merged — and on the
+> SCD2 side the mapping feeds the state digest, so a stale one leaves the row set
+> wrong rather than one column NULL. The rest of silver is materialized views and
+> picks the change up on the next update for free.
 
 ---
 

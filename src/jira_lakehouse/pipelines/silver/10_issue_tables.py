@@ -7,42 +7,84 @@
     do not.
 
 ``silver_issue_scd2`` - one row per distinct tracked state per issue
-    The same columns plus a validity interval. Reads the same bronze table - every
-    payload the extractor ever landed - collapses consecutive payloads whose
-    *tracked* columns are identical, and dates the survivors.
+    The same columns plus a validity interval. SCD Type 2 via `AUTO CDC` over the
+    same stream, tracking history on the state digest alone, so a payload whose
+    tracked columns are unchanged updates the open row rather than opening a new
+    one.
 
 Both carry the same columns, from the same definitions in
 `jira_lakehouse.silver.schema`: Jira's system fields, the canonical custom fields
 named in `conf/<env>.yml`, and bronze's verbatim `payload` for everything neither
 of those named.
 
-Why one of these streams and the other does not
------------------------------------------------
-`silver_issue_current` is the one dataset in silver that is not a materialized
-view, and the asymmetry is worth understanding before you edit either.
+Both of these stream, and what that costs
+-----------------------------------------
+Neither issue table is a materialized view. `silver_issue_current` is an SCD1
+`AUTO CDC` target and `silver_issue_scd2` an SCD2 one, both fed by a
+`readStream` over `bronze_issues`, so each update does work proportional to what
+arrived rather than to everything ever landed. On the SCD2 table that is the
+difference between a window over every payload the extractor ever wrote and a
+merge of the handful from this run.
 
-It is a **streaming table fed by an AUTO CDC flow**, because "the current state"
-is exactly what AUTO CDC computes: upsert on the key, sequence by arrival, and
-`apply_as_deletes` for the tombstones. Each run's payloads are merged into what
-is already there, so the work is proportional to what changed rather than to
-everything ever landed - which matters here more than anywhere else, because this
-is the biggest table in the schema and everything else joins it.
+The price is the same for both and **sharper on the SCD2 table**: a change to
+`conf/<env>.yml` needs a full refresh. On `silver_issue_current` a stale mapping
+means a new canonical column is NULL on every row already merged - wrong in one
+column, and visibly so. On `silver_issue_scd2` the mapping feeds `state_hash`,
+and `state_hash` is what decides where one version ends and the next begins, so a
+stale mapping makes the **row set** wrong rather than a column. Any edit to
+`issue_scd2.tracked_columns` does the same. Edit the mapping, deploy,
+full-refresh both.
 
-The price is that a **change to `conf/<env>.yml` needs a full refresh of this
-table**. A new canonical column arrives NULL on every row the flow has already
-merged; only rows that stream through afterwards get it filled in. The rest of
-silver is materialized views, where the same change is picked up on the next
-update for free. So: edit the mapping, deploy, then full-refresh
-`silver_issue_current` - and `silver_issue_scd2` recomputes from bronze anyway, so
-the two agree again afterwards.
+Why AUTO CDC and not a window over the stream
+---------------------------------------------
+The interval is the reason. `valid_to_at` and `is_current` are retroactive edits
+to a row that was already written - a row cannot know as it is appended that it
+will one day be closed - and a streaming flow appends and never revises. AUTO CDC
+is the one mechanism here that merges rather than appends, so it is that or a full
+recompute; there is no third shape that publishes an interval.
+
+`track_history_column_list=["state_hash"]` is what carries `tracked_columns`
+across. The digest already means "a distinct state", so tracking history on it
+alone reproduces the old `lag(state_hash)` filter exactly: a tracked change moves
+the digest and opens a version, an untracked one leaves it and updates the open
+row in place.
+
+That in-place update is the one behavioural change worth knowing about. An
+untracked column on a **closed** interval now shows its value as the state
+*ended* rather than as it began. With `tracked_columns: ["*"]` the untracked set
+is `payload` and the audit tail, so this reads as "the last payload that produced
+this state" instead of the first. Narrow the tracked list and it reaches further.
+
+How a state is dated
+--------------------
+`sequence_by` does two jobs at once: it orders the merge **and** it becomes
+`__START_AT` / `__END_AT`. Those want different answers here, so it is a struct of
+both - `coalesce(updated_at, _extracted_at)` first, for the interval, then
+`(_seq, _row_seq)` to break ties in landing order.
+
+Sequencing on business time alone would be wrong for the reason `silver.sources`
+gives: Jira's search index is eventually consistent, so a payload's own `updated`
+cannot decide which of two payloads we saw last. Sequencing on landing order
+alone would date the interval in extractor-run coordinates, which answers no
+point-in-time question at all. The struct keeps both - at the cost of `__START_AT`
+being a struct, which is why the table people query is a view over the streaming
+one rather than the streaming one itself. That view is a pure projection: no
+window, no join, no shuffle.
+
+A tombstone carries no payload and therefore no `updated`, so its sequence dates
+from `_extracted_at` - the same timestamp the old `deletion_state` join used for
+`deleted_at`. A delete still closes the interval at exactly the instant it did
+before.
 
 Deletes arrive as tombstone rows (`_op = 'D'`) written by the audit sweep in
-`extract/audit.py`, off the `ISSUE_DELETE` records in Jira's own audit log.
-Because the sequence is extraction order, a tombstone written in error still heals
-itself: the next incremental run re-lands the issue with a higher sequence and
-AUTO CDC re-inserts it. That is also why the audit sweep runs *after* the issue
-extraction within a run - see `extract.cli.extract` - so a stale search hit can
-never outrank the tombstone for the same issue.
+`extract/audit.py`, off the `ISSUE_DELETE` records in Jira's own audit log. On the
+current table `apply_as_deletes` removes the row; on the SCD2 table it closes the
+open interval and leaves the history in front of it. Because the sequence ends in
+extraction order, a tombstone written in error still heals itself: the next
+incremental run re-lands the issue with a higher sequence, and AUTO CDC re-inserts
+it on one table and opens a new version on the other. That is also why the audit
+sweep runs *after* the issue extraction within a run - see `extract.cli.extract` -
+so a stale search hit can never outrank the tombstone for the same issue.
 
 What the SCD2 table is, and is not
 ----------------------------------
@@ -64,19 +106,34 @@ being blunt about which is which:
 * "when exactly did the due date move, and who moved it" - `silver_issue_change`,
   built from the same changelog at transaction grain rather than state grain.
 
-Deletes are the end of an interval, not a state. A tombstone carries no payload,
-so treating it as a version would publish a row where every business column is
-NULL - indistinguishable from an issue that was blanked. Instead the tombstone
-closes the last interval and sets `is_deleted`, and because a later upsert simply
-becomes a newer version, a false-positive tombstone self-heals here exactly as it
-does on the current table.
+What this table no longer publishes
+-----------------------------------
+`version_number`, `is_deleted`, `is_extrapolated_start` and `state_observed_at`
+were each a window over an issue's whole history, and AUTO CDC computes none of
+them. They were dropped rather than rebuilt in the view on top, because a window
+there would put back the shuffle this shape exists to remove.
 
-`valid_from_at` on version 1 is the issue's `created_at`, not the `updated` on the
-payload we first saw. During a backfill those differ by however long the issue
-existed before ingestion started, and dating version 1 from the payload would
-leave a hole in front of every issue where "as of" queries return nothing.
-`is_extrapolated_start` marks the rows where that extrapolation happened, and
-`state_observed_at` keeps the honest timestamp next to it.
+* **`version_number`** - order by `valid_from_at`. The intervals are contiguous,
+  so the ordinal is a `row_number()` away for a query that wants one.
+* **`is_deleted`** - never really a property of a version. A deleted issue has
+  *no* open row, so `NOT EXISTS (... WHERE is_current)` answers it at issue grain,
+  and `silver_issue_current` answers it by absence.
+* **`is_extrapolated_start`**, and with it the backdating of version 1 to
+  `created_at`. Version 1 now starts when we first observed the issue, not when
+  Jira created it, so during a backfill "as of" queries return nothing for the
+  window in front of an issue's first extraction. `created_at` is on every row, so
+  the gap is still visible - `valid_from_at > created_at` on the earliest version
+  - it is simply no longer filled in.
+* **`state_observed_at`** - identical to `valid_from_at` once the backdate is
+  gone, and a duplicate column is worse than none.
+
+`silver_issue_scd2_changelog` still publishes `version_number` and `is_deleted`.
+It is a materialized view computing its own history from Jira's changelog, so the
+windows cost it nothing extra, and its version 1 is a synthetic creation row dated
+from `created_at` - genuinely the issue's first state rather than an extrapolation
+from the first payload we landed, which is why it needs no
+`is_extrapolated_start` either. It is the table to reach for when the exact start
+of an issue's history matters.
 """
 
 from pyspark import pipelines as dp
@@ -84,7 +141,6 @@ from pyspark.sql.functions import col, expr, struct
 
 from jira_lakehouse.naming import bronze_namer, silver_namer
 from jira_lakehouse.silver import schema as S
-from jira_lakehouse.silver.sources import IS_PAYLOAD, deletion_state
 
 bronze_name = bronze_namer(spark)  # noqa: F821
 silver_name = silver_namer(spark)  # noqa: F821
@@ -98,21 +154,33 @@ BRONZE_ISSUES = bronze_name("issues")
 
 ISSUE_CURRENT = silver_name(S.ISSUE_CURRENT)
 ISSUE_SCD2 = silver_name(S.ISSUE_SCD2)
+ISSUE_SCD2_STATES = silver_name(S.ISSUE_SCD2_STATES)
 
 #: System columns then canonical columns, in a fixed order, so the tables agree
 #: column for column and a `UNION` between them works.
 STANDARD = list(CFG.standard_columns)
 AUDIT = list(S.AUDIT_COLUMNS)
 
-#: The audit tail with `_op` in front of it. Only the CDC flow's source view uses
-#: this: the flow needs the operation to decide a delete, and `except_column_list`
-#: keeps it off the published table.
+#: The audit tail with `_op` in front of it. Only the CDC flows' source views use
+#: this: a flow needs the operation to decide a delete, and `except_column_list`
+#: keeps it off the published tables.
 CDC_AUDIT = ("_op", *S.AUDIT_COLUMNS)
 
-#: Ordering for everything derived from the landing table. `_seq` is constant
-#: within an extractor run and `_row_seq` breaks ties inside one, the same pair
-#: the AUTO CDC flow sequences by.
-BY_ARRIVAL = "PARTITION BY issue_id ORDER BY _seq, _row_seq"
+#: When this state began, and - via the tail - which payload we saw last.
+#:
+#: `sequence_by` orders the merge *and* becomes `__START_AT` / `__END_AT`, and
+#: those want different answers, so this carries both. `at` is the business
+#: timestamp the interval is published from; `(seq, row_seq)` is landing order,
+#: which decides ties because Jira's search index is eventually consistent and a
+#: payload's own `updated` therefore cannot say which of two we saw last.
+#:
+#: A tombstone has no payload and so no `updated`; it dates from `_extracted_at`,
+#: which is the timestamp the old `deletion_state` join published as `deleted_at`.
+SEQUENCE = struct(
+    expr("coalesce(updated_at, _extracted_at)").alias("at"),
+    col("_seq").alias("seq"),
+    col("_row_seq").alias("row_seq"),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +233,9 @@ dp.create_auto_cdc_flow(
     target=ISSUE_CURRENT,
     source="issue_changes",
     keys=["issue_id"],
-    # _seq is constant per extractor run; _row_seq breaks ties inside a run.
+    # _seq is constant per extractor run; _row_seq breaks ties inside a run. No
+    # business time here: SCD1 keeps one row per key and publishes no interval, so
+    # landing order alone is the whole question.
     sequence_by=struct(col("_seq"), col("_row_seq")),
     apply_as_deletes=expr("_op = 'D'"),
     except_column_list=["_op"],
@@ -178,6 +248,60 @@ dp.create_auto_cdc_flow(
 # ---------------------------------------------------------------------------
 
 
+# A second stream over the same bronze table rather than a second consumer of
+# `issue_changes`, because the two flows want different things from it: this one
+# needs `state_hash`, which the SCD1 table has no use for, and they sequence
+# differently. Two streams also means two checkpoints, so the full refresh a
+# mapping change forces on this side does not disturb the spine.
+@dp.temporary_view(name="issue_states")
+@dp.expect("state_is_dated", "coalesce(updated_at, _extracted_at) IS NOT NULL")
+def issue_states():
+    """The same stream, digested, on its way into the SCD2 flow.
+
+    `state_hash` is the only column the flow tracks history on, so this projection
+    is where "what counts as a state" is decided - one row-local expression over
+    `issue_scd2.tracked_columns`, evaluated as the payload arrives.
+
+    The expectation is on the sequence rather than on a business column, because
+    a row whose sequence is NULL is the one failure AUTO CDC cannot report: it
+    would sort ahead of every real state and be silently ignored. It replaces the
+    old `interval_starts` check on the output, and catches the same thing earlier.
+    """
+    landed = spark.readStream.table(BRONZE_ISSUES).selectExpr(  # noqa: F821
+        "_key AS issue_id", "payload", *CDC_AUDIT
+    )
+    standardised = CFG.standardise(landed, audit=CDC_AUDIT)
+    return standardised.selectExpr("*", f"{CFG.state_hash_sql} AS state_hash")
+
+
+dp.create_streaming_table(
+    name=ISSUE_SCD2_STATES,
+    comment=(
+        f"Internal: issue states after AUTO CDC SCD2. Query `{ISSUE_SCD2}` instead - "
+        "this one carries the validity interval as `__START_AT` / `__END_AT`, typed "
+        "as the sequence struct rather than as the timestamps people want."
+    ),
+    cluster_by=["project_key", "issue_id"],
+)
+
+dp.create_auto_cdc_flow(
+    target=ISSUE_SCD2_STATES,
+    source="issue_states",
+    keys=["issue_id"],
+    sequence_by=SEQUENCE,
+    # On SCD2 this closes the open interval rather than removing the row, so a
+    # deleted issue keeps the history in front of its tombstone.
+    apply_as_deletes=expr("_op = 'D'"),
+    except_column_list=["_op"],
+    stored_as_scd_type=2,
+    # The digest, and nothing else. Every tracked column is already inside it, so
+    # this is `issue_scd2.tracked_columns` expressed in the one place AUTO CDC
+    # looks - and a change to an untracked column updates the open row in place
+    # instead of opening a version nobody asked for.
+    track_history_column_list=["state_hash"],
+)
+
+
 @dp.materialized_view(
     name=ISSUE_SCD2,
     comment=(
@@ -185,7 +309,9 @@ dp.create_auto_cdc_flow(
         "the verbatim `payload` that produced that state. Which columns count as a "
         f"state change is `{S.ISSUE_SCD2}.tracked_columns` in the environment's mapping "
         "file - this table's own block; the default '*' tracks every standardised "
-        "column, and never `payload`. "
+        "column, and never `payload`. A change to that file, or to that list, needs a "
+        "full refresh: it moves the state digest, so the row set goes stale and not "
+        "just a column. "
         "State history is at extraction granularity - use "
         f"{silver_name(S.ISSUE_CHANGE)} for exact transition times."
     ),
@@ -194,64 +320,24 @@ dp.create_auto_cdc_flow(
 @dp.expect("interval_starts", "valid_from_at IS NOT NULL")
 @dp.expect("interval_is_ordered", "valid_to_at IS NULL OR valid_to_at >= valid_from_at")
 def issue_scd2():
-    landed = spark.read.table(BRONZE_ISSUES)  # noqa: F821
+    """The states table with the interval unwrapped. A projection and nothing else.
 
-    # A tombstone has no payload, so it cannot be a state. It closes one.
-    upserts = landed.where(IS_PAYLOAD).selectExpr("_key AS issue_id", "payload", *AUDIT)
-    standardised = CFG.standardise(upserts)
-
-    # The lookback overlap re-lands unchanged issues every run, so most of what
-    # arrives here is a repeat. Hashing the tracked columns and keeping only the
-    # rows that differ from their predecessor is what turns "every payload we
-    # ever saw" into "every state the issue was ever in".
-    hashed = standardised.selectExpr("*", f"{CFG.state_hash_sql} AS state_hash")
-    states = hashed.selectExpr(
-        "*", f"lag(state_hash) OVER ({BY_ARRIVAL}) AS previous_state_hash"
-    ).where("previous_state_hash IS NULL OR previous_state_hash <> state_hash")
-
-    numbered = states.selectExpr(
-        "*",
-        f"row_number() OVER ({BY_ARRIVAL}) AS version_number",
-        # `updated` is when Jira says the issue reached this state. `_extracted_at`
-        # is only a fallback for a payload with no `updated` at all.
-        "coalesce(updated_at, _extracted_at) AS state_observed_at",
-    )
-    dated = numbered.selectExpr(
-        "*",
-        "CASE WHEN version_number = 1 THEN coalesce(created_at, state_observed_at) "
-        "     ELSE state_observed_at END AS valid_from_at",
-    )
-    intervals = dated.selectExpr(
-        "*",
-        "lead(valid_from_at) OVER (PARTITION BY issue_id ORDER BY version_number) "
-        "AS next_valid_from_at",
-    )
-
-    # Deleted iff the *newest* thing we hold for the issue is a tombstone - the
-    # same rule `apply_as_deletes` applies to the current table, from the one
-    # definition in `silver.sources`, so the two cannot disagree.
-    return (
-        intervals.join(deletion_state(spark, BRONZE_ISSUES), ["issue_id"], "left")  # noqa: F821
-        .selectExpr(
-            "issue_id",
-            *STANDARD,
-            "version_number",
-            "valid_from_at",
-            "coalesce(next_valid_from_at, "
-            "         CASE WHEN issue_is_deleted THEN deleted_at END) AS valid_to_at",
-            "next_valid_from_at IS NULL "
-            "  AND NOT coalesce(issue_is_deleted, false) AS is_current",
-            "next_valid_from_at IS NULL "
-            "  AND coalesce(issue_is_deleted, false) AS is_deleted",
-            # Version 1 claims the issue looked like this from creation. It only
-            # genuinely did if we saw it before anybody edited it.
-            "version_number = 1 AND created_at IS NOT NULL "
-            "  AND created_at < state_observed_at AS is_extrapolated_start",
-            "state_observed_at",
-            "state_hash",
-            # The payload *as of this state*, not the current one: the version
-            # this row describes is the one that payload produced.
-            S.PAYLOAD_COLUMN,
-            *AUDIT,
-        )
+    Every expression here is row-local, so this costs a scan and no shuffle - which
+    is the whole reason `version_number` and the rest were dropped rather than
+    rebuilt here. See the module docstring for what went and how to get it back.
+    """
+    return spark.read.table(ISSUE_SCD2_STATES).selectExpr(  # noqa: F821
+        "issue_id",
+        *STANDARD,
+        # `__START_AT` and `__END_AT` are the sequence struct, so the timestamp
+        # comes off its first field. An open interval has `__END_AT` NULL, and a
+        # closed one was closed either by the next state or by a tombstone.
+        "`__START_AT`.at AS valid_from_at",
+        "`__END_AT`.at AS valid_to_at",
+        "`__END_AT` IS NULL AS is_current",
+        "state_hash",
+        # The payload *as of this state*: the newest one that produced it, since an
+        # untracked change updates the open row rather than opening a version.
+        S.PAYLOAD_COLUMN,
+        *AUDIT,
     )
