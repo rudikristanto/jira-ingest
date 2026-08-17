@@ -52,12 +52,28 @@ resources:
         # to the same names, rather than failing later on a duplicate dataset.
         jira.silver_table_prefix: ${var.silver_table_prefix}
         jira.silver_table_suffix: ${var.silver_table_suffix}
+        # And gold's. `gold_schema` is empty by default, which publishes gold into
+        # this same schema next to the other two; set it and every gold dataset
+        # becomes a fully-qualified name in a schema of its own, which is how the
+        # tables executives query get granted separately from the landing layer.
+        # The catalog is always supplied so the qualifier never has to guess.
+        jira.gold_table_prefix: ${var.gold_table_prefix}
+        jira.gold_table_suffix: ${var.gold_table_suffix}
+        jira.gold_schema: ${var.gold_schema}
+        jira.gold_catalog: ${var.catalog}
         # Which conf/<env>.yml the silver layer standardises custom fields with.
         # The path is where a bundle deploy syncs the repository, so the mapping
         # is versioned with the code that reads it; the loader also falls back to
         # a repository-relative path, which is what makes the stubbed tests work.
         jira.field_map_env: ${var.field_map_env}
         jira.field_map_path: ${workspace.file_path}/conf
+        # The gold layer's semantic model: which issue types are papers, which
+        # project is the governance space, what "approved" is called, and the
+        # thresholds behind "at risk". One file rather than one per environment -
+        # custom field *numbers* are per-site, but issue type names and project
+        # keys are the business's vocabulary and are the same everywhere. Same
+        # directory as the field maps, so one setting covers both.
+        jira.gold_model_path: ${workspace.file_path}/conf
         # Jira timestamps carry an offset; normalise all display/parsing to UTC
         # so nobody has to wonder which timezone a bronze timestamp is in.
         spark.sql.session.timeZone: UTC

@@ -14,7 +14,7 @@ into plain, queryable columns.
 | Auth | Basic auth with an unscoped API token (`email:token`) |
 | Transform | Lakeflow Declarative Pipelines, Python 3.12 |
 | Deploy | Declarative Automation Bundle via the VS Code extension |
-| Target | `<catalog>.bronze.*` — 30 `bronze_*` + 35 `silver_*` |
+| Target | `<catalog>.bronze.*` — 30 `bronze_*` + 35 `silver_*` + 24 `gold_*` |
 
 ---
 
@@ -147,6 +147,11 @@ src/jira_lakehouse/                  ← everything Python, one package
     reference.py                     one column list per dimension view
     sources.py                       how silver reads bronze: the five "current" rules
 
+  gold/                              ← the gold definitions, importable, no spark
+    model.py                         conf/gold.yml: roles, spaces, dates, policy → SQL
+    lineage.py                       the portfolio chain: parent climb + link hops
+    schema.py                        dataset names, the health rule, the narrative
+
   pipelines/bronze/                  ← the declarative pipeline, layer 1
     00_landing.py                    Auto Loader → bronze_* streaming tables.
                                      The whole layer; there is nothing else here.
@@ -160,9 +165,18 @@ src/jira_lakehouse/                  ← everything Python, one package
     30_dimensions.py                 22 dimension views + a de-fanned sprint view
     40_audit.py                      the audit log, deduped per record id
 
+  pipelines/gold/                    ← the same pipeline, layer 3
+    10_dimensions.py                 8 conformed dimensions, incl. a generated date spine
+    20_lineage.py                    the portfolio chain + the division bridge
+    30_events.py                     status intervals, changes, baselines, approval gates
+    40_issue.py                      the wide issue spine, in two passes (health rollup)
+    50_marts.py                      completion, daily snapshot, paper/initiative/permit
+    60_conformance.py                model exceptions and coverage
+
 docs/
   pipeline.md                        how the declarative pipeline works, in depth
   silver.md                          the mapping file, the three issue tables, the facts
+  gold.md                            the portfolio model, the health rule, the marts
   extract-syntax.md                  conf/<env>.yml `extract`: every Jira value shape
   jira-api-pitfalls.md               rate limits, consistency, timezones, gotchas
   queries.md                         how to query VARIANT + monitoring SQL
@@ -808,7 +822,15 @@ second without a workspace.
 - **`silver_audit_records` starts when ingestion does.** The first run reaches
   `audit_initial_days` (default 30) back and no further, so the table is not a
   historical audit archive — it becomes one from the day you deploy.
-- **No gold layer yet.** Silver stops at "one row per thing that happened", which
-  is the last point at which the facts are unambiguous. Cycle time, sprint
-  commitment and epic rollups each need a definition somebody owns, so they go in
-  gold; they are sketched in [docs/silver.md §10](docs/silver.md).
+- **The gold layer's definitions are configuration, and the defaults are guesses.**
+  What "at risk" means, when a commitment was made, what counts as done — all of
+  it is `conf/gold.yml`, and the shipped file's status names and approval
+  vocabulary were written against the model as described rather than read off the
+  site. Check `gold_model_exception` after the first run, before anybody sees a
+  dashboard: `unknown_status` and `funnel_gate_disagreement` are the two that
+  quietly change every number. See [docs/gold.md §8](docs/gold.md).
+- **`conf/gold.yml` names dev's canonical fields.** `uat.yml` and `prd.yml` still
+  carry the original example field set, so the gold model reports 13
+  `unknown_date_column` / `unknown_gate_field` errors against either of them.
+  Those two files need the same fields dev has, with that environment's ids —
+  which is what `tests/test_fieldmap.py` is already failing about.

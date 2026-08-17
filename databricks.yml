@@ -67,6 +67,32 @@ variables:
   silver_table_suffix:
     description: See silver_table_prefix. Empty by default.
     default: ""
+  gold_table_prefix:
+    description: >-
+      The gold layer - the dimensions, the issue spine, the event facts and the
+      executive marts - is named {prefix}_<entity>_{suffix}. Defaults to `gold`.
+      The prefix survives even when gold publishes to its own schema, on purpose:
+      `gold.issue` sitting next to `bronze.issues` is one keystroke from a very
+      confusing mistake, and a name that says which layer it is stays unambiguous
+      in a query that joins two of them.
+    default: gold
+  gold_table_suffix:
+    description: See gold_table_prefix. Empty by default.
+    default: ""
+  gold_schema:
+    description: >-
+      Where gold publishes. Empty - the default - means the same schema as bronze
+      and silver, told apart by the prefix, which is the configuration guaranteed
+      to work everywhere.
+      Set it to `gold` and the datasets are named <catalog>.<schema>.gold_* and
+      land in a schema of their own. Worth doing, and the reason has nothing to do
+      with naming: analysts and executives get SELECT on gold and nothing else,
+      and a Genie space is scoped to a schema - pointing one at the bronze schema
+      would put 29 landing tables of raw VARIANT in front of it and make every
+      answer worse. It needs a workspace that supports publishing to more than one
+      schema from one pipeline, which is why it is opt-in.
+      Create and grant the schema before setting this; the pipeline does not.
+    default: ""
   field_map_env:
     description: >-
       Which conf/<env>.yml the silver layer standardises with. Jira custom field

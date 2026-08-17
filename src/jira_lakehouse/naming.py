@@ -66,6 +66,23 @@ BRONZE_PREFIX_KEY = "jira.bronze_table_prefix"
 BRONZE_SUFFIX_KEY = "jira.bronze_table_suffix"
 SILVER_PREFIX_KEY = "jira.silver_table_prefix"
 SILVER_SUFFIX_KEY = "jira.silver_table_suffix"
+GOLD_PREFIX_KEY = "jira.gold_table_prefix"
+GOLD_SUFFIX_KEY = "jira.gold_table_suffix"
+
+#: Where gold publishes. Empty - the default - means the pipeline's own schema,
+#: alongside bronze and silver, told apart by the `gold` prefix. That is the
+#: configuration that is guaranteed to work.
+#:
+#: Set it, and gold's datasets are named `<catalog>.<schema>.gold_*` and land in
+#: a schema of their own. Worth doing, because the reason to separate gold has
+#: nothing to do with naming: analysts and executives get `SELECT` on gold and
+#: nothing else, and a Genie space is scoped to a schema - pointing one at the
+#: bronze schema would put 29 landing tables of raw VARIANT in front of it and
+#: make every answer worse. It needs the workspace to support publishing to more
+#: than one schema from one pipeline, which is why it is opt-in rather than the
+#: default.
+GOLD_SCHEMA_KEY = "jira.gold_schema"
+GOLD_CATALOG_KEY = "jira.gold_catalog"
 
 #: Applied when the pipeline configuration does not set a bronze prefix. The only
 #: reason the landing tables are called `bronze_issues` rather than `issues`.
@@ -108,10 +125,17 @@ def _pair(spark: Any, prefix_key: str, suffix_key: str, prefix_default: str = ""
     return spark.conf.get(prefix_key, prefix_default), spark.conf.get(suffix_key, "")
 
 
+#: Gold shares the schema with the other two by default, and its `model_exception`
+#: is a third table nobody would want to see collide with something. Same reason
+#: as silver's: a schema where every table says which layer it belongs to is worth
+#: more than the four characters.
+GOLD_PREFIX_DEFAULT = "gold"
+
 #: `(setting for the prefix, setting for the suffix, prefix default)`, per layer.
 LAYERS: dict[str, tuple[str, str, str]] = {
     "bronze": (BRONZE_PREFIX_KEY, BRONZE_SUFFIX_KEY, BRONZE_PREFIX_DEFAULT),
     "silver": (SILVER_PREFIX_KEY, SILVER_SUFFIX_KEY, SILVER_PREFIX_DEFAULT),
+    "gold": (GOLD_PREFIX_KEY, GOLD_SUFFIX_KEY, GOLD_PREFIX_DEFAULT),
 }
 
 
@@ -142,21 +166,51 @@ def assert_distinct(pairs: dict[str, tuple[str, str]]) -> None:
             )
 
 
+def gold_qualifier(spark: Any) -> str:
+    """`catalog.schema.` for gold, or empty when it shares the pipeline's schema.
+
+    Empty is the default and needs nothing from the workspace. A configured
+    `jira.gold_schema` makes every gold dataset a fully-qualified name, which is
+    how one pipeline publishes into two schemas - and what lets the tables
+    executives query be granted separately from the landing layer.
+
+    The catalog falls back to the pipeline's own, because a gold schema in a
+    *different* catalog is a deployment nobody here has asked for, and guessing
+    at one would be worse than requiring it to be spelled out.
+    """
+    schema = _clean(spark.conf.get(GOLD_SCHEMA_KEY, ""))
+    if not schema:
+        return ""
+    catalog = _clean(spark.conf.get(GOLD_CATALOG_KEY, "")) or _clean(
+        spark.conf.get("spark.databricks.pipelines.catalog", "")
+    )
+    return f"{catalog}.{schema}." if catalog else f"{schema}."
+
+
 def _namer(spark: Any, layer: str) -> Callable[[str], str]:
     """Resolve one layer's pair, after checking it against every other layer.
 
     The check runs from whichever namer is reached first rather than from one
-    designated place, because the modules do not all use both - and a collision
-    that only surfaced when somebody imported the right module would be a worse
-    bug than the one this prevents.
+    designated place, because the modules do not all use every layer - and a
+    collision that only surfaced when somebody imported the right module would be
+    a worse bug than the one this prevents.
+
+    Gold is left out of the check when it has a schema of its own: two layers can
+    only collide inside one schema, and a gold layer publishing to
+    `main.gold.issue` cannot collide with `main.bronze.issue` however the
+    prefixes are set. Including it there would refuse a configuration that
+    works.
     """
+    qualifier = gold_qualifier(spark)
     pairs = {
         name: _pair(spark, prefix_key, suffix_key, default)
         for name, (prefix_key, suffix_key, default) in LAYERS.items()
+        if not (name == "gold" and qualifier)
     }
     assert_distinct(pairs)
-    prefix, suffix = pairs[layer]
-    return lambda entity: compose(prefix, entity, suffix)
+    prefix, suffix = _pair(spark, *LAYERS[layer])
+    lead = qualifier if layer == "gold" else ""
+    return lambda entity: lead + compose(prefix, entity, suffix)
 
 
 def bronze_namer(spark: Any) -> Callable[[str], str]:
@@ -178,3 +232,15 @@ def silver_namer(spark: Any) -> Callable[[str], str]:
     `silver_name("projects")` -> `silver_projects` sits next to `bronze_projects`.
     """
     return _namer(spark, "silver")
+
+
+def gold_namer(spark: Any) -> Callable[[str], str]:
+    """`gold_name(entity)` for the layer people build dashboards on.
+
+    `gold_name("issue")` -> `gold_issue` with the defaults, or
+    `main.gold.gold_issue` when `jira.gold_schema` is set. The prefix survives
+    the schema move on purpose: a table whose name says which layer it is stays
+    unambiguous in a query that joins across two of them, and `gold.issue` next
+    to `bronze.issues` is one keystroke from a very confusing mistake.
+    """
+    return _namer(spark, "gold")

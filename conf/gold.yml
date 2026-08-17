@@ -1,0 +1,228 @@
+# The gold layer's semantic model.
+#
+# One file, not one per environment -- unlike conf/<env>.yml. Custom field
+# *numbers* are a per-site auto-increment, which is why the field mapping is
+# split three ways; issue type names, project keys and workflow statuses are the
+# business's vocabulary and are the same in dev, UAT and production. If that
+# turns out to be false on your site, this file splits the same way silver's did
+# and `jira.gold_model_path` starts pointing at `<env>-gold.yml`.
+#
+# Everything here is a *site convention*, not part of Jira's data model: that
+# papers live in PPM, that governance is ARB, that the permit issue type is
+# called "Permit to Build", that delivery is reached through a link Jira calls
+# "relates to". Hardcoding those strings across gold's SQL would repeat exactly
+# the mistake silver exists to prevent, so they live here, are resolved into SQL
+# at graph-build time, and anything that does not resolve becomes a row in
+# main.gold.gold_model_exception rather than a stack trace.
+#
+# Nothing here fails the pipeline. Check it after every change:
+#
+#   SELECT severity, check_name, subject, message
+#   FROM   main.bronze.gold_model_exception
+#   WHERE  severity = 'error' ORDER BY check_name;
+#
+# A change to this file is a full refresh of gold, and only of gold -- nothing
+# upstream reads it, so no Jira calls are repeated and no Auto Loader checkpoint
+# resets. Bump `model_version` on every semantic change, the way
+# `mapping_version` works in silver: it is what ties a number on a dashboard to
+# the rules that produced it.
+
+model_version: 1
+
+# ---------------------------------------------------------------------------
+# Spaces -- which Jira projects play which part
+# ---------------------------------------------------------------------------
+# Exactly one space role may claim "*", and it becomes the ELSE branch: a new
+# delivery space then needs no change here, which is the common case. A project
+# key named under two roles is an error and the first one wins.
+
+spaces:
+  planning: ["PPM"]
+  governance: ["ARB"]
+  delivery: ["*"]
+
+# ---------------------------------------------------------------------------
+# Roles -- issue_type_name -> the part it plays in the portfolio model
+# ---------------------------------------------------------------------------
+# Matched case-insensitively on the *name*, because the issue type id is
+# per-site like a custom field number and a name is what people recognise.
+#
+# An issue type Jira has that is named nowhere here gets role `other` and is
+# still published, with an `unmodelled_issue_type` row counting it. That is
+# deliberate: the template-driven half of the estate has to survive the layer
+# rather than be filtered out of it, and the count of what does not fit the
+# model is itself a number worth putting on a dashboard.
+#
+# The role names on the left are load-bearing -- gold's SQL is generated from
+# them and `model.ROLES` is the closed list. The names on the right are yours.
+
+roles:
+  strategy_paper: ["Strategy Paper"]
+  project_paper: ["Project Paper"]
+  work_paper: ["Work Paper"]
+  permit: ["Permit to Build"]
+  initiative: ["Initiative"]
+  epic: ["Epic"]
+  story: ["Story"]
+  task: ["Standard Task", "Engineering Task"]
+  bug: ["Bug"]
+  subtask: ["Sub Task"]
+
+# ---------------------------------------------------------------------------
+# Links -- which link types may carry portfolio structure
+# ---------------------------------------------------------------------------
+# An allowlist, and only an allowlist. The *edge* is classified by the roles at
+# its two ends, never by the link type: paper -> permit and paper -> initiative
+# are both "relates to", so the link type cannot tell them apart and the pair of
+# roles can. Leave the list empty to accept any link type.
+#
+# Match is case-insensitive against silver_issue_link.link_type_name, which is
+# Jira's name for the type ("Relates"), not the directional phrasing
+# ("relates to").
+
+links:
+  portfolio_link_types: ["Relates"]
+
+# ---------------------------------------------------------------------------
+# Dates -- the normalised schedule vocabulary
+# ---------------------------------------------------------------------------
+# Nine roles, eight date fields, no two roles carrying the same subset, every
+# one of them nullable. Without a normalisation every health query is a CASE
+# over issue type that somebody has to remember to extend, so gold publishes
+# five slots that mean the same thing on a paper and on a sub-task.
+#
+# Each slot is a coalesce order over *silver* column names -- system columns
+# (due_date) or canonical ones from conf/<env>.yml (planned_end_date). `default`
+# applies to every role without its own entry. A name that is not a silver
+# column is dropped with an `unknown_date_column` error row.
+#
+# Every slot also publishes a `<slot>_source` column naming the field the value
+# came from, so "why is this date not the one in Jira" is answerable without
+# reading this file.
+
+dates:
+  plan_start:
+    default: [planned_start_date, start_date]
+    permit: [start_date]
+    epic: [start_date, planned_start_date]
+  plan_end:
+    # due_date first on epics and permits: there the due date *is* the
+    # commitment, and planned_end_date is frequently not set at all.
+    default: [planned_end_date, due_date]
+    epic: [due_date, planned_end_date]
+    permit: [due_date]
+    story: [due_date]
+    task: [due_date]
+    bug: [due_date]
+    subtask: [due_date]
+  plan_go_live:
+    default: [planned_go_live_date, release_date]
+  actual_start:
+    # Backstopped by the first transition into `indeterminate` where this is
+    # NULL -- see `policy.backstop_actual_dates`.
+    default: [actual_start_date]
+  actual_end:
+    # Backstopped by the first transition into `done`.
+    default: [actual_completion_date]
+
+# ---------------------------------------------------------------------------
+# Gates -- the approval funnel, from the four approval custom fields
+# ---------------------------------------------------------------------------
+# `field` is a canonical name from conf/<env>.yml; `granted_values` is the
+# vocabulary that counts as passed, matched case-insensitively. A field that the
+# environment's mapping does not resolve gets an `unknown_gate_field` error row
+# and the gate is dropped.
+#
+# CONFIRM THESE VALUES. Yes/Approved is a guess at the option vocabulary; the
+# real one is:
+#
+#   SELECT DISTINCT prf_approval FROM main.bronze.silver_issue_current;
+
+gates:
+  prf:
+    field: prf_approval
+    granted_values: ["Yes", "Approved"]
+  fd:
+    field: fd_approval
+    granted_values: ["Yes", "Approved"]
+  director_of_tech:
+    field: director_of_tech_approval
+    granted_values: ["Yes", "Approved"]
+  eab:
+    field: eab_approval
+    granted_values: ["Yes", "Approved"]
+
+# ---------------------------------------------------------------------------
+# Funnel -- the workflow statuses that define approval progress
+# ---------------------------------------------------------------------------
+# By status *name*, case-insensitively. A status named nowhere here gets stage
+# `other` and an `unknown_status` info row with a count, which is how you find
+# out somebody added a status last month.
+#
+# CONFIRM THESE NAMES against:
+#
+#   SELECT status_name, count(*) FROM main.bronze.silver_issue_current
+#   WHERE project_key IN ('PPM','ARB') GROUP BY 1 ORDER BY 2 DESC;
+#
+# `approved` is the one that matters most: `policy.baseline_anchor: approval`
+# reads it to decide when a commitment was made, so a missing name here moves
+# every variance-to-baseline number on the dashboard.
+
+funnel:
+  draft: ["Draft", "New", "Open", "To Do"]
+  in_review: ["In Review", "Under Review", "Pending Approval", "In Progress"]
+  approved: ["Approved", "Permit Granted", "Endorsed"]
+  rejected: ["Rejected", "Declined", "Not Approved"]
+  cancelled: ["Cancelled", "Canceled", "Withdrawn", "On Hold"]
+  delivered: ["Done", "Closed", "Completed", "Live"]
+
+# ---------------------------------------------------------------------------
+# Policy -- what a business owner may change without touching SQL
+# ---------------------------------------------------------------------------
+
+policy:
+  # What counts as the committed baseline. `approval` is the planned end date as
+  # it stood when the issue first reached a status in `funnel.approved`, which
+  # is what "variance to committed baseline" means in a governance forum;
+  # `first_value` is the first non-null planned end date ever recorded, which is
+  # always available and flatters delivery. Issues that never reached an
+  # approved status fall back to `first_value` either way.
+  baseline_anchor: approval
+
+  # When something is done. `first_done` is the first transition into a status
+  # whose category is `done` -- the only one of the three that is always
+  # populated and always means the same thing. `resolved_at` uses Jira's
+  # resolution date, `actual_completion` the custom field.
+  completion_event: first_done
+
+  # Which measure `pct_complete` aliases. Both `pct_complete_by_count` and
+  # `pct_complete_by_points` are published regardless.
+  progress_basis: child_count
+
+  # Which of the two point fields the points basis reads. The site has both
+  # `story_point` and `story_point_estimate`; whichever is authoritative,
+  # somebody has to say so, and until then the points basis is not trustworthy.
+  story_point_column: story_point_estimate
+
+  # Fill an empty actual_start / actual_end from the status history. Turn this
+  # off and cycle time is only measurable on issues whose custom date fields
+  # were filled in, which is a survey of form-filling rather than a metric.
+  backstop_actual_dates: true
+
+  # Thresholds. `stale_days` is "no update in N days"; the two slip thresholds
+  # are calendar days between the committed baseline and the current plan.
+  stale_days: 30
+  at_risk_slip_days: 7
+  off_track_slip_days: 30
+  late_start_grace_days: 5
+
+  # January = 1. Drives gold_dim_date's fiscal_year / fiscal_quarter, which is
+  # what makes "last quarter" resolve the way the business means it.
+  fiscal_year_start_month: 1
+
+  # ISO weekday numbers that count as working days: Monday is 1, Sunday is 7.
+  working_days: [1, 2, 3, 4, 5]
+
+  # How far gold_dim_date reaches either side of today.
+  date_spine_start: "2020-01-01"
+  date_spine_end_years_ahead: 3
