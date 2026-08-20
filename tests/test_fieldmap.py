@@ -30,6 +30,7 @@ from jira_lakehouse.silver.fieldmap import (
     resolve_field_map_path,
 )
 from jira_lakehouse.silver.schema import (
+    AUDIT_COLUMNS,
     CHANGELOG_COMPUTED_COLUMNS,
     CHANGELOG_DERIVED_COLUMNS,
     CHANGELOG_IMMUTABLE_COLUMNS,
@@ -880,3 +881,62 @@ for env in ENVIRONMENTS:
         resolve(again.field_map)
     )
 print("path resolution and deterministic expressions OK")
+
+# ---------------------------------------------------------------------------
+# The declared schema of silver_issue_current
+# ---------------------------------------------------------------------------
+#
+# `create_streaming_table` is given this DDL so the seven materialized views that
+# batch-read the table resolve during graph analysis, on a schema where the table
+# has never been created. A declaration that disagrees with the projection is
+# worse than none - the pipeline would fail the update on a schema mismatch, or
+# publish a column that reads NULL - so the two are checked against each other
+# here rather than on a deploy.
+
+for env in ENVIRONMENTS:
+    cfg = CONFIGS[env]
+    ddl = cfg.issue_table_ddl
+    columns = [part.strip().split(" ", 1) for part in ddl.split(", ")]
+    names = [name for name, _type in columns]
+    types = [typ for _name, typ in columns]
+
+    # The column set and its order, exactly as `standardise` emits it.
+    assert names == [
+        "issue_id",
+        *cfg.standard_columns,
+        PAYLOAD_COLUMN,
+        *AUDIT_COLUMNS,
+    ], f"{env}: declared columns do not match the projection: {names}"
+
+    # `_op` rides the stream into the flow and `except_column_list` drops it
+    # before the table, so declaring it would add a column the flow never writes.
+    assert "_op" not in names, f"{env}: _op must not be declared"
+
+    assert all(typ == typ.upper() and typ for typ in types), f"{env}: {types}"
+
+    declared = dict(columns)
+    # Every canonical field is published as the type the mapping file declares,
+    # which is the same type the unresolved `CAST(NULL AS ...)` falls back to.
+    for field in cfg.field_map.fields:
+        assert declared[field.name] == field.spark_type, (
+            f"{env}: {field.name} declared {declared[field.name]}, "
+            f"projected as {field.spark_type}"
+        )
+
+    # The three shapes worth pinning, because getting any of them wrong reads as
+    # a silently NULL column rather than an error: the payload, an array off an
+    # array-of-objects, and a timestamp that goes through Jira's own format.
+    assert declared[PAYLOAD_COLUMN] == "VARIANT"
+    assert declared["component_ids"] == "ARRAY<STRING>"
+    assert declared["created_at"] == "TIMESTAMP"
+    assert declared["due_date"] == "DATE"
+    assert declared["subtask_count"] == "INT"
+    assert declared["_seq"] == "BIGINT"
+
+# Deterministic, for the same reason the expressions are: a schema that changed
+# between deploys would recreate the table for nothing.
+for env in ENVIRONMENTS:
+    again = build_config(load_field_map(os.path.join(CONF, f"{env}.yml"), env))
+    assert again.issue_table_ddl == CONFIGS[env].issue_table_ddl
+
+print("issue_current declared schema OK")

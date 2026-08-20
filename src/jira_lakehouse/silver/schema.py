@@ -164,99 +164,134 @@ def dimension_entities() -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 
-def _v(path: str, typ: str = "string") -> str:
-    return f"try_variant_get(payload, '$.{path}', '{typ}')"
+#: `(sql over payload, the type that sql yields)`. The type travels *with* the
+#: expression rather than being written out beside it, because
+#: `SilverConfig.issue_table_ddl` has to declare it to the pipeline and a
+#: hand-copied second answer would drift the first time somebody changed one and
+#: not the other - silently, since a wrong declared type reads as NULL.
+Projection = tuple[str, str]
 
 
-def _ts(path: str) -> str:
-    return read_sql(f"$.{path}", "timestamp")
+def _v(path: str, typ: str = "string") -> Projection:
+    return f"try_variant_get(payload, '$.{path}', '{typ}')", typ
 
 
-def _date(path: str) -> str:
-    return read_sql(f"$.{path}", "date")
+def _ts(path: str) -> Projection:
+    return read_sql(f"$.{path}", "timestamp"), "timestamp"
 
 
-def _names(path: str) -> str:
+def _date(path: str) -> Projection:
+    return read_sql(f"$.{path}", "date"), "date"
+
+
+def _names(path: str) -> Projection:
     """`name` off each element of an array-of-objects field (components, versions)."""
+    array, _ = _v(path, "array<variant>")
     return (
-        f"filter(transform({_v(path, 'array<variant>')}, "
-        f"x -> try_variant_get(x, '$.name', 'string')), v -> v IS NOT NULL)"
+        f"filter(transform({array}, "
+        f"x -> try_variant_get(x, '$.name', 'string')), v -> v IS NOT NULL)",
+        "array<string>",
     )
 
 
-def _ids(path: str) -> str:
+def _ids(path: str) -> Projection:
+    array, _ = _v(path, "array<variant>")
     return (
-        f"filter(transform({_v(path, 'array<variant>')}, "
-        f"x -> try_variant_get(x, '$.id', 'string')), v -> v IS NOT NULL)"
+        f"filter(transform({array}, "
+        f"x -> try_variant_get(x, '$.id', 'string')), v -> v IS NOT NULL)",
+        # String, not bigint: these are Jira ids, and every other id column in
+        # silver is a string. The `id` in the payload is a string too.
+        "array<string>",
     )
 
 
-#: `(column, sql over payload, kind)`. `kind` is `array` or `scalar`, and is only
-#: consulted when building the SCD2 change hash - an array has to be sorted
-#: before it is hashed or Jira handing back the same sprint list in a different
-#: order invents a version that never happened.
-SYSTEM_COLUMNS: tuple[tuple[str, str, str], ...] = (
-    ("issue_key", _v("key"), "scalar"),
-    ("project_id", _v("fields.project.id"), "scalar"),
-    ("project_key", _v("fields.project.key"), "scalar"),
-    ("project_name", _v("fields.project.name"), "scalar"),
-    ("issue_type_id", _v("fields.issuetype.id"), "scalar"),
-    ("issue_type_name", _v("fields.issuetype.name"), "scalar"),
-    ("issue_type_hierarchy_level", _v("fields.issuetype.hierarchyLevel", "int"), "scalar"),
-    ("is_subtask", _v("fields.issuetype.subtask", "boolean"), "scalar"),
-    ("parent_issue_id", _v("fields.parent.id"), "scalar"),
-    ("parent_issue_key", _v("fields.parent.key"), "scalar"),
-    ("summary", _v("fields.summary"), "scalar"),
-    ("status_id", _v("fields.status.id"), "scalar"),
-    ("status_name", _v("fields.status.name"), "scalar"),
+def _size(path: str) -> Projection:
+    """How many elements an array field holds, without publishing the array."""
+    array, _ = _v(path, "array<variant>")
+    return f"size({array})", "int"
+
+
+def _col(name: str, projection: Projection, kind: str = "scalar") -> tuple[str, str, str, str]:
+    """One `SYSTEM_COLUMNS` entry, with the type unpacked out of the projection."""
+    sql, typ = projection
+    return name, sql, kind, typ
+
+
+#: `(column, sql over payload, kind, type)`. `kind` is `array` or `scalar`, and
+#: is only consulted when building the SCD2 change hash - an array has to be
+#: sorted before it is hashed or Jira handing back the same sprint list in a
+#: different order invents a version that never happened. `type` is whatever the
+#: sql yields, and is here so `issue_table_ddl` can declare the table's schema
+#: from the same definitions the projection is built from.
+SYSTEM_COLUMNS: tuple[tuple[str, str, str, str], ...] = (
+    _col("issue_key", _v("key")),
+    _col("project_id", _v("fields.project.id")),
+    _col("project_key", _v("fields.project.key")),
+    _col("project_name", _v("fields.project.name")),
+    _col("issue_type_id", _v("fields.issuetype.id")),
+    _col("issue_type_name", _v("fields.issuetype.name")),
+    _col("issue_type_hierarchy_level", _v("fields.issuetype.hierarchyLevel", "int")),
+    _col("is_subtask", _v("fields.issuetype.subtask", "boolean")),
+    _col("parent_issue_id", _v("fields.parent.id")),
+    _col("parent_issue_key", _v("fields.parent.key")),
+    _col("summary", _v("fields.summary")),
+    _col("status_id", _v("fields.status.id")),
+    _col("status_name", _v("fields.status.name")),
     # 'new' / 'indeterminate' / 'done' - the vocabulary silver_status_category
     # uses, so it joins, and the only status attribute that is stable enough to
     # base a cycle-time definition on. Workflow names are not.
-    ("status_category_key", _v("fields.status.statusCategory.key"), "scalar"),
-    ("status_category_name", _v("fields.status.statusCategory.name"), "scalar"),
-    ("priority_id", _v("fields.priority.id"), "scalar"),
-    ("priority_name", _v("fields.priority.name"), "scalar"),
-    ("resolution_id", _v("fields.resolution.id"), "scalar"),
-    ("resolution_name", _v("fields.resolution.name"), "scalar"),
-    ("assignee_account_id", _v("fields.assignee.accountId"), "scalar"),
-    ("assignee_display_name", _v("fields.assignee.displayName"), "scalar"),
-    ("reporter_account_id", _v("fields.reporter.accountId"), "scalar"),
-    ("reporter_display_name", _v("fields.reporter.displayName"), "scalar"),
-    ("creator_account_id", _v("fields.creator.accountId"), "scalar"),
-    ("security_level_id", _v("fields.security.id"), "scalar"),
-    ("labels", _v("fields.labels", "array<string>"), "array"),
-    ("component_ids", _ids("fields.components"), "array"),
-    ("component_names", _names("fields.components"), "array"),
-    ("fix_version_ids", _ids("fields.fixVersions"), "array"),
-    ("fix_version_names", _names("fields.fixVersions"), "array"),
-    ("affects_version_names", _names("fields.versions"), "array"),
-    ("created_at", _ts("fields.created"), "scalar"),
-    ("updated_at", _ts("fields.updated"), "scalar"),
-    ("resolved_at", _ts("fields.resolutiondate"), "scalar"),
-    ("status_changed_at", _ts("fields.statuscategorychangedate"), "scalar"),
+    _col("status_category_key", _v("fields.status.statusCategory.key")),
+    _col("status_category_name", _v("fields.status.statusCategory.name")),
+    _col("priority_id", _v("fields.priority.id")),
+    _col("priority_name", _v("fields.priority.name")),
+    _col("resolution_id", _v("fields.resolution.id")),
+    _col("resolution_name", _v("fields.resolution.name")),
+    _col("assignee_account_id", _v("fields.assignee.accountId")),
+    _col("assignee_display_name", _v("fields.assignee.displayName")),
+    _col("reporter_account_id", _v("fields.reporter.accountId")),
+    _col("reporter_display_name", _v("fields.reporter.displayName")),
+    _col("creator_account_id", _v("fields.creator.accountId")),
+    _col("security_level_id", _v("fields.security.id")),
+    _col("labels", _v("fields.labels", "array<string>"), "array"),
+    _col("component_ids", _ids("fields.components"), "array"),
+    _col("component_names", _names("fields.components"), "array"),
+    _col("fix_version_ids", _ids("fields.fixVersions"), "array"),
+    _col("fix_version_names", _names("fields.fixVersions"), "array"),
+    _col("affects_version_names", _names("fields.versions"), "array"),
+    _col("created_at", _ts("fields.created")),
+    _col("updated_at", _ts("fields.updated")),
+    _col("resolved_at", _ts("fields.resolutiondate")),
+    _col("status_changed_at", _ts("fields.statuscategorychangedate")),
     # Date, not instant: Jira stores a due date with no time component, and
     # widening it to a timestamp invents a midnight in some timezone.
-    ("due_date", _date("fields.duedate"), "scalar"),
-    ("original_estimate_seconds", _v("fields.timeoriginalestimate", "bigint"), "scalar"),
-    ("remaining_estimate_seconds", _v("fields.timeestimate", "bigint"), "scalar"),
-    ("time_spent_seconds", _v("fields.timespent", "bigint"), "scalar"),
-    ("aggregate_time_spent_seconds", _v("fields.aggregatetimespent", "bigint"), "scalar"),
-    (
+    _col("due_date", _date("fields.duedate")),
+    _col("original_estimate_seconds", _v("fields.timeoriginalestimate", "bigint")),
+    _col("remaining_estimate_seconds", _v("fields.timeestimate", "bigint")),
+    _col("time_spent_seconds", _v("fields.timespent", "bigint")),
+    _col("aggregate_time_spent_seconds", _v("fields.aggregatetimespent", "bigint")),
+    _col(
         "aggregate_original_estimate_seconds",
         _v("fields.aggregatetimeoriginalestimate", "bigint"),
-        "scalar",
     ),
-    ("watch_count", _v("fields.watches.watchCount", "int"), "scalar"),
-    ("comment_count", _v("fields.comment.total", "int"), "scalar"),
-    ("vote_count", _v("fields.votes.votes", "int"), "scalar"),
-    ("subtask_count", f"size({_v('fields.subtasks', 'array<variant>')})", "scalar"),
+    _col("watch_count", _v("fields.watches.watchCount", "int")),
+    _col("comment_count", _v("fields.comment.total", "int")),
+    _col("vote_count", _v("fields.votes.votes", "int")),
+    _col("subtask_count", _size("fields.subtasks")),
 )
 
-SYSTEM_COLUMN_NAMES = tuple(name for name, _sql, _kind in SYSTEM_COLUMNS)
+SYSTEM_COLUMN_NAMES = tuple(name for name, _sql, _kind, _type in SYSTEM_COLUMNS)
 
 #: Carried through from bronze's envelope so a silver row can always be traced
-#: back to the extractor run that produced it.
-AUDIT_COLUMNS = ("_seq", "_row_seq", "_extracted_at", "_run_id")
+#: back to the extractor run that produced it, with the types `00_landing.py`
+#: reads them out of the envelope as - `issue_table_ddl` declares these too.
+AUDIT_COLUMN_TYPES: tuple[tuple[str, str], ...] = (
+    ("_seq", "bigint"),
+    ("_row_seq", "bigint"),
+    ("_extracted_at", "timestamp"),
+    ("_run_id", "string"),
+)
+
+AUDIT_COLUMNS = tuple(name for name, _type in AUDIT_COLUMN_TYPES)
 
 #: The verbatim Jira object bronze landed, republished so nothing Jira sent is out
 #: of reach from silver. Never part of the SCD2 change hash - see `_resolve_tracked`.
@@ -623,6 +658,55 @@ class SilverConfig:
     def environment(self) -> str:
         return self.field_map.environment
 
+    # ------------------------------------------------------------- declaring
+
+    @property
+    def issue_table_ddl(self) -> str:
+        """`silver_issue_current`'s published schema, as a SQL DDL string.
+
+        Declared on `create_streaming_table` rather than left to the AUTO CDC
+        flow to discover, because **seven materialized views batch-read that
+        table** - the three children, three of the facts, and the mapping-error
+        table - and the pipeline resolves their reads during graph analysis,
+        which runs before any flow has written a row. With no declared schema
+        there is nothing to resolve them against on a schema where the table has
+        never been created, and the first update of a new environment fails with
+        `TABLE_OR_VIEW_NOT_FOUND` naming a table it is itself about to create.
+        Every later update finds it there and the problem disappears, which is
+        what makes this worth declaring rather than working around by hand.
+
+        Every type here comes from the expression that produces the column - the
+        system columns carry theirs through `SYSTEM_COLUMNS`, the canonical ones
+        take the `type:` out of the mapping file - so the declaration cannot
+        drift from the projection. It does mean the schema is environment
+        specific, since the canonical columns are; that is correct, and it is why
+        this is generated per update rather than written down anywhere.
+
+        `_op` is absent on purpose: it rides the stream in beside the audit tail
+        so the flow can read a delete, and `except_column_list` drops it again
+        before the table. `__START_AT` / `__END_AT` are absent because this is the
+        SCD1 target - the SCD2 one publishes an interval and is not declared here.
+        """
+        columns = [
+            ("issue_id", "string"),
+            *((name, typ) for name, _sql, _kind, typ in SYSTEM_COLUMNS),
+            *self.canonical_types,
+            (PAYLOAD_COLUMN, "variant"),
+            *AUDIT_COLUMN_TYPES,
+        ]
+        return ", ".join(f"{name} {typ.upper()}" for name, typ in columns)
+
+    @property
+    def canonical_types(self) -> tuple[tuple[str, str], ...]:
+        """Each canonical column and the type it is published as.
+
+        `spark_type` rather than the raw `type:`, so an unsupported declaration
+        lands as STRING here exactly as it does in the `CAST(NULL AS ...)` the
+        projection falls back to. The two have to agree or the declared schema
+        and the column disagree on a field nobody has mapped yet.
+        """
+        return tuple((field.name, field.spark_type) for field in self.field_map.fields)
+
     # ---------------------------------------------------------------- shaping
 
     def standardise(self, source: Any, audit: tuple[str, ...] = AUDIT_COLUMNS) -> Any:
@@ -640,7 +724,7 @@ class SilverConfig:
         can read it. `except_column_list` drops it again before it reaches the
         table, so the published column set is the same either way.
         """
-        system = [f"{sql} AS {name}" for name, sql, _kind in SYSTEM_COLUMNS]
+        system = [f"{sql} AS {name}" for name, sql, _kind, _type in SYSTEM_COLUMNS]
         canonical = [f"{sql} AS {name}" for name, sql in self.canonical_columns]
         return source.selectExpr("issue_id", *system, "payload", *audit).selectExpr(
             "issue_id", *SYSTEM_COLUMN_NAMES, *canonical, "payload", *audit
@@ -673,7 +757,7 @@ class SilverConfig:
         return "sha2(concat_ws('\\u001f', " + ", ".join(parts) + "), 256)"
 
     def _kind(self, column: str) -> str:
-        for name, _sql, kind in SYSTEM_COLUMNS:
+        for name, _sql, kind, _type in SYSTEM_COLUMNS:
             if name == column:
                 return kind
         field = next((f for f in self.field_map.fields if f.name == column), None)
@@ -978,6 +1062,7 @@ def silver_config(spark: Any, module_file: str | None = None) -> SilverConfig:
 
 __all__ = [
     "AUDIT_COLUMNS",
+    "AUDIT_COLUMN_TYPES",
     "AUDIT_RECORDS",
     "CHANGELOG_COMPUTED_COLUMNS",
     "CHANGELOG_DERIVED_COLUMNS",

@@ -225,6 +225,14 @@ dp.create_streaming_table(
         "the module docstring."
     ),
     cluster_by=["project_key", "issue_id"],
+    # Declared rather than discovered from the flow. Seven materialized views
+    # batch-read this table, and the pipeline resolves their reads during graph
+    # analysis - before any flow has run - so on a schema where it has never been
+    # created there is nothing to resolve them against and the first update fails
+    # with TABLE_OR_VIEW_NOT_FOUND naming a table it is about to create itself.
+    # Generated from the same definitions the projection uses; see
+    # `SilverConfig.issue_table_ddl`.
+    schema=CFG.issue_table_ddl,
 )
 
 dp.create_auto_cdc_flow(
