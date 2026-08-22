@@ -1,0 +1,71 @@
+resources:
+  pipelines:
+    # -----------------------------------------------------------------------
+    # Layer 2: `bronze_*` -> everything people query. Its own pipeline so that a
+    # full refresh here - the common one, since every edit to conf/<env>.yml
+    # needs one - rebuilds from the landing tables without re-reading the Volume,
+    # and cannot be confused with a bronze refresh that would.
+    #
+    # It also isolates failure in the direction that matters. Silver is the half
+    # with configuration in it: a mapping typo, an unresolvable field id, a bad
+    # `extract`. In one graph any of those failed the update and stopped bronze
+    # landing data with it. Bronze is the irreplaceable half - it is what every
+    # silver table is rebuilt from - so it keeps ingesting now even while silver
+    # is broken.
+    #
+    # Ordering is not free any more: nothing here reads a dataset this pipeline
+    # defines *from* the bronze one, so the engine cannot derive an edge across
+    # the boundary. The job runs `publish_bronze` before `publish_silver` - see
+    # resources/jira_lakehouse.job.yml.
+    # -----------------------------------------------------------------------
+    jira_lakehouse_silver:
+      name: jira-lakehouse-silver
+      catalog: ${var.catalog}
+      schema: ${var.schema}
+      serverless: true
+      channel: CURRENT
+      continuous: false
+
+      # Same root_path as the bronze pipeline, and for the same reason: it goes
+      # on sys.path, and `../src` would shadow the installed `jira_lakehouse`
+      # with the source tree. Only the glob below differs between the two.
+      root_path: ../src/jira_lakehouse/pipelines
+      libraries:
+        # Only the silver layer. Bare trailing `**`, as in the bronze pipeline -
+        # a single asterisk anywhere in the path is rejected outright.
+        - glob:
+            include: ../src/jira_lakehouse/pipelines/silver/**
+
+      environment:
+        dependencies:
+          - ../dist/*.whl
+
+      configuration:
+        # Bronze's pair, because silver *reads* the landing tables by name and
+        # has to compose the same names the other pipeline published. Get these
+        # out of step with the bronze pipeline's and every silver dataset reads a
+        # table that does not exist - which builds cleanly and returns nothing.
+        jira.bronze_table_prefix: ${var.bronze_table_prefix}
+        jira.bronze_table_suffix: ${var.bronze_table_suffix}
+        # And silver's own, which defaults to `silver` because the layer shares
+        # this schema and its dimension views reuse the bronze entity names
+        # verbatim. `naming.assert_distinct` refuses a configuration where the
+        # two pairs would resolve to the same names.
+        jira.silver_table_prefix: ${var.silver_table_prefix}
+        jira.silver_table_suffix: ${var.silver_table_suffix}
+        # Which conf/<env>.yml the silver layer standardises custom fields with.
+        # The path is where a bundle deploy syncs the repository, so the mapping
+        # is versioned with the code that reads it; the loader also falls back to
+        # a repository-relative path, which is what makes the stubbed tests work.
+        jira.field_map_env: ${var.field_map_env}
+        jira.field_map_path: ${workspace.file_path}/conf
+        # Jira timestamps carry an offset; normalise all display/parsing to UTC
+        # so nobody has to wonder which timezone a silver timestamp is in.
+        spark.sql.session.timeZone: UTC
+
+      notifications:
+        - email_recipients:
+            - ${var.alert_email}
+          alerts:
+            - on-update-failure
+            - on-flow-failure

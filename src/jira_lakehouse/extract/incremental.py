@@ -30,6 +30,20 @@ Why the JQL looks the way it does:
   `lookback` overlap. Jira's search index is eventually consistent, so an issue
   saved at 09:59 may not be searchable at 10:00. Re-reads are free because
   everything downstream is keyed and idempotent.
+
+What one issue lands
+--------------------
+`fields=*all`, so the issue row carries the whole Jira object in a single payload:
+the system fields, every custom field, and the collections Jira embeds in it. Two
+of those collections are landed as child entities of their own, because they are
+the ones worth having at their own grain rather than as an array inside a
+payload - `issue_links` and `issue_watchers`. Everything else about an issue is
+reachable from the issue payload itself, which is why nothing else is shredded
+out of it.
+
+Watchers are the one child that costs a request. A search response carries the
+watch *count* and not the list, so the list is fetched per issue - and only for
+the issues that report a count above zero.
 """
 
 from __future__ import annotations
@@ -49,15 +63,9 @@ log = logging.getLogger(__name__)
 ISSUE_FIELDS = ["*all"]
 DEFAULT_BACKFILL_FROM = datetime(1990, 1, 1, tzinfo=UTC)
 
-# Fields we deliberately do not expand into issue_field_values - they are
-# published as first-class child tables instead.
-CHILD_FIELDS = {"comment", "worklog", "issuelinks", "attachment"}
-
-# State keys. The two worklog feeds are tracked separately so each resumes
-# independently.
+#: State key. One watermarked feed here - the issue search - with its children
+#: riding along inside it, so there is nothing else to resume independently.
 S_ISSUES = "issues"
-S_WORKLOGS = "issue_worklogs"
-S_WORKLOGS_DELETED = "issue_worklogs_deleted"
 
 
 def _iso(value: Any) -> datetime | None:
@@ -108,10 +116,6 @@ class IncrementalExtractor:
     # ------------------------------------------------------------------- run
 
     def run(self) -> None:
-        # Worklogs first, deliberately. They are cheap and bounded, so running
-        # them ahead of a potentially enormous issue backfill guarantees both
-        # make progress every run instead of worklogs starving for days.
-        self.extract_worklogs()
         self.extract_issues()
 
     # ---------------------------------------------------------------- issues
@@ -214,17 +218,10 @@ class IncrementalExtractor:
         )
         log.info("issues window %s/%s: %s", index, of, jql)
 
-        batch_ids: list[str] = []
         total = 0
         for issue in self._search(jql):
             self._emit_issue(issue)
-            batch_ids.append(issue["id"])
             total += 1
-            if len(batch_ids) >= self.cfg.changelog_batch:
-                self._emit_changelogs(batch_ids)
-                batch_ids = []
-        if batch_ids:
-            self._emit_changelogs(batch_ids)
 
         if total:
             log.info("issues window %s/%s: %s issues", index, of, total)
@@ -246,23 +243,6 @@ class IncrementalExtractor:
         # fields are never lost even when the schema drifts.
         self.writer.write("issues", issue_id, issue)
 
-        # One row per populated field. Nulls are dropped - an empty custom field
-        # on every issue would otherwise dominate the table.
-        for field_id, value in fields.items():
-            if value is None or field_id in CHILD_FIELDS:
-                continue
-            self.writer.write(
-                "issue_field_values",
-                f"{issue_id}:{field_id}",
-                {
-                    "issueId": issue_id,
-                    "issueKey": issue.get("key"),
-                    "fieldId": field_id,
-                    "value": value,
-                },
-                parent_key=issue_id,
-            )
-
         for link in fields.get("issuelinks") or []:
             self.writer.write(
                 "issue_links",
@@ -271,29 +251,7 @@ class IncrementalExtractor:
                 parent_key=issue_id,
             )
 
-        self._emit_comments(issue_id, fields.get("comment") or {})
         self._emit_watchers(issue_id, fields.get("watches") or {})
-
-    def _emit_comments(self, issue_id: str, comment_node: dict[str, Any]) -> None:
-        comments = comment_node.get("comments") or []
-        total = comment_node.get("total")
-        # Search results truncate the comment list. Top up only when needed.
-        if isinstance(total, int) and total > len(comments):
-            comments = list(
-                self.client.paginate_offset(
-                    f"/rest/api/3/issue/{issue_id}/comment",
-                    values_key="comments",
-                    page_size=100,
-                    allow_status=(403, 404),
-                )
-            )
-        for c in comments:
-            self.writer.write(
-                "issue_comments",
-                c.get("id"),
-                {"issueId": issue_id, **c},
-                parent_key=issue_id,
-            )
 
     def _emit_watchers(self, issue_id: str, watches: dict[str, Any]) -> None:
         # `watches` in a search response only carries the count, so the list
@@ -312,147 +270,6 @@ class IncrementalExtractor:
                 {"issueId": issue_id, **w},
                 parent_key=issue_id,
             )
-
-    # ------------------------------------------------------------- changelog
-
-    def _emit_changelogs(self, issue_ids: list[str]) -> None:
-        """Bulk-fetch changelogs for a batch of issues (up to 1000 ids per call)."""
-        pages = self.client.paginate_token(
-            "/rest/api/3/changelog/bulkfetch",
-            json_body={"issueIdsOrKeys": issue_ids},
-            values_key="issueChangeLogs",
-            page_size=1000,
-        )
-        for entry in pages:
-            issue_id = entry.get("issueId")
-            for history in entry.get("changeHistories") or []:
-                history_id = history.get("id")
-                for idx, item in enumerate(history.get("items") or []):
-                    self.writer.write(
-                        "issue_changelog",
-                        f"{issue_id}:{history_id}:{idx}",
-                        {
-                            "issueId": issue_id,
-                            "historyId": history_id,
-                            "itemIndex": idx,
-                            "created": history.get("created"),
-                            "author": history.get("author"),
-                            **item,
-                        },
-                        parent_key=issue_id,
-                    )
-
-    # -------------------------------------------------------------- worklogs
-
-    def extract_worklogs(self) -> None:
-        """Worklogs have their own delta endpoints, including a deleted feed.
-
-        This is the one child entity where Jira reports deletions directly, so we
-        use that rather than inferring from parent snapshots. Both feeds are
-        check-pointed **per page**, so a full-history worklog backfill resumes
-        exactly where it stopped.
-        """
-        self._sync_worklog_updates()
-        self._sync_worklog_deletes()
-
-    def _worklog_since_ms(self, state_key: str) -> int:
-        fallback = _iso(self.cfg.initial_load_from) or DEFAULT_BACKFILL_FROM
-        wm = self.state.watermark(state_key)
-        start = window_start(wm, self.cfg.lookback, fallback)
-        return max(int(start.timestamp() * 1000), 0)
-
-    def _worklog_pages(
-        self, path: str, since_ms: int
-    ) -> Iterator[tuple[list[dict[str, Any]], int, bool]]:
-        """Yield (values, until_ms, is_last_page), one page at a time.
-
-        Quirks handled here:
-
-        * both feeds deliberately omit anything changed in the minute preceding
-          the request, so the newest edits are invisible on the first look. The
-          lookback overlap re-reads them next run;
-        * pages cap at 1000 items, oldest to youngest, and `until` is the
-          timestamp of the youngest item on the page. Advancing `since` to
-          `until` can re-read rows sharing that millisecond, which is harmless -
-          but we stop if `until` fails to advance, so a millisecond holding more
-          than 1000 worklogs cannot loop forever.
-        """
-        while True:
-            body = self.client.get(path, params={"since": since_ms})
-            if not isinstance(body, dict):
-                return
-            values = body.get("values") or []
-            until = body.get("until")
-            last = body.get("lastPage") is True
-            yield values, (until if isinstance(until, int) else since_ms), last
-
-            if last or not values:
-                return
-            if not isinstance(until, int) or until <= since_ms:
-                log.warning("worklog feed %s: `until` did not advance - stopping", path)
-                return
-            since_ms = until
-
-    def _sync_worklog_updates(self) -> None:
-        since_ms = self._worklog_since_ms(S_WORKLOGS)
-        landed = 0
-        pages = 0
-
-        for values, until, last in self._worklog_pages(
-            "/rest/api/3/worklog/updated", since_ms
-        ):
-            ids = [v["worklogId"] for v in values]
-            for chunk in _chunks(ids, self.cfg.worklog_batch):
-                body = self.client.post("/rest/api/3/worklog/list", {"ids": chunk})
-                for wl in body or []:
-                    self.writer.write(
-                        "issue_worklogs", wl.get("id"), wl, parent_key=wl.get("issueId")
-                    )
-                    landed += 1
-            pages += 1
-            # On the last page `until` is the youngest row we saw, which can be
-            # well behind now. Check-point at run_start instead so the watermark
-            # keeps up; the lookback still covers the feed's blind minute.
-            self.state.advance(
-                S_WORKLOGS,
-                self.run_start if last else _ms_to_dt(until),
-                run_id=self.cfg.run_id,
-                rows_landed=landed,
-                notes=f"pages={pages} last_page={last}",
-            )
-
-        log.info("worklogs: %s updated across %s page(s)", landed, pages)
-
-    def _sync_worklog_deletes(self) -> None:
-        since_ms = self._worklog_since_ms(S_WORKLOGS_DELETED)
-        deleted = 0
-        pages = 0
-
-        for values, until, last in self._worklog_pages(
-            "/rest/api/3/worklog/deleted", since_ms
-        ):
-            for v in values:
-                self.writer.tombstone("issue_worklogs", v["worklogId"])
-                deleted += 1
-            pages += 1
-            self.state.advance(
-                S_WORKLOGS_DELETED,
-                self.run_start if last else _ms_to_dt(until),
-                run_id=self.cfg.run_id,
-                rows_landed=deleted,
-                notes=f"pages={pages} last_page={last}",
-            )
-
-        log.info("worklogs: %s deleted across %s page(s)", deleted, pages)
-
-
-def _ms_to_dt(ms: int) -> datetime:
-    return datetime.fromtimestamp(ms / 1000, tz=UTC)
-
-
-def _chunks(items: list[Any], size: int) -> Iterator[list[Any]]:
-    for i in range(0, len(items), size):
-        yield items[i : i + size]
 
 
 def extract_incremental(

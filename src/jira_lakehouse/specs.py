@@ -271,12 +271,8 @@ INTERNAL_ENTITIES = {"_groups", "_project_roles"}
 #: distinction this registry draws.
 INCREMENTAL_ENTITIES = (
     "issues",
-    "issue_field_values",
-    "issue_changelog",
-    "issue_comments",
     "issue_links",
     "issue_watchers",
-    "issue_worklogs",
     "audit_records",
 )
 

@@ -4,21 +4,21 @@ Pure-Python tests. They do not touch Databricks or a real Jira site.
 
 ```bash
 pip install -e ".[dev]"
-python tests/test_registry_and_landing.py   # SPECS registry, reference coverage, timezone, landing files
+python tests/test_registry_and_landing.py   # SPECS registry, the entity set, timezone, landing files
 python tests/test_client.py                 # mock Jira: auth, 429 retry, 410, pagination, loop guard
 python tests/test_backfill.py               # window planning, kill/crash resumption
 python tests/test_audit.py                  # deletes: record ceiling, key lookup, run order
 python tests/test_fieldmap.py               # conf/<env>.yml: precedence, extract grammar, tracked columns
 python tests/test_table_naming.py           # bronze_*/silver_* names and every read between them
 python tests/test_reference_projection.py   # the 22 dimension projections
-python tests/test_child_projection.py       # the per-issue projections and the worklog CDC source
+python tests/test_child_projection.py       # the per-issue link and watcher projections
 ```
 
 `test_client.py` stands up a local HTTP server and asserts the client's
 rate-limit, retry and pagination behaviour. `test_registry_and_landing.py`
-asserts that every table in the Lakeflow Connect Jira reference is covered, that
-fan-out specs are declared after their parents, and that landed NDJSON has a
-well-formed envelope.
+pins the set of Jira entities the extractor lands, asserts that fan-out specs
+are declared after their parents, and that landed NDJSON has a well-formed
+envelope.
 
 `test_backfill.py` is the one to run after touching windowing or watermarks. It
 drives the extractor against a fake Jira and an in-memory watermark table, kills
@@ -57,7 +57,7 @@ execute those sources for real, which is the only way to exercise a file the
 pipeline runtime loads as a notebook. If you move or rename a pipeline source,
 these are what will tell you.
 
-`test_table_naming.py` is the broadest of the eight. It executes every pipeline
+`test_table_naming.py` is the broadest of them. It executes every pipeline
 module under each configuration in its `CONFIGS` table and asserts that every
 cross-table read resolves to something the pipeline defines — the failure it
 exists for is a rename that lands on the table definitions but not on the reads

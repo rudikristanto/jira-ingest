@@ -87,10 +87,8 @@ AUDIT_COLS = [
     # VARIANT and get exploded at query time.
     f"{vv('changedValues')} AS changed_values",
     f"{vv('associatedItems')} AS associated_items",
-    "payload",
-    "_seq",
-    "_extracted_at",
-    "_run_id",
+    # The same tail every snapshot-based silver dataset ends with.
+    *S.SNAPSHOT_TAIL,
 ]
 
 

@@ -72,7 +72,7 @@ class FakeClient:
     """Serves audit records out of a window, honouring offset/limit.
 
     `total` is site-wide, exactly as the real endpoint reports it: `from`/`to`
-    filter the records and are then ignored by the count (pitfall §23). An
+    filter the records and are then ignored by the count (pitfall §20). An
     implementation that decides anything on `total` sees "over the ceiling" on
     every window forever.
 
@@ -425,12 +425,12 @@ print("   PASS - the delete wins\n")
 # --------------------------------------------------------------------------
 # 9. "Could not read bronze" is not the same answer as "no deletes"
 #
-# The issues table is created by the *pipeline*, which is the `publish` task, and
-# `publish` depends on `extract`. So failing the extract task when that table is
-# missing skips the pipeline update that would have created it, and every run
-# after it fails in the same place: the job cannot heal itself. A missing table
-# therefore defers - the deletes are counted, the watermark is held behind them,
-# and the window is swept again once the table exists.
+# The issues table is created by the *bronze pipeline*, which the job runs as the
+# `publish_bronze` task, and `publish_bronze` depends on `extract`. So failing the
+# extract task when that table is missing skips the pipeline update that would
+# have created it, and every run after it fails in the same place: the job cannot
+# heal itself. A missing table therefore defers - the deletes are counted, the
+# watermark is held behind them, and the window is swept again once it exists.
 # --------------------------------------------------------------------------
 
 # 9a. First deployment, or any bronze_table_prefix rename: the name has never been
@@ -516,7 +516,7 @@ stats, files, client, state = run([], spark, watermarks={"audit_records": NOW - 
 entities = [a[0] for a in state.advances]
 assert entities == ["audit_records"], entities
 assert state.advances[0][1] <= NOW, "the watermark never claims past the run start"
-# The lookback overlap is applied, exactly as it is for issues and worklogs.
+# The lookback overlap is applied, exactly as it is for the issue search.
 first_from = client.calls[0][0]
 assert first_from < NOW - timedelta(hours=2), "the lookback overlap must be re-read"
 print("    watermark advances per window; lookback overlap applied")
@@ -613,23 +613,43 @@ import os  # noqa: E402
 
 RESOURCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "resources")
 job_yml = open(os.path.join(RESOURCES, "jira_lakehouse.job.yml"), encoding="utf-8").read()  # noqa: SIM115
-pipeline_yml = open(  # noqa: SIM115
-    os.path.join(RESOURCES, "jira_lakehouse.pipeline.yml"), encoding="utf-8"
-).read()
+# Globbed rather than named: the layers are two pipelines, and a third would have
+# to satisfy the same contract. Hardcoding one filename hid a rename once already.
+pipeline_ymls = {
+    name: open(os.path.join(RESOURCES, name), encoding="utf-8").read()  # noqa: SIM115
+    for name in sorted(os.listdir(RESOURCES))
+    if name.endswith(".pipeline.yml")
+}
+assert pipeline_ymls, "no *.pipeline.yml under resources/"
+
 # The audit sweep resolves issue keys against a table the *pipeline* names, so
 # the extract task needs the same knobs the pipeline gets. Without them every
 # delete silently becomes unresolvable.
 for flag in ("--bronze-table-prefix=${var.bronze_table_prefix}",
              "--bronze-table-suffix=${var.bronze_table_suffix}"):
     assert flag in job_yml, f"the extract task must pass {flag}"
-# ...and the same variable has to reach the pipeline, or the two names diverge on
-# a deploy rather than only on a hand-rolled job.
-for setting in ("jira.bronze_table_prefix: ${var.bronze_table_prefix}",
-                "jira.bronze_table_suffix: ${var.bronze_table_suffix}"):
-    assert setting in pipeline_yml, f"the pipeline must be configured with {setting}"
-assert "raw_table_prefix" not in pipeline_yml, "the raw layer is gone"
+# ...and the same variable has to reach *every* pipeline, or the names diverge on
+# a deploy rather than only on a hand-rolled job. Bronze composes the landing
+# table names; silver reads them back, so a pipeline missing these reads or
+# writes a table nobody else knows about - which builds cleanly and returns
+# nothing.
+#
+# All four settings, not just bronze's pair. Every pipeline needs both pairs
+# whatever it publishes, because `naming.assert_distinct` compares them to refuse
+# a configuration where the two layers resolve to the same names - and a pipeline
+# that only knew its own pair would compare against the *default* rather than
+# against what the other pipeline is deployed with, and stop protecting anything.
+# Both files say "keep the two in step" in a comment; this is what enforces it.
+for layer in ("bronze", "silver"):
+    for part in ("prefix", "suffix"):
+        setting = f"jira.{layer}_table_{part}: ${{var.{layer}_table_{part}}}"
+        for name, text in pipeline_ymls.items():
+            assert setting in text, f"{name} must be configured with {setting}"
+for name, text in pipeline_ymls.items():
+    assert "raw_table_prefix" not in text, f"the raw layer is gone ({name})"
 assert "jira-reconcile" not in job_yml, "the reconcile job is gone"
 assert "delete-confirm-runs" not in job_yml, "the quarantine is gone"
 print("12. --audit-chunk-days / --audit-initial-days reach Settings")
-print("    extract task and pipeline read the bronze naming knobs from one variable")
+print(f"    extract task and all {len(pipeline_ymls)} pipelines read all four "
+      "naming knobs from the same variables")
 print("   PASS")

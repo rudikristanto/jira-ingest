@@ -50,7 +50,7 @@ usually faster.
 
 ## The pipeline: run it in the workspace
 
-The eight files under `src/jira_lakehouse/pipelines/` are **not importable Python
+The six files under `src/jira_lakehouse/pipelines/` are **not importable Python
 modules**, even though they sit inside the package. The pipeline runtime executes
 them as notebooks — `spark` is injected, there is no `__file__`, and the leading
 digits mean `import` could not reach them anyway. The numeric prefixes are reading
@@ -78,20 +78,26 @@ Declarative pipeline code cannot run locally. `spark` is injected, `dp` decorato
 are interpreted by the pipeline engine, and `parse_json`/`try_variant_get` are
 server-side. Iterate like this:
 
-1. `databricks bundle deploy -t dev` — dev mode prefixes the pipeline with your
+1. `databricks bundle deploy -t dev` — dev mode prefixes both pipelines with your
    username, so you get your own copy of every table.
-2. Open the pipeline in the workspace UI and click **Validate** first. It builds
-   the graph without moving data and catches the whole class of errors you
-   actually make here: a typo in a VARIANT path, a missing column in an
+2. Open the pipeline you changed in the workspace UI and click **Validate** first.
+   It builds the graph without moving data and catches the whole class of errors
+   you actually make here: a typo in a VARIANT path, a missing column in an
    `except_column_list`, a `cluster_by` on a column you renamed.
 3. Then **Start** for a real update. In dev mode the pipeline keeps its state
    between runs, so re-running is cheap.
 4. Changed a projection and want the table rebuilt from the raw layer? **Full
-   refresh** the affected table. It replays from the Volume — no Jira calls. That
-   is the whole point of keeping `bronze_*` append-only.
+   refresh** the affected table. It replays from the landing layer — no Jira
+   calls. That is the whole point of keeping `bronze_*` append-only.
 
-The VS Code extension's Resource Explorer will deploy and run both the job and the
-pipeline, so you rarely need the CLI directly.
+Which pipeline you touch matters. `jira_lakehouse_silver` is the one you iterate
+on: full-refreshing all of it rebuilds from the landing tables in minutes.
+`jira_lakehouse_bronze` re-reads the entire Volume, and breaks silver's two
+streaming tables until they are refreshed too — see
+[pipeline.md §7](pipeline.md#7-refresh-semantics--read-this-before-clicking-anything).
+
+The VS Code extension's Resource Explorer will deploy and run the job and both
+pipelines, so you rarely need the CLI directly.
 
 ## A tight edit loop for projections
 
@@ -145,9 +151,12 @@ child tables. It also runs the real `conf/dev.yml` through the silver modules, s
 a mapping file that cannot be loaded fails here rather than on deploy.
 
 `test_child_projection.py` pins the per-issue column lists: aliases unique and
-balanced, `cluster_by` on a column that is actually selected, the changelog's
-`changed_at` reading epoch millis while everything else reads ISO-8601, and the
-worklog CDC source still carrying its key, `_op` and both sequence columns.
+balanced, every projection reading a bronze entity the extractor actually lands,
+every `cluster_by` naming a column the dataset really publishes, and the
+traceability tail - `payload` and the extraction stamps - still on the end of
+each one. It runs the dataset bodies to get those column lists, so what it
+checks is the projection the **table** gets rather than the constant the module
+starts from: `silver_issue_link` reshapes twice, and only the second one ships.
 
 `test_fieldmap.py` covers the custom field mapping without Spark: the three
 precedence rules, the whole `extract` grammar, `tracked_columns` validation,
@@ -155,12 +164,6 @@ and the invariant the design rests on — that `dev.yml`, `uat.yml` and `prd.yml
 declare the *same canonical names with the same types and different field ids*.
 A canonical name in one file and not another is a silver column that appears and
 disappears with the deploy target.
-
-It also covers `silver_issue_scd2_changelog`'s vocabulary: that every system
-column is accounted for exactly once (replayed, omitted, immutable, derived or
-computed — an unclassified one would be published as *today's* value on a
-historical row), and the multi-value fold, including the churn case where naive
-set arithmetic gives the wrong answer.
 
 None of them can check that the VARIANT paths match Jira's payloads.
 
@@ -186,8 +189,9 @@ the paths right first.
 
 A new per-issue child needs three edits: emit it in `extract/incremental.py`'s
 `_emit_issue`, add the entity to `specs.INCREMENTAL_ENTITIES` so it gets a landing
-table, then add a `CHILDREN` entry in `silver/25_issue_children.py`. It inherits
-snapshot-based child deletes and cascade deletes automatically.
+table, then add a projection and a materialized view in
+`silver/20_issue_children.py`. Pass `ISSUE_CURRENT` to `latest_child_snapshot` and
+it inherits snapshot-based child deletes and cascade deletes automatically.
 
 ## Adding a custom field to silver
 
@@ -211,11 +215,9 @@ FROM   main.bronze.silver_issue_fields
 WHERE  is_custom AND field_name ILIKE '%acceptance%';
 ```
 
-Then `python tests/test_fieldmap.py`, deploy, and full-refresh the three issue
-tables. Until you do, the field is
-already reachable — `silver_issue_current.payload:fields.customfield_10105` works
-today — and `check_name = 'unmapped_common_field'` in
-`silver_field_mapping_error` is the list of candidates worth promoting. Mapping it
+Then `python tests/test_fieldmap.py`, deploy, and full-refresh both issue tables.
+Until you do, the field is already reachable —
+`silver_issue_current.payload:fields.customfield_10105` works today. Mapping it
 buys a stable name, a real type, and a column that survives a rename in Jira.
 
 The precedence rules and the supported `extract` forms are in

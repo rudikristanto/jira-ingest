@@ -28,10 +28,8 @@ The file
     mapping_version: 1
     environment: dev
 
-    issue_scd2:                     # one block per history table, independently
+    issue_scd2:                     # which columns open a new version there
       tracked_columns: ["*"]        # or an explicit list of that table's columns
-    issue_scd2_changelog:
-      tracked_columns: ["*"]
 
     canonical_fields:
       - name: story_points
@@ -102,13 +100,54 @@ import yaml
 #: what the bundle targets are wired to.
 KNOWN_ENVIRONMENTS = ("dev", "uat", "prd")
 
-#: The two history tables, and the top-level key each one is configured under.
-#: `schema.ISSUE_SCD2` and `schema.ISSUE_SCD2_CHANGELOG` are these same strings -
-#: assigned from here, since `schema` imports this module and not the reverse -
-#: so the name in the file and the name of the table cannot drift apart.
+#: The history table, and the top-level key it is configured under.
+#: `schema.ISSUE_SCD2` is this same string - assigned from here, since `schema`
+#: imports this module and not the reverse - so the name in the file and the name
+#: of the table cannot drift apart.
 SCD2_TABLE = "issue_scd2"
-SCD2_CHANGELOG_TABLE = "issue_scd2_changelog"
-HISTORY_TABLES = (SCD2_TABLE, SCD2_CHANGELOG_TABLE)
+
+#: How a `MappingProblem` is triaged. `error` means a column will not resolve,
+#: `warning` that it resolves but probably not to what was meant, `info` that
+#: the resolver made a decision worth knowing about. Declared here rather than
+#: beside `MappingProblem` because the tables below are written in terms of them.
+SEVERITY_ERROR = "error"
+SEVERITY_WARNING = "warning"
+SEVERITY_INFO = "info"
+
+#: `top-level key -> (severity, message)` for a setting this file used to read.
+#:
+#: A retired key is not an unknown one, and saying so is the whole point. Every
+#: conf file written before the change still carries it and still parses, so the
+#: generic `unknown_setting` row is both true and useless: it is `info`, which the
+#: triage query the conf files themselves recommend (`WHERE severity = 'error'`)
+#: filters out, and it does not say what happened to the setting or what to do
+#: instead. Both entries here were a *working* configuration in files that are
+#: still deployed.
+#:
+#: Add a line whenever a key stops being read. That is cheap; the alternative is
+#: an operator reading a silently-changed table and having nothing to go on.
+RETIRED_SETTINGS: dict[str, tuple[str, str]] = {
+    "scd2": (
+        SEVERITY_INFO,
+        (
+            "`scd2.tracked_columns` is no longer read. The setting lives under the "
+            f"table it configures, as `{SCD2_TABLE}.tracked_columns`. Until you move "
+            "it, the default applies and every column that changes with the issue "
+            "is tracked."
+        ),
+    ),
+    "issue_scd2_changelog": (
+        SEVERITY_WARNING,
+        (
+            "`issue_scd2_changelog` configures a table that no longer exists: the "
+            "changelog history table was removed, and with it the second, per-entry "
+            "history the block was for. Nothing replaces it - `silver_issue_scd2` is "
+            "history at extraction granularity, not at changelog granularity - so "
+            "delete the block, and check that nothing downstream was reading the "
+            "table. This key is otherwise ignored."
+        ),
+    ),
+}
 
 #: Jira renders timestamps in the API user's timezone with a +HHMM offset, e.g.
 #: 2026-07-30T09:15:22.123+0800. Same constant as the bronze projections: parse
@@ -143,9 +182,6 @@ _ADF_TEXT = re.compile(r"^adf_text\(\s*(\$.*?)\s*\)$")
 #: generous one costs only expression size.
 ADF_MAX_DEPTH = 8
 
-SEVERITY_ERROR = "error"
-SEVERITY_WARNING = "warning"
-SEVERITY_INFO = "info"
 
 
 # ---------------------------------------------------------------------------
@@ -216,10 +252,6 @@ class CanonicalField:
         return self.type.upper() if is_supported_type(self.type) else "STRING"
 
 
-def _default_tracked() -> dict[str, tuple[str, ...]]:
-    return {table: ("*",) for table in HISTORY_TABLES}
-
-
 @dataclass(frozen=True)
 class FieldMap:
     """A parsed, validated `conf/<env>.yml`."""
@@ -228,18 +260,23 @@ class FieldMap:
     version: int
     path: str
     fields: tuple[CanonicalField, ...] = ()
-    #: table name -> `("*",)` or an explicit list of that table's column names.
-    #: Every table in `HISTORY_TABLES` has an entry, whatever the file said.
-    tracked_columns: dict[str, tuple[str, ...]] = dataclass_field(
-        default_factory=_default_tracked
-    )
+    #: `issue_scd2.tracked_columns` **as the file declares it**: `("*",)` or an
+    #: explicit list of column names, neither of them validated against the table
+    #: yet. Always set, whatever the file said - an unusable block falls back to
+    #: `("*",)`.
+    #:
+    #: Named for the declaration rather than for the result, because
+    #: `SilverConfig.tracked_columns` is the *resolved* list - `"*"` expanded,
+    #: names checked against the columns the table has, self-moving columns left
+    #: out - and the two are routinely different. One name for both invites
+    #: reading `config.field_map.declared_tracked_columns` as the answer to "what
+    #: does this table version on", which it is not.
+    declared_tracked_columns: tuple[str, ...] = ("*",)
     problems: tuple[MappingProblem, ...] = ()
 
-    def tracked_for(self, table: str) -> tuple[str, ...]:
-        return self.tracked_columns.get(table, ("*",))
-
-    def tracks_everything(self, table: str) -> bool:
-        return "*" in self.tracked_for(table)
+    @property
+    def tracks_everything(self) -> bool:
+        return "*" in self.declared_tracked_columns
 
 
 def is_supported_type(declared: str) -> bool:
@@ -368,23 +405,14 @@ def load_field_map(path: str | Path, environment: str | None = None) -> FieldMap
         )
         version = 0
 
-    known_keys = {"mapping_version", "environment", "canonical_fields", *HISTORY_TABLES}
+    known_keys = {"mapping_version", "environment", "canonical_fields", SCD2_TABLE}
     for unknown in sorted(set(raw) - known_keys):
-        if unknown == "scd2":
-            # The one rename worth naming, because the old key is a *working*
-            # setting in every file written before the split, and dropping it
-            # silently reverts both tables to tracking every column - which
-            # looks like the history tables getting slower for no reason.
+        if unknown in RETIRED_SETTINGS:
             problems.append(
                 MappingProblem(
-                    SEVERITY_INFO,
+                    RETIRED_SETTINGS[unknown][0],
                     "retired_setting",
-                    "`scd2.tracked_columns` was one list for both history tables and "
-                    "is no longer read. Each table now has its own top-level block - "
-                    + " and ".join(f"`{table}.tracked_columns`" for table in HISTORY_TABLES)
-                    + " - so that a name one of them cannot honour is a mistake in that "
-                    "table's list rather than something to reinterpret. Until you split "
-                    "it, both tables track every column.",
+                    RETIRED_SETTINGS[unknown][1],
                 )
             )
             continue
@@ -407,7 +435,7 @@ def load_field_map(path: str | Path, environment: str | None = None) -> FieldMap
     fields, field_problems = _parse_fields(entries)
     problems.extend(field_problems)
 
-    tracked, tracked_problems = _parse_history_tables(raw)
+    tracked, tracked_problems = _parse_tracked_columns(raw.get(SCD2_TABLE), SCD2_TABLE)
     problems.extend(tracked_problems)
 
     return FieldMap(
@@ -415,7 +443,7 @@ def load_field_map(path: str | Path, environment: str | None = None) -> FieldMap
         version=version,
         path=str(path),
         fields=fields,
-        tracked_columns=tracked,
+        declared_tracked_columns=tracked,
         problems=tuple(problems),
     )
 
@@ -595,32 +623,19 @@ def _parse_sources(
     return tuple(sources), problems
 
 
-def _parse_history_tables(raw: dict) -> tuple[dict[str, tuple[str, ...]], list[MappingProblem]]:
-    """`<table>.tracked_columns` for each history table, independently.
-
-    One block per table rather than one shared list, because the two tables
-    publish different column sets and answer different questions. Sharing the
-    setting meant the changelog table silently reinterpreting names it could not
-    honour, and "why did `comment_count` never open a version there" having no
-    answer short of reading the resolver.
-
-    Defaults to `["*"]` per table - track everything - because that is the answer
-    that cannot silently lose history. Narrowing it is an optimisation you make
-    on purpose once you know which columns you care about.
-    """
-    tracked = _default_tracked()
-    problems: list[MappingProblem] = []
-    for table in HISTORY_TABLES:
-        names, table_problems = _parse_tracked_columns(raw.get(table), table)
-        tracked[table] = names
-        problems.extend(table_problems)
-    return tracked, problems
-
-
 def _parse_tracked_columns(
     raw: Any, table: str
 ) -> tuple[tuple[str, ...], list[MappingProblem]]:
-    """One table's block. Anything unusable falls back to `*` and says so."""
+    """The `<table>.tracked_columns` block. Anything unusable falls back to `*`.
+
+    Written under the table it configures rather than as a bare top-level key, so
+    a name the table has no column for reads as a mistake in that table's list
+    rather than as something to reinterpret.
+
+    Defaults to `["*"]` - track everything - because that is the answer that
+    cannot silently lose history. Narrowing it is an optimisation you make on
+    purpose once you know which columns you care about.
+    """
     if raw is None:
         return ("*",), []
     if not isinstance(raw, dict):
@@ -704,10 +719,6 @@ class Resolution:
     site: dict[str, ResolvedSource] = dataclass_field(default_factory=dict)
     #: canonical name -> project key -> the canonical field that took the field id
     shadowed: dict[str, dict[str, str]] = dataclass_field(default_factory=dict)
-    #: field ids claimed for every project
-    claimed_site: frozenset[str] = frozenset()
-    #: (project key, field id) claimed for one project
-    claimed_project: frozenset[tuple[str, str]] = frozenset()
     problems: tuple[MappingProblem, ...] = ()
 
     @property
@@ -798,12 +809,6 @@ def resolve(field_map: FieldMap) -> Resolution:
         by_project={p: dict(sorted(m.items())) for p, m in sorted(by_project.items())},
         site=dict(sorted(site.items())),
         shadowed=shadowed,
-        claimed_site=frozenset(s.field_id for s in site.values()),
-        claimed_project=frozenset(
-            (project, source.field_id)
-            for project, sources in by_project.items()
-            for source in sources.values()
-        ),
         problems=tuple(problems),
     )
 
@@ -1236,18 +1241,9 @@ def mapping_override_rows(resolution: Resolution) -> list[MappingRow]:
     return rows
 
 
-def referenced_field_ids(resolution: Resolution) -> list[str]:
-    """Every field id the mapping mentions, for the "does this exist here?" check."""
-    ids = set(resolution.claimed_site)
-    ids.update(field_id for _project, field_id in resolution.claimed_project)
-    return sorted(ids)
-
-
 __all__ = [
     "ADF_MAX_DEPTH",
-    "HISTORY_TABLES",
     "KNOWN_ENVIRONMENTS",
-    "SCD2_CHANGELOG_TABLE",
     "SCD2_TABLE",
     "SEVERITY_ERROR",
     "SEVERITY_INFO",
@@ -1268,7 +1264,6 @@ __all__ = [
     "parse_path",
     "pluck_sql",
     "read_sql",
-    "referenced_field_ids",
     "resolve",
     "resolve_field_map_path",
 ]

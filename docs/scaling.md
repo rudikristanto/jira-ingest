@@ -10,14 +10,12 @@ An hourly run costs, approximately:
 | Work | Requests |
 |---|---|
 | Changed issues (`/search/jql`, 100 per page, `*all` fields) | `changed / 100` |
-| Changelog (`/changelog/bulkfetch`, 500 ids per call) | `changed / 500` |
-| Comment top-ups (only issues with >20 comments) | ~1 per such issue |
 | Watchers (only issues with `watchCount > 0`) | **1 per such issue** |
-| Worklog deltas | 2 + `updated / 1000` |
+| Audit log (`/auditing/record`, one window, bisected if it fills) | `1 +` a split per busy window |
 | Reference data (22 entities, fan-out over projects/boards/groups) | `~50 + 3×projects + 2×boards + groups` |
 
-The reference block is a fixed cost paid every hour. The daily sweep is
-`live_issues / 1000` requests plus one per delete candidate.
+The reference block is a fixed cost paid every hour, and on a quiet site it is
+most of the run.
 
 ## First things to tune
 
@@ -28,9 +26,9 @@ parameters and create a third job that runs `jira-extract` with
 `extract/full.py` are already independent.)
 
 **2. Drop watchers.** One request per watched issue is the worst ratio in the whole
-extractor and watchers are rarely analysed. Remove `issue_watchers` from `CHILDREN`
-in `silver/25_issue_children.py` and the `_emit_watchers(...)` call in
-`extract/incremental.py`'s `_emit_issue`.
+extractor and watchers are rarely analysed. Remove `issue_watcher` from
+`silver/20_issue_children.py`, `issue_watchers` from `specs.INCREMENTAL_ENTITIES`,
+and the `_emit_watchers(...)` call in `extract/incremental.py`'s `_emit_issue`.
 
 **3. Trim the fields you request.** `*all` is convenient and expensive. If you know
 which custom fields matter, replace `ISSUE_FIELDS` with an explicit list — payload
@@ -112,8 +110,7 @@ month are the same size. Recent windows are the slow ones.
 ### Re-running a backfill
 
 ```sql
-DELETE FROM main.bronze.jira_sync_state
-WHERE entity IN ('issues','issue_worklogs','issue_worklogs_deleted');
+DELETE FROM main.bronze.jira_sync_state WHERE entity = 'issues';
 ```
 
 Then run the job. Origin discovery kicks in again. Nothing is lost — the raw
@@ -122,11 +119,11 @@ same keys.
 
 ## When the child materialized views get expensive
 
-`silver_issue_field_value` and `silver_issue_change` are the two that grow fastest
-— field values are `issues × populated_fields`, the changelog is
-`issues × transitions × fields_changed`. Both are materialized views defined as
+`silver_issue_link` and `silver_issue_watcher` are materialized views defined as
 "latest snapshot per issue", which can mean a recompute over the whole `bronze_*`
-history on refresh.
+history on refresh. Neither grows fast on its own — links are sparse and watchers
+are only fetched where the count is non-zero — but the *scan* is over every
+snapshot ever landed, so it grows with ingestion history.
 
 Two options, in increasing order of effort:
 
@@ -136,15 +133,15 @@ correctness. But prune by supersession, never by age:
 
 ```sql
 -- Safe: keeps exactly the newest snapshot per issue.
-DELETE FROM main.bronze.bronze_issue_field_values AS r
-WHERE _seq < (SELECT max(_seq) FROM main.bronze.bronze_issue_field_values x
+DELETE FROM main.bronze.bronze_issue_links AS r
+WHERE _seq < (SELECT max(_seq) FROM main.bronze.bronze_issue_links x
               WHERE x._parent_key = r._parent_key);
 ```
 
 ```sql
--- WRONG. An issue not touched in 30 days has no snapshot left, so its field
--- values vanish entirely the next time the view is rebuilt.
-DELETE FROM main.bronze.bronze_issue_field_values
+-- WRONG. An issue not touched in 30 days has no snapshot left, so its links
+-- vanish entirely the next time the view is rebuilt.
+DELETE FROM main.bronze.bronze_issue_links
 WHERE _extracted_at < current_timestamp() - INTERVAL 30 DAYS;
 ```
 
@@ -152,24 +149,21 @@ The age-based form looks equivalent and is a data-loss bug: the silver child tab
 are defined as "the newest snapshot per parent", so deleting a parent's only
 snapshot deletes its children.
 
-Also mind **which** bronze tables can be pruned at all. Pattern B, C and D sources
-are read in batch (`spark.read`), so deletes are fine. `bronze_issues` and
-`bronze_issue_worklogs` are read with `spark.readStream`, and deleting from them
-breaks the stream outright — see [pipeline.md §7](pipeline.md#7-refresh-semantics--read-this-before-clicking-anything).
-`bronze_issues` is doubly off-limits: a full refresh of `silver_issue_scd2_states`
-rebuilds history out of exactly the superseded snapshots the "safe" prune above
-deletes, so pruning it turns the next refresh into silent history loss rather than
-a loss of current state. Don't prune those; the Volume files are the archive.
+Also mind **which** bronze tables can be pruned at all. The child tables are read
+in batch (`spark.read`), so deletes are fine. `bronze_issues` is read with
+`spark.readStream` by both issue flows, and deleting from it breaks them outright —
+see [pipeline.md §7](pipeline.md#7-refresh-semantics--read-this-before-clicking-anything).
+It is doubly off-limits: a full refresh of `silver_issue_scd2_states` rebuilds
+history out of exactly the superseded snapshots the "safe" prune above deletes, so
+pruning it turns the next refresh into silent history loss rather than a loss of
+current state. Don't prune it; the Volume files are the archive.
 
 **b. Switch to streaming + AUTO CDC.** Trade correct child-delete detection for
-incremental processing. Replace the materialized view with the same pattern
-`silver_issue_worklog` uses: a `create_streaming_table` + `create_auto_cdc_flow`
-keyed on the child id. Deleted children then linger until you clean them up, which
-for the changelog is fine (changelog entries are effectively immutable) and for
-field values is not (clearing a field would leave the old value behind).
-
-A reasonable end state is: `silver_issue_change` streaming (append-only anyway),
-everything else left as snapshots.
+incremental processing: a `create_streaming_table` + `create_auto_cdc_flow` keyed
+on the child id, the same shape the two issue tables use. Deleted children then
+linger until you clean them up, which for links is a real loss — unlinking two
+issues would leave the link behind — so this is the option to reach for only when
+the recompute genuinely hurts.
 
 ## When silver gets expensive
 
@@ -202,34 +196,17 @@ the columns somebody thought to standardise. Three levers, in order:
    version nobody wanted. Naming the ten columns you actually reason about cuts
    the rows and therefore the table. It now also widens the set of columns that
    show their *end-of-interval* value on a closed row, since an untracked change
-   updates the open row in place — see [silver.md §4](silver.md). Each history
-   table has its own block, so this does not touch `silver_issue_scd2_changelog`.
-   Changing it needs a full refresh of `silver_issue_scd2_states`.
+   updates the open row in place — see [silver.md §4](silver.md). Changing it needs
+   a full refresh of `silver_issue_scd2_states`.
 2. **Accept the SCD1 table alone.** If nobody asks point-in-time questions,
    deleting the SCD2 flow and its projection from `10_issue_tables.py` removes the
-   larger half of the layer. The changelog-derived fact — `silver_issue_change` —
-   keeps answering "when did this change", which is the more common question
-   anyway.
+   larger half of the layer outright. Nothing else in silver reads it.
 3. **Prune `bronze_issues`.** Do not. It is read with `spark.readStream` by two
-   flows now, so deleting from it breaks both, per the section above.
+   flows, so deleting from it breaks both, per the section above.
 
-**`silver_issue_scd2_changelog`.** The other point-in-time table, and it scales
-along a different axis: it stores no `payload`, so it is far smaller on disk, and
-it grows with the number of *changes* rather than with ingestion history — running
-for another year does not make it more expensive on its own. What it spends is
-compute: one `groupBy` collapsing changelog items into transactions, then a single
-window pass carrying about three expressions per published column over every
-transaction of every issue. Two of its frames are unbounded in both directions, so
-one issue's whole transaction history sits in memory at a time. The issue edited
-four hundred times is fine; if an update starts spilling, that is the first thing
-to look at. Narrowing `issue_scd2_changelog.tracked_columns` helps here too — it
-cuts the output rows, though as above not the scan — and deleting
-`15_issue_scd2_changelog.py` removes the table outright. Nothing else in silver
-reads it.
-
-Everything else in silver is small: the facts are proportional to the changelog
-you already pay for, and the 22 dimension views are thin projections over tables
-that are themselves the newest run's rows.
+Everything else in silver is small: the two child views are proportional to the
+links and watchers you already pay for, and the 22 dimension views are thin
+projections over tables that are themselves the newest run's rows.
 
 ## Beyond ~2M issues or sub-hourly freshness
 
@@ -247,6 +224,5 @@ At that point the honest answer is that polling stops being the right shape:
   `issues:PROJ-GROUP-A` works with no schema change. Mind the shared burst bucket:
   parallelism does not raise your rate limit, it just spends it faster.
 - **Reconsider Lakeflow Connect.** If none of the reasons you avoided the managed
-  connector still apply, it does the operational work for you. The one thing it
-  will not give you is `issue_changelog`, which you can keep running from this
-  repo alongside it.
+  connector still apply, it does the operational work for you — and the entity set
+  here is a subset of what it lands, so nothing would be lost by the swap.

@@ -505,22 +505,19 @@ ORDER  BY severity, check_name;
 | `check_name` | Means |
 |---|---|
 | `unknown_field_id` | the id does not exist on this site — an id carried over from another environment. Every row NULL. |
-| `field_never_populated` | the id exists, but no issue in that project has ever had a value for it — usually a rule written against the wrong project |
+| `unknown_project` | the rule is scoped to a project Jira does not have, or the token cannot see. Every rule scoped to it is dead. |
 | `type_mismatch` | declared `double`, Jira says `option`. The cast returns NULL rather than failing |
 | `unsupported_extract`, `multiple_array_wildcards`, `adf_text_needs_string` | the `extract` did not compile; the column is a typed NULL everywhere (§4) |
 
-**3. Did *this issue* have a value?** `silver_issue_field_value` materialises only
-populated fields, which is the one place the "absent or null" half separates from
-"present but did not fit":
+**3. Did *this issue* have a value?** The payload is the arbiter, and it is what
+separates the "absent or null" half from "present but did not fit":
 
 ```sql
-SELECT i.issue_key,
-       fv.field_id IS NOT NULL          AS jira_had_a_value,
-       i.approval_status
-FROM        main.bronze.silver_issue_current i
-LEFT  JOIN  main.bronze.silver_issue_field_value fv
-       ON   fv.issue_id = i.issue_id AND fv.field_id = 'customfield_10678'
-WHERE  i.approval_status IS NULL AND i.project_key = 'ABC';
+SELECT issue_key,
+       NOT is_variant_null(payload:fields.customfield_10678) AS jira_had_a_value,
+       approval_status
+FROM   main.bronze.silver_issue_current
+WHERE  approval_status IS NULL AND project_key = 'ABC';
 ```
 
 A row with `jira_had_a_value = true` and a NULL column is the interesting case:

@@ -2,15 +2,16 @@ resources:
   jobs:
     # -----------------------------------------------------------------------
     # Hourly: pull the changed issue family, read the audit log for deletes,
-    # refresh reference data, then let the declarative pipeline publish it.
+    # refresh reference data, then let the two declarative pipelines publish it -
+    # bronze first, then silver off it.
     #
     # This is the only job. Delete detection used to be a second, daily job
     # sweeping every project's issue ids and diffing them against bronze; the
     # audit log reports deletions directly, so that job, its quarantine table
     # and its two-run confirmation are gone. See README section 7.
     # -----------------------------------------------------------------------
-    jira_bronze_ingest:
-      name: jira-bronze-ingest
+    jira_lakehouse_ingest:
+      name: jira-lakehouse-ingest
       # :17 rather than :00 - Atlassian explicitly asks integrations not to all
       # fire at the top of the hour.
       schedule:
@@ -42,7 +43,7 @@ resources:
               - --site-url=${var.jira_site_url}
               - --secret-scope=${var.secret_scope}
               - --catalog=${var.catalog}
-              - --schema=${var.bronze_schema}
+              - --schema=${var.schema}
               - --volume=${var.landing_volume}
               # {{...}} is a Jobs dynamic value resolved at run time, unlike
               # ${...} which the bundle resolves at deploy time. There is no
@@ -65,8 +66,9 @@ resources:
               # and every delete becomes unresolvable, which is why the sweep
               # never reports zero deletes it did not actually look up: a table
               # that does not exist yet defers them and holds the watermark - the
-              # publish task below is what creates it, and it runs after this one
-              # - and a table it cannot read for any other reason fails the run.
+              # publish_bronze task below is what creates it, and it runs after
+              # this one - and a table it cannot read for any other reason fails
+              # the run.
               - --bronze-table-prefix=${var.bronze_table_prefix}
               - --bronze-table-suffix=${var.bronze_table_suffix}
           environment_key: default
@@ -74,11 +76,23 @@ resources:
           max_retries: 2
           min_retry_interval_millis: 300000
 
-        - task_key: publish
+        # Two publish tasks, because the two layers are two pipelines - see
+        # resources/jira_lakehouse.{bronze,silver}.pipeline.yml. Splitting them
+        # bought a full refresh of one layer that cannot touch the other, at the
+        # cost of the ordering the single graph used to derive for itself. This
+        # dependency is where that ordering went: silver reads the landing tables
+        # bronze publishes, so it must not run against a half-updated bronze.
+        - task_key: publish_bronze
           depends_on:
             - task_key: extract
           pipeline_task:
-            pipeline_id: ${resources.pipelines.jira_bronze.id}
+            pipeline_id: ${resources.pipelines.jira_lakehouse_bronze.id}
+
+        - task_key: publish_silver
+          depends_on:
+            - task_key: publish_bronze
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.jira_lakehouse_silver.id}
 
       environments:
         - environment_key: default

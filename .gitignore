@@ -1,0 +1,31 @@
+# Python bytecode and packaging metadata. `src/jira_lakehouse.egg-info/` is
+# written by an editable install and describes the working tree rather than a
+# release, so it goes stale the moment anything moves.
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Test and lint caches.
+.pytest_cache/
+.ruff_cache/
+
+# Wheel build output. `artifacts.jira_lakehouse_wheel` in databricks.yml runs
+# `python -m build --wheel` into `dist/`, and both the job task and the two
+# pipelines depend on `../dist/*.whl` - so the wheel is an input to every deploy
+# and a product of every build, which is exactly the thing not to version. A
+# committed one silently shadows the source it was built from.
+build/
+dist/
+
+# Local virtualenv. Named for the convention `uv venv` uses; the tests are run
+# with .venv/Scripts/python.exe throughout the docs.
+.venv/
+
+# Databricks CLI's local deploy state. The *remote* state under
+# `.bundle/${bundle.name}/${bundle.target}` in the workspace is what actually
+# tracks the deployed resources - see the note on `bundle.name` in databricks.yml.
+.databricks/
+
+# Editors.
+.idea/
+.vscode/

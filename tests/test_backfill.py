@@ -101,20 +101,12 @@ class FakeJira:
                             "summary": f"issue {iid}",
                             "updated": upd.strftime("%Y-%m-%dT%H:%M:%S.000+0000"),
                             "watches": {"watchCount": 0},
-                            "comment": {"comments": [], "total": 0},
                         },
                     }
         return
 
-    def paginate_offset(self, *a, **kw):
-        return iter(())
-
     def request(self, method, path, **kw):
         return 200, {}
-
-    def get(self, path, params=None):
-        # both worklog feeds: empty and already on the last page
-        return {"values": [], "lastPage": True, "until": (params or {}).get("since", 0)}
 
     def post(self, path, body, **kw):
         if "search/jql" in path and body.get("maxResults") == 1:

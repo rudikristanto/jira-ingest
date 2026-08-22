@@ -29,30 +29,18 @@
 mapping_version: 1
 environment: dev
 
-# Which columns make a new row in each history table. One block per table, named
-# for the table it configures: silver_issue_scd2 and silver_issue_scd2_changelog.
+# Which columns make a new row in silver_issue_scd2. The block is named for the
+# table it configures, so there is never a question of which history the list is
+# about.
 #
-# Separate lists because the two tables publish different column sets. The SCD2
-# table carries every standardised column; the changelog table carries only what
-# Jira keeps a changelog for -- no payload, no comment/watch/vote counts, no
-# rollups -- so a list that is right for one is not necessarily meaningful for
-# the other.
-#
-# "*" is the default and means "every column this table publishes". It is the
+# "*" is the default and means "every column that table publishes" -- every
+# standardised column, system and canonical, and never `payload`. It is the
 # answer that cannot silently lose history; narrow it once you know what you care
 # about.
 #
-# A name that is not a column of the table it is written under is dropped, and
-# gets an `error` row in silver_field_mapping_error saying so. It opens no
-# version -- there is nothing there to change -- and the rest of the list still
-# works. Two cases that look like typos and are not:
-#
-#   * comment_count, vote_count, watch_count, project_name, payload and the
-#     aggregate_* rollups exist on silver_issue_scd2 only. Jira records no
-#     history for them, so the changelog table does not publish them at all.
-#   * updated_at is published by both, but cannot open a version on the
-#     changelog table: it is that row's own timestamp, so every entry moves it
-#     and every entry would be a version.
+# A name that is not a column of the table is dropped, and gets an `error` row in
+# silver_field_mapping_error saying so. It opens no version -- there is nothing
+# there to change -- and the rest of the list still works.
 #
 # Check it after every change:
 #
@@ -60,9 +48,6 @@ environment: dev
 #   WHERE check_name LIKE '%tracked%';
 
 issue_scd2:
-  tracked_columns: ["*"]
-
-issue_scd2_changelog:
   tracked_columns: ["*"]
 
 canonical_fields:

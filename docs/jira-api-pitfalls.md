@@ -17,18 +17,15 @@ Quick index — details below.
 | 11 | Issue keys change on move | key everything on numeric `id` | all tables |
 | 12 | No delete feed for issues | read `ISSUE_DELETE` out of the audit log | `audit.py` |
 | 13 | **404 means "deleted" OR "no permission"** | never ask; the audit log says which | `audit.py` |
-| 23 | `/auditing/record` caps at 1000 and has no cursor | bounded windows, bisected on overflow | `audit._sweep` |
-| 24 | Audit records expire (1, 3 or 6 months) | an outage past retention loses those deletes | README §7 |
-| 25 | The audit log names the issue by *key* | resolve against `bronze_issues`, newest payload wins | `audit._issue_id` |
-| 14 | Truncated child collections in search results | top up when `total` exceeds returned | `_emit_comments` |
-| 15 | Custom field schema drift | VARIANT, no inference | `bronze/00_landing.py` |
-| 16 | Token permissions define the dataset | dedicated service account, documented | README §3 |
-| 17 | Endpoints unavailable on some sites/plans | per-spec tolerated status codes | `specs.FullSpec.tolerate` |
-| 18 | Archived projects look like deletions | `status=live,archived` | `specs.SPECS` |
-| 19 | ADF bodies are documents, not strings | keep as VARIANT | `silver/25_issue_children` |
-| 20 | Concurrent runs corrupt watermarks | `max_concurrent_runs: 1` + `MERGE` | job YAML, `state.advance` |
-| 21 | Worklog feeds hide the last minute of changes | covered by the lookback overlap | `_worklog_feed` |
-| 22 | `/changelog/bulkfetch` dates history in epoch millis | parse the number, keep an ISO fallback | `variant.ts_epoch_or_iso` |
+| 14 | Custom field schema drift | VARIANT, no inference | `bronze/00_landing.py` |
+| 15 | Token permissions define the dataset | dedicated service account, documented | README §3 |
+| 16 | Endpoints unavailable on some sites/plans | per-spec tolerated status codes | `specs.FullSpec.tolerate` |
+| 17 | Archived projects look like deletions | `status=live,archived` | `specs.SPECS` |
+| 18 | ADF bodies are documents, not strings | keep as VARIANT | `silver_issue_current.payload` |
+| 19 | Concurrent runs corrupt watermarks | `max_concurrent_runs: 1` + `MERGE` | job YAML, `state.advance` |
+| 20 | `/auditing/record` caps at 1000 and has no cursor | bounded windows, bisected on overflow | `audit._sweep` |
+| 21 | Audit records expire (1, 3 or 6 months) | an outage past retention loses those deletes | README §7 |
+| 22 | The audit log names the issue by *key* | resolve against `bronze_issues`, newest payload wins | `audit._issue_id` |
 
 ---
 
@@ -40,7 +37,7 @@ removed** and now returns `410 Gone`. The only issue search endpoint is
 
 - **`fields` is mandatory in practice.** The old endpoint defaulted to
   `*navigable`; the new one returns only `id` unless you ask. We pass `*all`
-  because `issue_field_values` needs every system and custom field.
+  because the issue payload is the record of every system and custom field.
 - **`startAt` and `total` are gone.** Pagination is a `nextPageToken` cursor. If
   you want a count, that is a separate call to `/search/approximate-count`.
 - **The cursor can misbehave.** There are well-documented reports of sites
@@ -169,32 +166,23 @@ left to protect against. Full reasoning in
 [README §7](../README.md#7-how-deletes-work).
 
 What the audit log costs, and it is not nothing: **`ADMINISTER` global permission**
-(§16), and everything §23–25 below describes.
+(§15), and everything §20–22 below describes.
 
-## 14. Truncated child collections
-
-A search response embeds only the first page of `comment` and `worklog` (typically
-20) but reports `total`. Ignoring that silently drops comments on busy issues. We
-compare `total` against what arrived and re-fetch
-`/rest/api/3/issue/{id}/comment` only when they differ. Worklogs bypass this
-entirely by using the dedicated delta endpoints.
-
-`issuelinks` and `labels` are returned complete; `watches` gives only a count,
-which is why watchers need their own request.
-
-## 15. Custom field drift
+## 14. Custom field drift
 
 A Jira instance typically carries 200–600 custom fields, and `customfield_10123`
 can hold a string on one issue and an object on another. Schema inference on that
-produces a wide, brittle table. `bronze_*` therefore stores the object as `VARIANT`,
-and `issue_field_values` normalises it into one row per populated field, with the
-value kept as `VARIANT` plus a `value_string` convenience column and a
-`value_json` text rendering. Nulls are not materialized — an empty field on every
-issue would otherwise dominate the table.
+produces a wide, brittle table. `bronze_*` therefore stores the whole issue object
+as `VARIANT` and lets each silver column name the sub-path it reads, so a field
+that changes shape costs one NULL column rather than a failed update.
+
+`issuelinks` and `labels` come back complete in a `*all` search response, so the
+child tables built from them are complete too; `watches` gives only a count, which
+is why watchers need their own request.
 
 Use `silver_issue_fields` to map `customfield_*` ids to human names.
 
-## 16. The token defines the dataset
+## 15. The token defines the dataset
 
 An unscoped token inherits its creator's permissions exactly. That means:
 
@@ -215,7 +203,7 @@ An unscoped token inherits its creator's permissions exactly. That means:
 - **use a dedicated service account.** A personal token disappears when the person
   does, and their project access changes as they change teams.
 
-## 17. Not every endpoint exists on every site
+## 16. Not every endpoint exists on every site
 
 Kanban boards without a sprint feature return `400`/`404` from the sprint
 endpoint. Sites without Jira Software have no `/rest/agile` at all. Sites on
@@ -223,7 +211,7 @@ certain plans reject `/issuesecurityschemes`. Every `FullSpec` declares which
 status codes are expected and survivable (`tolerate`), so a partial permission set
 degrades gracefully instead of failing the whole run.
 
-## 18. Archived is not deleted
+## 17. Archived is not deleted
 
 Archiving a project removes it from default `/project/search` results. Treated
 naively, archiving one project looks like every project and issue in it was
@@ -238,50 +226,23 @@ notices.
 The record is in `silver_audit_records`; see the runbook entry in
 [README §9](../README.md#9-runbook) for how to find it and what to do.
 
-## 19. Rich text is a document
+## 18. Rich text is a document
 
-Descriptions and comment bodies come back as Atlassian Document Format — a nested
-JSON tree, not a string. `::string` on it gives you JSON text, not prose. They are
-kept as `VARIANT` (`body_adf`, `comment_adf`). Flatten to plain text in silver,
-where you can pick a strategy, rather than guessing at bronze.
+Descriptions, environments and rich-text custom fields come back as Atlassian
+Document Format — a nested JSON tree, not a string. `::string` on one gives you
+JSON text, not prose. They stay `VARIANT` inside `payload`; flatten to plain text
+in silver with `extract: "adf_text($)"`, where you can pick a strategy, rather
+than guessing at bronze.
 
-## 21. The worklog feeds have a built-in blind spot
+## 19. Concurrency
 
-`/worklog/updated` and `/worklog/deleted` explicitly **do not return anything
-changed during the minute preceding the request**. Ask at 10:00:00 and a worklog
-edited at 09:59:30 is simply not there — no error, no hint.
+Two extractor runs overlapping would both read the same watermark and both
+advance it, losing a window. The job sets `max_concurrent_runs: 1`, and
+`state.advance` uses a `MERGE` that never moves a watermark backwards, so a task
+retry is idempotent. The landing writer names files with the run id plus a random
+suffix, so retries cannot collide on a filename either.
 
-Checkpointing on "now" would therefore lose a worklog every single run. Because
-the next run starts at `watermark - lookback_minutes`, the blind minute is always
-re-read. This is the same failure mode as the search index lag (§6) arriving
-through a different door, and the same overlap fixes both — which is a good reason
-not to tune `lookback_minutes` down to something like 2.
-
-Also note both feeds cap at 1000 rows per page and paginate by advancing `since`
-to the page's `until`. Rows sharing that exact millisecond get re-read; that is
-harmless, but the client stops if `until` ever fails to advance so a millisecond
-containing more than 1000 worklogs cannot spin forever.
-
-## 22. One endpoint dates records with a number
-
-Every Jira timestamp discussed in §9 is an offset-local string. `POST
-/rest/api/3/changelog/bulkfetch` - the endpoint `issue_changelog` is built from -
-is the exception: a change history's `created` comes back as **epoch
-milliseconds**, `1785828935909`, not `2026-08-05T09:15:22.123+0800`. The
-per-issue `/issue/{id}/changelog` endpoint spells the same field as ISO-8601, so
-the two disagree about their own field.
-
-Parsed through `JIRA_TS` a number yields NULL, and this is the failure mode worth
-internalising: a NULL timestamp is not read as a parse error, it is read as *the
-event has no date*. `changed_at` was NULL on every row, and because `silver_issue_change` orders and
-windows on `changed_at` - as does anything built on top of it - it was empty or
-wrong without anything failing.
-
-`ts_epoch_or_iso` decides on the value: a number is an epoch (milliseconds or,
-per Atlassian's own example, seconds - told apart by magnitude, since guessing
-wrong dates every change to 1970), anything else goes through the ISO parse.
-
-## 23. The audit log will not page past 1000 records
+## 20. The audit log will not page past 1000 records
 
 `GET /rest/api/3/auditing/record` takes `offset` and `limit` — and then refuses to
 hand over more than **1000 records** for one query. There is no `nextPageToken` to
@@ -328,7 +289,7 @@ real milliseconds, because zeroing them would render both halves of a sub-second
 split as the same query and the recursion would keep splitting a request that had
 stopped changing.
 
-## 24. Audit records expire
+## 21. Audit records expire
 
 Site audit log retention is a setting, and its options are **1, 3 or 6 months**.
 Older records are not archived somewhere slower — they are gone, and no query will
@@ -347,7 +308,7 @@ sweep behind it any more to notice. Two consequences:
 `audit_initial_days` (default 30) bounds how far back a sweep with no watermark
 reaches, which is what happens after `jira_sync_state` is cleared.
 
-## 25. The audit log names issues by key, not id
+## 22. The audit log names issues by key, not id
 
 `objectItem` on an `ISSUE_DELETE` record is `{"name": "UTS-3", "typeName":
 "ISSUE_DELETE"}` — the issue **key**. Everything in this model is keyed on the
@@ -371,10 +332,3 @@ The first is benign. The second and third are counted in the run's stats and
 logged; they are also the reason `objectItem.id` is preferred whenever Jira sends
 it, since it sidesteps all three.
 
-## 20. Concurrency
-
-Two extractor runs overlapping would both read the same watermark and both
-advance it, losing a window. The job sets `max_concurrent_runs: 1`, and
-`state.advance` uses a `MERGE` that never moves a watermark backwards, so a task
-retry is idempotent. The landing writer names files with the run id plus a random
-suffix, so retries cannot collide on a filename either.

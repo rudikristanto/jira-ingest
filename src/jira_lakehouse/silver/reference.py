@@ -108,6 +108,7 @@ from __future__ import annotations
 
 from ..specs import SPECS
 from ..variant import JIRA_TS, v, vv
+from .schema import SNAPSHOT_TAIL
 
 
 def ts(path: str) -> str:
@@ -134,8 +135,10 @@ def has(path: str) -> str:
 
 # `payload` is kept on every table: it is what makes a projection change a
 # refresh rather than a re-extraction, and what you read when a column is NULL
-# and you need to know whether Jira sent anything at all.
-TAIL = ["payload", "_extracted_at", "_seq", "_run_id"]
+# and you need to know whether Jira sent anything at all. The same tail the
+# per-issue children and the audit log end with - `schema.SNAPSHOT_TAIL` - so the
+# whole snapshot half of silver ends the same way.
+TAIL = list(SNAPSHOT_TAIL)
 
 # `statusCategory` has two shapes across the reference endpoints, and the object
 # form has to be probed first: casting a VARIANT *object* to string yields its

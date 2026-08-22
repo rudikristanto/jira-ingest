@@ -9,9 +9,9 @@ Bronze is the landing layer and nothing else. It holds every payload the
 extractor ever wrote, in the order it wrote them, and makes no attempt to say
 what is current: no upserts, no snapshots, no deletes applied, no projections.
 That is deliberate, and it is what makes bronze the replay buffer - every silver
-table can be rebuilt from these 29 tables with no Jira calls at all, including
-after a projection changes. Silver is where "current" is decided, five different
-ways for five different questions; see `jira_lakehouse.silver.sources`.
+table can be rebuilt from these 26 tables with no Jira calls at all, including
+after a projection changes. Silver is where "current" is decided, and the ways
+of deciding it are few and shared; see `jira_lakehouse.silver.sources`.
 
 Reading as `text` + `parse_json` rather than `cloudFiles.format=json` is
 deliberate too: JSON schema inference on Jira payloads produces thousands of
@@ -36,7 +36,7 @@ LANDING_ROOT = spark.conf.get("jira.landing_root")  # noqa: F821 - injected by t
 # Renaming these is the expensive one: they are streaming tables, so a rename
 # drops the old table and creates a new one with a fresh Auto Loader checkpoint,
 # which re-reads every file in the Volume, and the AUTO CDC flows consuming the
-# issues and worklog tables reset with it. See docs/pipeline.md 5.5.
+# issues table reset with it. See docs/pipeline.md 5.5.
 bronze_name = bronze_namer(spark)  # noqa: F821
 
 # Envelope columns written by jira_lakehouse.extract.landing.LandingWriter.

@@ -1,0 +1,78 @@
+resources:
+  pipelines:
+    # -----------------------------------------------------------------------
+    # Layer 1: the Volume -> `bronze_*` streaming tables. One pipeline per
+    # layer, so a full refresh of one cannot reach the other.
+    #
+    # This is the expensive half to refresh. Its tables are Auto Loader
+    # streaming tables, so a full refresh resets the checkpoints and re-reads
+    # every file in the landing Volume. Nothing is lost by that - the Volume is
+    # the archive and no Jira call is involved - but on a large site it is hours,
+    # which is precisely why it now sits behind its own pipeline id rather than
+    # one "Full refresh all" click away from the silver tables people actually
+    # iterate on.
+    #
+    # See resources/jira_lakehouse.silver.pipeline.yml for the other half, and
+    # docs/pipeline.md 7 for what a full refresh of *this* pipeline costs the
+    # silver streams downstream of it.
+    # -----------------------------------------------------------------------
+    jira_lakehouse_bronze:
+      name: jira-lakehouse-bronze
+      catalog: ${var.catalog}
+      schema: ${var.schema}
+      serverless: true
+      channel: CURRENT
+      continuous: false
+
+      # The sources sit under the package, next to the code they import, but they
+      # are excluded from the wheel - the pipeline reads them from the workspace
+      # files instead. root_path points at the `pipelines` directory and nothing
+      # above it: it goes on sys.path, and pointing it at `../src` would shadow
+      # the installed `jira_lakehouse` with the source tree. It stays at
+      # `pipelines` rather than narrowing to `pipelines/bronze` so both pipelines
+      # put the same directory on sys.path; only the glob differs.
+      root_path: ../src/jira_lakehouse/pipelines
+      libraries:
+        # Only the bronze layer. A bare trailing `**` is the only pattern the
+        # pipelines API accepts: a single asterisk anywhere in the path is
+        # rejected outright, so `**/*.py` fails the update with
+        # INVALID_PARAMETER_VALUE. Everything under this directory is therefore a
+        # pipeline source - keep documentation and any other non-source file out
+        # of it (this one's notes are in docs/local-dev.md).
+        - glob:
+            include: ../src/jira_lakehouse/pipelines/bronze/**
+
+      # The extractor wheel is installed into the pipeline too - the
+      # transformations import jira_lakehouse.specs so the entity list is defined
+      # in exactly one place.
+      environment:
+        dependencies:
+          - ../dist/*.whl
+
+      configuration:
+        jira.landing_root: /Volumes/${var.catalog}/${var.schema}/${var.landing_volume}
+        # Naming knobs for the landing layer, prefix defaulting to `bronze`.
+        # Renaming a streaming table resets its Auto Loader checkpoint and
+        # re-reads the whole Volume, which is why this is its own pair rather
+        # than riding along with silver's. Read docs/pipeline.md 5.5 first.
+        jira.bronze_table_prefix: ${var.bronze_table_prefix}
+        jira.bronze_table_suffix: ${var.bronze_table_suffix}
+        # Silver's pair is set here too, even though this pipeline publishes no
+        # silver table. `naming.assert_distinct` reads *both* pairs to refuse a
+        # configuration where the two layers would resolve to the same names -
+        # they share this schema and 23 entity names - and a pipeline that only
+        # knew its own pair would compare against the default instead of against
+        # what the other pipeline is actually deployed with, and stop protecting
+        # anything. Keep the two files in step.
+        jira.silver_table_prefix: ${var.silver_table_prefix}
+        jira.silver_table_suffix: ${var.silver_table_suffix}
+        # Jira timestamps carry an offset; normalise all display/parsing to UTC
+        # so nobody has to wonder which timezone a bronze timestamp is in.
+        spark.sql.session.timeZone: UTC
+
+      notifications:
+        - email_recipients:
+            - ${var.alert_email}
+          alerts:
+            - on-update-failure
+            - on-flow-failure

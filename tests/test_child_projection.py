@@ -1,18 +1,13 @@
 """Checks on the per-issue projections, with no Spark.
 
-The issue family's columns are split across two silver modules - the three plain
-child collections in `25_issue_children.py`, the changelog and the worklogs in
-`20_issue_facts.py` - and both need a live `spark` and a `pyspark.pipelines` at
-import time, so both are stubbed and the files are executed for real.
+`20_issue_children.py` needs a live `spark` and a `pyspark.pipelines` at import
+time, so both are stubbed and the file is executed for real.
 
 Whether a VARIANT path matches Jira's payload is not something this can settle -
 only a query against `bronze_*` can, see docs/local-dev.md. What it can settle is
-that a timestamp column parses the *shape* its endpoint actually sends. That is
-worth pinning because getting it wrong is invisible: a mis-parsed timestamp is
-NULL, and a NULL date reads as "this never happened" rather than as an error.
-`changed_at` shipped that way once - `/changelog/bulkfetch` dates a history with
-epoch millis, JIRA_TS parses only ISO-8601, so every row was NULL and every silver
-fact built on `changed_at` was empty with it.
+that every projection is well-formed, that it reads a bronze entity the extractor
+actually lands, and that nothing published at child grain has dropped its way back
+to what Jira sent.
 """
 
 import os
@@ -21,15 +16,51 @@ import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SILVER = os.path.join(HERE, "..", "src", "jira_lakehouse", "pipelines", "silver")
-CHILDREN_MODULE = os.path.join(SILVER, "25_issue_children.py")
-FACTS_MODULE = os.path.join(SILVER, "20_issue_facts.py")
+CHILDREN_MODULE = os.path.join(SILVER, "20_issue_children.py")
+
+
+#: `dataset name -> the kwargs its decorator was given`. Filled in as the module
+#: executes, so `cluster_by` can be checked against what the dataset publishes.
+DECLARED: dict = {}
+
+
+class _Frame:
+    """A DataFrame that remembers the last projection asked of it.
+
+    Enough to run a dataset body for real. Every operation that reshapes nothing
+    - `where`, `join`, `drop` - returns the same frame; `selectExpr` returns a
+    new one carrying the column list it was given. A body `return`s its final
+    frame, so `.columns` on the result is the projection the table is published
+    with, which is the thing worth checking and the thing a constant defined at
+    module level cannot tell you.
+    """
+
+    def __init__(self, columns=None):
+        self.columns = list(columns) if columns is not None else []
+
+    def selectExpr(self, *columns):  # Spark's spelling, not this repo's
+        return _Frame(columns)
+
+    def where(self, *_a, **_k):
+        return self
+
+    def join(self, *_a, **_k):
+        return self
+
+    def drop(self, *_a, **_k):
+        return self
 
 
 def _install_stubs() -> None:
-    """Enough of the pipeline runtime to execute the modules top to bottom."""
+    """Enough of the pipeline runtime to execute the module top to bottom."""
     pipelines = types.ModuleType("pyspark.pipelines")
-    pipelines.materialized_view = lambda **kwargs: (lambda fn: fn)
-    pipelines.temporary_view = lambda **kwargs: (lambda fn: fn)
+
+    def _record(**kwargs):
+        DECLARED[kwargs.get("name")] = kwargs
+        return lambda fn: fn
+
+    pipelines.materialized_view = _record
+    pipelines.temporary_view = _record
     pipelines.create_streaming_table = lambda **kwargs: None
     pipelines.create_auto_cdc_flow = lambda **kwargs: None
 
@@ -66,9 +97,11 @@ _install_stubs()
 
 
 def load(path):
+    reader = types.SimpleNamespace(table=lambda _name: _Frame())
+    spark = types.SimpleNamespace(conf=_Conf(), read=reader, readStream=reader)
     namespace = {
         "__name__": os.path.basename(path)[:-3],
-        "spark": types.SimpleNamespace(conf=_Conf()),
+        "spark": spark,
     }
     with open(path, encoding="utf-8") as fh:
         exec(compile(fh.read(), path, "exec"), namespace)  # noqa: S102
@@ -76,10 +109,17 @@ def load(path):
 
 
 children = load(CHILDREN_MODULE)
-facts = load(FACTS_MODULE)
 
-CHILDREN = children["CHILDREN"]
-TAIL = children["COMMON_TAIL"]
+TAIL = children["CHILD_TAIL"]
+
+#: `silver dataset -> (the bronze entity it reads, its projection)`. The two names
+#: differ on purpose - `issue_link` over `issue_links` - because the bronze table
+#: is named for the Jira entity the extractor pulls and the silver one for the row
+#: it publishes, which is exactly the kind of pair that rots silently.
+PROJECTIONS = {
+    "issue_link": ("issue_links", children["LINK_COLS"]),
+    "issue_watcher": ("issue_watchers", children["WATCHER_COLS"]),
+}
 
 
 # --- every projection is well-formed --------------------------------------
@@ -113,83 +153,39 @@ def aliases_of(cols, tail):
     return out
 
 
-for entity, spec in CHILDREN.items():
-    cols = spec["cols"]
-    assert cols[-len(TAIL):] == TAIL, f"{entity}: projection must end with COMMON_TAIL"
+for entity, (_source, cols) in PROJECTIONS.items():
+    assert cols[-len(TAIL):] == TAIL, f"{entity}: projection must end with CHILD_TAIL"
     aliases = aliases_of(cols, TAIL)
     dupes = sorted({a for a in aliases if aliases.count(a) > 1})
     assert not dupes, f"{entity}: duplicate output column {dupes}"
-    for by in spec["cluster_by"]:
-        assert by in aliases, f"{entity}: clusters by {by}, which it does not select"
     # The snapshot rule keys on `_parent_key`, so a child that does not carry the
     # issue it belongs to cannot be joined back to anything.
     assert "issue_id" in aliases, f"{entity}: does not publish issue_id"
 
-print("all", len(CHILDREN), "child projections: balanced, aliased, unique, clusterable")
+print("all", len(PROJECTIONS), "child projections: balanced, aliased, unique")
 
-# Every child reads a bronze entity the extractor actually produces, and the two
-# names differ on purpose - `issue_comment` over `issue_comments` - which is
-# exactly the kind of pair that rots silently.
+# Every child reads a bronze entity the extractor actually produces.
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 from jira_lakehouse.specs import INCREMENTAL_ENTITIES  # noqa: E402
 
-for entity, spec in CHILDREN.items():
-    assert spec["source"] in INCREMENTAL_ENTITIES, (
-        f"{entity} reads {spec['source']!r}, which the extractor does not land"
+for entity, (source, _cols) in PROJECTIONS.items():
+    assert source in INCREMENTAL_ENTITIES, (
+        f"{entity} reads {source!r}, which the extractor does not land"
     )
 print("every child reads a landed entity:",
-      ", ".join(f"{s['source']} -> {e}" for e, s in CHILDREN.items()))
+      ", ".join(f"{s} -> {e}" for e, (s, _c) in PROJECTIONS.items()))
 
 
-# --- timestamps parse the shape their endpoint actually sends -------------
-
-
-def projection(cols, alias: str) -> str:
-    for col in cols:
-        if col.rpartition(" AS ")[2].strip() == alias:
-            return col
-    raise AssertionError(f"no column {alias}")
-
-
-changed_at = projection(facts["CHANGELOG_COLS"], "changed_at")
-# `/changelog/bulkfetch` returns `"created": 1785828935909`, a number. Parsing it
-# as ISO-8601 is not a near miss - it is NULL on every row in the table.
-assert "'bigint'" in changed_at and "timestamp_millis" in changed_at, (
-    "the changelog's changed_at must read `created` as epoch millis: the bulkfetch "
-    "endpoint sends a number, and an ISO-8601 parse of it is NULL for every row"
-)
-# ...and still accept ISO, so the per-issue changelog endpoint stays a drop-in.
-assert children["JIRA_TS"] in changed_at, "changed_at dropped its ISO-8601 fallback"
-
-# The rest come off the search response, which is consistently ISO-8601 with a
-# `+0800`-style offset. This is here so a blanket "make everything epoch-aware"
-# edit has to be deliberate.
+# --- the published dataset names are the ones silver declares -------------
+# The module builds its table names from `schema`, so a constant renamed there
+# and not here would go unnoticed until a query came back empty.
 import jira_lakehouse.silver.schema as S  # noqa: E402
 
-for alias in ("created_at", "updated_at"):
-    col = projection(CHILDREN[S.ISSUE_COMMENT]["cols"], alias)
-    assert children["JIRA_TS"] in col, f"comment {alias} no longer parses Jira's ISO format"
-    assert "timestamp_millis" not in col, f"comment {alias} is not an epoch field"
-
-for col in facts["WORKLOG_COLS"]:
-    # Aliased columns only: the audit tail (`_extracted_at`) is passed through.
-    head, sep, alias = col.rpartition(" AS ")
-    if sep and alias.strip().endswith("_at"):
-        assert children["JIRA_TS"] in col, f"worklog {col!r} no longer parses Jira's ISO format"
-
-print("timestamps: changelog reads epoch millis, everything else reads ISO-8601")
-
-
-# --- the worklog CDC source carries what the flow needs -------------------
-# `_op` decides a delete and `(_seq, _row_seq)` sequences the merge. Any of the
-# three missing from the view is not an error - it is a flow that silently stops
-# applying deletes, or applies them in the wrong order.
-worklog_aliases = {c.rpartition(" AS ")[2].strip() for c in facts["WORKLOG_COLS"]}
-assert {"_op", "_seq", "_row_seq", "worklog_id"} <= worklog_aliases, (
-    "the worklog CDC source must carry the key, the operation and both sequence "
-    f"columns; it has {sorted(worklog_aliases)}"
+assert set(PROJECTIONS) == {S.ISSUE_LINK, S.ISSUE_WATCHER}, (
+    f"the module publishes {sorted(PROJECTIONS)}, silver declares "
+    f"{sorted({S.ISSUE_LINK, S.ISSUE_WATCHER})}"
 )
-print("worklog CDC source carries key, operation and sequence")
+print("published names match the silver schema constants")
 
 
 # --- nothing published at child grain drops the escape hatch --------------
@@ -202,49 +198,49 @@ print("worklog CDC source carries key, operation and sequence")
 # publishes these entities now, so a drop here is not recoverable elsewhere.
 TRACEABLE = {"payload", "_seq", "_extracted_at", "_run_id"}
 
-for label, cols in [
-    ("issue_comment/watcher/field_value", None),
-    ("silver_issue_change", facts["CHANGELOG_COLS"]),
-    ("silver_issue_link", facts["LINK_COLS"]),
-    ("silver_issue_worklog", facts["WORKLOG_COLS"]),
-]:
-    if cols is None:
-        for entity, spec in CHILDREN.items():
-            got = {c.rpartition(" AS ")[2].strip() for c in spec["cols"]}
-            assert TRACEABLE <= got, f"{entity} drops {sorted(TRACEABLE - got)}"
-        continue
-    got = {c.rpartition(" AS ")[2].strip() for c in cols}
-    assert TRACEABLE <= got, f"{label} drops {sorted(TRACEABLE - got)}"
+assert set(TAIL) == TRACEABLE, f"CHILD_TAIL is no longer the traceability tail: {TAIL}"
 
-print("every per-issue dataset carries `payload` and the extraction stamps")
+# Checked against what each dataset *publishes*, not against the constants above.
+# `issue_link` reshapes twice - LINK_COLS off bronze, then a second projection
+# inside the body after the spine joins - and it is the second one the table gets.
+# A check that stopped at LINK_COLS is satisfied by a tail the published table
+# does not have, which is exactly the failure this file's header calls out: a
+# reshape is where a tail gets forgotten.
+PUBLISHED = {
+    entity: children[entity]().columns for entity in PROJECTIONS
+}
 
-
-# --- a second pass may only select what the first one produced ------------
-# `silver_issue_change` projects twice: once to classify and type, once to add
-# the deltas that read those new columns. A bare name in the second pass that the
-# first did not emit is an AnalysisException on deploy and nothing before it. It
-# has happened once already, reaching for the four-column `S.AUDIT_COLUMNS` (which
-# carries `_row_seq`, for the AUTO CDC entities) where the child tail is three.
-source_aliases = {c.rpartition(" AS ")[2].strip() for c in facts["CHANGELOG_COLS"]}
-joined_on = {"issue_key", "project_id", "project_key", "issue_type_name", "canonical_name"}
-available = source_aliases | joined_on
-
-for label, cols in [("CHANGE_COLS", facts["CHANGE_COLS"]), ("CHANGE_TAIL", facts["CHANGE_TAIL"])]:
-    bare = [c for c in cols if " AS " not in c and "(" not in c]
-    unknown = sorted(c for c in bare if c not in available)
-    assert not unknown, (
-        f"{label} selects {unknown}, which the projection feeding it does not "
-        f"produce. Available: {sorted(available)}"
+for entity, columns in PUBLISHED.items():
+    assert columns, f"{entity}: the body published no projection at all"
+    aliases = [c.rpartition(" AS ")[2].strip() or c.strip() for c in columns]
+    missing = sorted(TRACEABLE - set(aliases))
+    assert not missing, f"silver_{entity} publishes no {missing} - the tail was dropped"
+    assert aliases[-len(TAIL):] == list(TAIL), (
+        f"silver_{entity} does not end with CHILD_TAIL: {aliases[-len(TAIL):]}"
     )
+    dupes = sorted({a for a in aliases if aliases.count(a) > 1})
+    assert not dupes, f"silver_{entity}: publishes {dupes} twice"
 
-final = (
-    [c.rpartition(" AS ")[2].strip() for c in facts["CHANGE_COLS"]]
-    + [c.rpartition(" AS ")[2].strip() for c in facts["CHANGE_DELTAS"]]
-    + list(facts["CHANGE_TAIL"])
-)
-dupes = sorted({c for c in final if final.count(c) > 1})
-assert not dupes, f"silver_issue_change publishes {dupes} twice"
-assert final[-len(TRACEABLE):] == ["payload", "_seq", "_extracted_at", "_run_id"], (
-    f"silver_issue_change does not end with payload + the stamps: {final[-4:]}"
-)
-print(f"silver_issue_change: {len(final)} columns, every reference resolves, tail last")
+print("every per-issue dataset publishes `payload` and the extraction stamps:",
+      ", ".join(f"{e} ({len(c)} cols)" for e, c in PUBLISHED.items()))
+
+# --- and clusters on columns it actually has ------------------------------
+# `cluster_by` names published columns, and a rename that misses one surfaces as
+# an AnalysisException on deploy rather than here. `issue_link` is the case worth
+# having: it clusters on `project_key`, which arrives through the spine join and
+# is in neither LINK_COLS nor bronze.
+for entity, columns in PUBLISHED.items():
+    aliases = {c.rpartition(" AS ")[2].strip() or c.strip() for c in columns}
+    declared = DECLARED[f"silver_{entity}"]
+    for column in declared.get("cluster_by") or []:
+        assert column in aliases, (
+            f"silver_{entity} clusters by {column!r}, which it does not publish. "
+            f"It publishes {sorted(aliases)}."
+        )
+print("every cluster_by column is published by the dataset that clusters on it")
+
+# `_row_seq` is the AUTO CDC tie-breaker and the snapshot children never project
+# it, so reaching for the four-column `S.AUDIT_COLUMNS` here would be an
+# `AnalysisException` on a column that was never selected. It has happened once.
+assert "_row_seq" not in TAIL, "the child tail must not carry the AUTO CDC tie-breaker"
+assert "_row_seq" in S.AUDIT_COLUMNS, "AUDIT_COLUMNS no longer carries _row_seq"

@@ -44,18 +44,18 @@ FROM   main.bronze.silver_issue_current i,
        LATERAL variant_explode(i.payload:fields.components) AS c;
 ```
 
-**Atlassian Document Format.** Descriptions and comment bodies are nested
+**Atlassian Document Format.** Descriptions and other rich-text fields are nested
 documents, not strings — `::string` gives you JSON text, not prose. Pull the leaf
 text nodes:
 
 ```sql
-SELECT comment_id, issue_id,
-       concat_ws(' ', collect_list(n.value:text::string)) AS body_text
-FROM   main.bronze.silver_issue_comment c,
-       LATERAL variant_explode(c.body_adf:content) AS blk,
+SELECT issue_key,
+       concat_ws(' ', collect_list(n.value:text::string)) AS description_text
+FROM   main.bronze.silver_issue_current i,
+       LATERAL variant_explode(i.payload:fields.description:content) AS blk,
        LATERAL variant_explode(blk.value:content)  AS n
 WHERE  n.value:type::string = 'text'
-GROUP  BY comment_id, issue_id;
+GROUP  BY issue_key;
 ```
 
 That handles one nesting level. Bullet lists and tables nest deeper, so for a
@@ -80,43 +80,41 @@ parent) and the member's own is `display_name`; on `project_role_actor` the acto
 is `actor_display_name`, populated for both user and group actors. Background:
 [pipeline.md §5, Pattern C](pipeline.md).
 
-**Field values, long form.** `issue_field_values` is the pivot-friendly shape:
+**Field values, long form.** The issue payload holds every field Jira returned as
+one object, so the pivot-friendly shape is an explode away — and unlike a typed
+column, it tells you what Jira sent for a field nobody has mapped:
 
 ```sql
-SELECT v.issue_id, f.field_name, v.value_string, v.value_json
-FROM   main.bronze.silver_issue_field_value v
-JOIN   main.bronze.silver_issue_fields f ON f.field_id = v.field_id
-WHERE  v.issue_id = '10042';
+SELECT i.issue_id, f.field_name, v.key AS field_id, CAST(v.value AS STRING) AS value_json
+FROM   main.bronze.silver_issue_current i,
+       LATERAL variant_explode(i.payload:fields) AS v
+LEFT   JOIN main.bronze.silver_issue_fields f ON f.field_id = v.key
+WHERE  i.issue_id = '10042' AND NOT is_variant_null(v.value);
 ```
 
-### The payoff query: cycle time from the changelog
+### The payoff query: time in status
 
-This is the thing the managed connector cannot give you — time spent in each
-status, derived from `issue_changelog`:
+`silver_issue_scd2` carries one row per distinct tracked state with a validity
+interval, so time in each status is a `sum` over the intervals rather than a
+window over transitions:
 
 ```sql
-WITH transitions AS (
-  SELECT issue_id,
-         changed_at,
-         to_value   AS status,
-         lead(changed_at) OVER (PARTITION BY issue_id ORDER BY changed_at) AS next_change
-  FROM   main.bronze.silver_issue_change
-  WHERE  field_name = 'status'
-)
-SELECT t.issue_id,
-       i.issue_key,
-       t.status,
-       round(sum(timestampdiff(SECOND, t.changed_at,
-                               coalesce(t.next_change, current_timestamp())))
+SELECT issue_id,
+       issue_key,
+       status_name,
+       round(sum(timestampdiff(SECOND, valid_from_at,
+                               coalesce(valid_to_at, current_timestamp())))
              / 86400.0, 2) AS days_in_status
-FROM   transitions t
-JOIN   main.bronze.silver_issue_current i ON i.issue_id = t.issue_id
-GROUP  BY t.issue_id, i.issue_key, t.status;
+FROM   main.bronze.silver_issue_scd2
+GROUP  BY issue_id, issue_key, status_name;
 ```
 
-Other things the changelog unlocks cheaply: reopen counts
-(`field_name = 'status' AND to_value = 'Reopened'`), assignee churn, sprint
-scope-change (`field_name = 'Sprint'`), and estimate revisions.
+That is *observed* history, at extraction granularity: a status touched twice
+between two runs shows once. Narrow `issue_scd2.tracked_columns` to `[status_id,
+status_name]` and the table becomes one row per observed status change and
+nothing else. Other things it answers cheaply: reopen counts (versions whose
+`status_category_key` went back from `done`), assignee churn, and estimate
+revisions. See [silver.md §4](silver.md).
 
 ---
 
@@ -321,7 +319,7 @@ The client logs every retry with its `RateLimit-Reason`. In the job run output,
 look for `retryable 429 ... reason=jira-burst-based` and the
 `jira api requests this run: N` line at the end of each task. If N is climbing
 run over run without the changed-issue count climbing, something is fanning out
-more than you think — usually watchers or comment top-ups.
+more than you think — usually the per-issue watcher list.
 
 ### Pipeline health
 

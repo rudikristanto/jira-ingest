@@ -53,7 +53,7 @@ def define_dimension(entity: str) -> None:
 
     Decorating inside a bare loop closes over the loop variable, and every view
     ends up reading whichever entity happened to be last - 22 views, all holding
-    projects. Same footgun as `00_landing.py` and `25_issue_children.py`, same fix.
+    projects. Same footgun as `00_landing.py`, same fix.
     """
     columns, note = R.projection(entity)
     # Joined rather than interpolated: `note` is empty for the 22 entities that

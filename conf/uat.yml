@@ -15,12 +15,9 @@
 mapping_version: 1
 environment: uat
 
-# One block per history table, each with its own list. See conf/dev.yml for what
-# each table can be tracked on and why the two differ.
+# Which columns make a new row in silver_issue_scd2. See conf/dev.yml for what
+# the list may name and what happens to a name the table has no column for.
 issue_scd2:
-  tracked_columns: ["*"]
-
-issue_scd2_changelog:
   tracked_columns: ["*"]
 
 canonical_fields:

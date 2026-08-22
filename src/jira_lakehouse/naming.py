@@ -12,18 +12,18 @@ rather than an accident of implementation. The two layers are renamed for very
 different reasons and at very different cost:
 
 * **Bronze** (`jira.bronze_table_prefix` / `_suffix`, defaulting to `bronze` and
-  empty) covers the 29 landing tables - every payload the extractor ever wrote,
+  empty) covers the 26 landing tables - every payload the extractor ever wrote,
   kept whole in a VARIANT column. Renaming these is the expensive one. A rename
   drops the old streaming table and creates a new one with a fresh Auto Loader
   checkpoint, so it re-reads every file in the Volume - and the AUTO CDC flows
-  that consume the bronze issues and worklog tables by stream reset with it. It
-  is correct, and it assumes the Volume is still the full archive rather than
-  something that has been pruned.
+  that consume the bronze issues table by stream reset with it. It is correct,
+  and it assumes the Volume is still the full archive rather than something that
+  has been pruned.
 * **Silver** (`jira.silver_table_prefix` / `_suffix`, defaulting to `silver` and
   empty) covers everything people query: the standardised issue tables, the
-  per-issue facts and children, the audit log and the 22 dimension views.
-  Cheaper: apart from the two AUTO CDC targets, every silver dataset is a
-  materialized view over bronze, with no Jira calls to repeat.
+  per-issue children, the audit log and the 22 dimension views. Cheaper: apart
+  from the two AUTO CDC targets, every silver dataset is a materialized view
+  over bronze, with no Jira calls to repeat.
 
 Keeping them separate means you can namespace the tables people query without
 touching the replay buffer underneath, which is the common case. One shared knob
@@ -49,7 +49,7 @@ fail later on a duplicate dataset it can only describe by name.
 
 Not covered, both deliberately:
 
-* **Temporary views** (`issue_changes`, `worklog_changes`) are not tables in the
+* **Temporary views** (`issue_changes`, `issue_states`) are not tables in the
   schema, so there is nothing to rename - and they stay the `source` of their
   AUTO CDC flows while the `target` follows.
 * **`jira_sync_state`** belongs to the extractor, not the pipeline. It holds

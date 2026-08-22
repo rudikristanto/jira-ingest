@@ -2,7 +2,21 @@
 # Deploy with the Databricks extension for VS Code, or `databricks bundle deploy -t dev`.
 
 bundle:
-  name: jira-bronze
+  # Changing this is not a rename, it is a migration. The bundle's deployment
+  # root - and therefore the state that tracks every resource it owns - defaults
+  # to `.bundle/${bundle.name}/${bundle.target}`. Point it somewhere new and the
+  # old state is abandoned rather than read: the previously deployed job and
+  # pipelines are left running in the workspace, unmanaged and still on their
+  # schedules, while a second set is created alongside them. Two schedules
+  # writing the same Volume and racing on the same watermark table is not a
+  # failure that announces itself.
+  #
+  # So: `databricks bundle destroy -t <target>` under the OLD name first, then
+  # change it and deploy. That is safe here because setup.sql deliberately keeps
+  # the schema, the landing Volume and jira_sync_state out of the bundle, so a
+  # destroy takes the job and the pipelines and leaves the data and the
+  # watermarks behind to rebuild from.
+  name: jira-lakehouse
 
 include:
   - resources/*.yml
@@ -10,7 +24,7 @@ include:
 # The extractor ships as a wheel so both the job tasks and the pipeline can
 # import the same code. Requires `pip install build` locally (or in CI).
 artifacts:
-  jira_bronze_wheel:
+  jira_lakehouse_wheel:
     type: whl
     path: .
     # `python` not `python3`: on Windows there is no python3 executable, and the
@@ -22,25 +36,28 @@ variables:
   catalog:
     description: Unity Catalog catalog that holds the target schema.
     default: main
-  bronze_schema:
+  schema:
     description: >-
-      Target schema. Both layers land here, told apart by the table prefixes
+      The one schema every layer lands in, told apart by the table prefixes
       below - bronze_* for the landing tables, silver_* for everything derived
-      from them. Named `bronze` because that is what the schema has always been
-      called and renaming it would move the landing Volume and the extractor's
-      watermark table with it.
+      from them, and gold_* whenever there is a gold layer. Named for what it
+      is rather than for one of the layers inside it.
+      The default *value* is still `bronze`, because that is what the schema
+      has always been called in Unity Catalog and the value is the real schema
+      name: change it and the landing Volume and the extractor's watermark
+      table move with it.
     default: bronze
   bronze_table_prefix:
     description: >-
-      The 29 landing tables are named {prefix}_<entity>_{suffix}. Defaults to
+      The 26 landing tables are named {prefix}_<entity>_{suffix}. Defaults to
       `bronze`, which is the only reason they are called bronze_issues,
       bronze_projects and so on - nothing hardcodes the infix, so `landing` gives
       landing_issues. A separate pair from silver_table_* on purpose: renaming
       these is the expensive one. They are streaming tables, so a rename drops
       the old table and creates a new one with a fresh Auto Loader checkpoint,
       re-reading every file in the Volume, and the AUTO CDC flows over the issues
-      and worklog tables reset with it. Keeping the pairs separate lets you
-      namespace what people query without disturbing the replay buffer.
+      table reset with it. Keeping the pairs separate lets you namespace what
+      people query without disturbing the replay buffer.
       Must not end up identical to the silver_table_* pair - the two layers share
       an `issues` and all 22 reference entity names, so the pipeline refuses that
       combination.
@@ -50,8 +67,8 @@ variables:
     default: ""
   silver_table_prefix:
     description: >-
-      Everything people query - the three issue tables, the per-issue facts and
-      children, the audit log and the 22 dimension views - is named
+      Everything people query - the two issue tables, the per-issue children,
+      the audit log and the 22 dimension views - is named
       {prefix}_<entity>_{suffix}. Defaults to `silver`. The two layers share the
       schema and 23 entity names - the dimension views reuse all 22 reference
       names verbatim, and both carry an audit_records - so clearing this AND

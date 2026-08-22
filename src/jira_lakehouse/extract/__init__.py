@@ -6,7 +6,7 @@
 `client`         HTTP: auth, client-side throttle, retry, both paginations
 `landing`        the NDJSON envelope and staged writes into the Volume
 `state`          the watermark table, and JQL timestamp rendering
-`incremental`    issues, their children, the changelog and worklogs
+`incremental`    the issue search, and the children that ride along with it
 `full`           the full-refresh reference entities, off `..specs`
 `audit`          the audit log, and the issue deletes read out of it
 ===============  ==========================================================

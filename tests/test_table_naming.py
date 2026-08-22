@@ -4,20 +4,21 @@ Every transformation module - bronze and silver - is executed against a stubbed
 `spark` and `pyspark.pipelines`, and every dataset name and cross-table read is
 recorded. That is the only way to catch the failure this feature can actually
 cause: a rename that lands on the table definitions but not on the *reads*
-between them, so `25_issue_children` semi-joins a table that no longer exists
+between them, so `20_issue_children` joins a table that no longer exists
 under that name and every child table silently comes back empty.
 
 Silver makes that check matter more, not less. It is where every dataset anybody
-queries now lives, it reads bronze in a dozen places and it reads *itself* in a
-dozen more - every fact joins `silver_issue_current` for its spine,
-`silver_issue_change` reads `silver_field_mapping`, and the changelog replay joins
-two dimension views - so a rename that misses one read produces a table full of
-NULLs rather than an error.
+queries now lives, it reads bronze in several places and it reads *itself* in
+several more - the children join `silver_issue_current` for their spine and
+`silver_field_mapping` is built from two dimension views - so a rename that
+misses one read produces a table full of NULLs rather than an error.
 """
 
 import os
 import sys
 import types
+
+import yaml
 
 sys.path.insert(0, "src")
 
@@ -30,12 +31,41 @@ from jira_lakehouse.naming import (
     SILVER_SUFFIX_KEY,
     compose,
 )
-from jira_lakehouse.silver.schema import SILVER_FACTS, dimension_entities
+from jira_lakehouse.silver.schema import (
+    ISSUE_CURRENT,
+    ISSUE_LINK,
+    ISSUE_WATCHER,
+    SILVER_FACTS,
+    dimension_entities,
+)
 from jira_lakehouse.specs import ALL_ENTITIES
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPELINES = os.path.join(HERE, "..", "src", "jira_lakehouse", "pipelines")
-LAYER_DIRS = ("bronze", "silver")
+
+
+def _layer_dirs():
+    """Every directory of pipeline sources, read off disk.
+
+    Read rather than listed, because the check at the bottom of this file is
+    that the two pipeline globs cover exactly these - and a literal here would
+    compare the globs against a constant that moves only when somebody
+    remembers to move it. Adding `pipelines/gold/` with a module in it and no
+    pipeline claiming it is the failure that check exists for, and with a
+    literal it passes.
+    """
+    found = []
+    for name in sorted(os.listdir(PIPELINES)):
+        directory = os.path.join(PIPELINES, name)
+        if not os.path.isdir(directory) or name.startswith((".", "_")):
+            continue
+        if any(entry.endswith(".py") for entry in os.listdir(directory)):
+            found.append(name)
+    return tuple(found)
+
+
+LAYER_DIRS = _layer_dirs()
+assert LAYER_DIRS, f"no pipeline source directories under {PIPELINES}"
 
 # Bronze is exactly the landing tables now - one per entity the extractor pulls,
 # and nothing else. Silver is everything else: the facts, the children, the audit
@@ -45,7 +75,7 @@ SILVER = [*SILVER_FACTS, *dimension_entities()]
 # Views, not tables in the schema, so they must never be renamed. One per AUTO
 # CDC flow: `issue_changes` and `issue_states` are two streams over the same
 # bronze table, feeding the SCD1 and SCD2 issue tables respectively.
-TEMP_VIEWS = ["issue_changes", "issue_states", "worklog_changes"]
+TEMP_VIEWS = ["issue_changes", "issue_states"]
 
 
 class _Any:
@@ -65,17 +95,20 @@ class _Recorder:
         self.reads = []  # spark.read/readStream .table() targets
         self.flows = []  # (target, source) of each AUTO CDC flow
         self.expectations = {}  # dataset -> the expect_all dict it was given
-        self.bodies = []  # the decorated functions, called once loading is done
+        self.bodies = []  # (dataset name, function), called once loading is done
+        self.reads_by = {}  # dataset -> the tables its own body read
+        self.active = None  # the dataset whose body is running, if any
 
 
 def _install_stubs(rec: _Recorder) -> None:
     pipelines = types.ModuleType("pyspark.pipelines")
 
     def _decorator(sink, **kwargs):
-        sink.append(kwargs.get("name"))
+        name = kwargs.get("name")
+        sink.append(name)
 
         def decorate(fn):
-            rec.bodies.append(fn)
+            rec.bodies.append((name, fn))
             return fn
 
         return decorate
@@ -123,8 +156,12 @@ def _install_stubs(rec: _Recorder) -> None:
 class _Conf:
     def __init__(self, values):
         self.values = values
+        #: every key the modules asked for, whether or not it was set. This is
+        #: what the per-pipeline configuration check below is built on.
+        self.requested = set()
 
     def get(self, key, default=None):
+        self.requested.add(key)
         if key in self.values:
             return self.values[key]
         if default is None:
@@ -133,10 +170,18 @@ class _Conf:
 
 
 def _reader(rec: _Recorder):
-    """Stub for spark.read / spark.readStream: records .table() targets."""
+    """Stub for spark.read / spark.readStream: records .table() targets.
+
+    Recorded twice: flat, for the dangling-read check, which does not care who
+    read what; and per dataset, for the cascade check, which cares about nothing
+    else. A read made at module level - outside any body - has no owner and only
+    lands in the flat list.
+    """
 
     def table(name):
         rec.reads.append(name)
+        if rec.active is not None:
+            rec.reads_by.setdefault(rec.active, []).append(name)
         return _Any()
 
     reader = _Any()
@@ -144,22 +189,21 @@ def _reader(rec: _Recorder):
     return reader
 
 
-def _modules():
+def _modules(layers=LAYER_DIRS):
     """Every transformation module, layer by layer, in file order."""
-    for layer in LAYER_DIRS:
+    for layer in layers:
         directory = os.path.join(PIPELINES, layer)
         for name in sorted(os.listdir(directory)):
             if name.endswith(".py"):
                 yield os.path.abspath(os.path.join(directory, name))
 
 
-def load(notebook=False, **conf):
+def load(notebook=False, layers=LAYER_DIRS, **conf):
     """Execute every transformation module, then run every flow body.
 
-    The reads that matter - the cascade-delete semi-join, the worklog lookup,
-    every silver join - are inside the decorated functions, so module-level
-    execution alone never reaches them. Calling the bodies is the whole point of
-    this stub.
+    The reads that matter - the cascade-delete join, the spine joins, every
+    silver join - are inside the decorated functions, so module-level execution
+    alone never reaches them. Calling the bodies is the whole point of this stub.
 
     No `jira.field_map_path` is set, which is deliberate: the silver modules then
     fall back to resolving `conf/<env>.yml` relative to their own file, and this
@@ -168,6 +212,12 @@ def load(notebook=False, **conf):
     `notebook=True` executes the modules the way the pipeline does - as notebooks,
     with no `__file__` in the namespace - so a module that reaches for `__file__`
     at import time fails here rather than on a deploy.
+
+    `layers` narrows the run to one layer, which is what the per-pipeline checks
+    at the bottom need: the two layers are two pipelines now, so "which settings
+    does this pipeline have to carry" is a question about one of them at a time.
+    The default runs both together, which is the only way to check the reads
+    *between* them.
     """
     rec = _Recorder()
     _install_stubs(rec)
@@ -177,7 +227,7 @@ def load(notebook=False, **conf):
     spark.readStream = _reader(rec)
     spark.createDataFrame = lambda *a, **k: _Any()
 
-    for path in _modules():
+    for path in _modules(layers):
         namespace = {
             "__name__": os.path.basename(path)[:-3],
             "spark": spark,
@@ -187,8 +237,11 @@ def load(notebook=False, **conf):
         with open(path, encoding="utf-8") as fh:
             exec(compile(fh.read(), path, "exec"), namespace)  # noqa: S102
 
-    for body in rec.bodies:
+    for name, body in rec.bodies:
+        rec.active = name
         body()  # every one binds its entity as a default argument
+    rec.active = None
+    rec.conf_keys = spark.conf.requested
     return rec
 
 
@@ -236,25 +289,58 @@ print(
     len(ALL_ENTITIES), "bronze +", len(SILVER), "silver, unchanged",
 )
 
+# --- and the bundle ships those defaults, not something else --------------
+# `naming.py`'s defaults only apply when the pipeline configuration leaves the
+# setting unset, and it never is: both pipeline files wire it to a bundle
+# variable, so the variable's `default:` is what a deploy actually publishes
+# under. Nothing else compares the two, and the two disagreeing is not a build
+# error - it is a silent rename of every table in the layer on the next deploy,
+# which for bronze means dropping 26 streaming tables and re-reading the whole
+# Volume from fresh Auto Loader checkpoints.
+with open(os.path.join(HERE, "..", "databricks.yml"), encoding="utf-8") as fh:
+    BUNDLE = yaml.safe_load(fh) or {}
+BUNDLE_VARIABLES = BUNDLE.get("variables") or {}
+
+for variable, default in (
+    ("bronze_table_prefix", BRONZE_PREFIX_DEFAULT),
+    ("silver_table_prefix", SILVER_PREFIX_DEFAULT),
+):
+    declared = (BUNDLE_VARIABLES.get(variable) or {}).get("default")
+    assert declared == default, (
+        f"databricks.yml sets variables.{variable}.default to {declared!r}, but "
+        f"naming.py composes with {default!r} and databricks.yml's own description "
+        f"of the variable says so. No target overrides it, so {declared!r} is what "
+        "every deploy publishes under."
+    )
+    overriding = sorted(
+        name
+        for name, target in (BUNDLE.get("targets") or {}).items()
+        if variable in ((target or {}).get("variables") or {})
+    )
+    assert not overriding, (
+        f"{overriding} override {variable}, so the default above is no longer the "
+        "whole story - check what those targets publish under before trusting it."
+    )
+print("bundle defaults match the composition defaults")
+
 # There is no third namespace left. Nothing may be published under a bare entity
 # name, which is what the curated layer used to do and what a module that forgot
 # its namer would do now.
 bare = sorted(set(rec.tables) & set(ALL_ENTITIES))
 assert not bare, f"published without a prefix, so nothing owns these names: {bare}"
 
-# Silver publishes all three issue flavours, the children, the audit log and
-# every dimension, under the prefix.
-for name in ("silver_issue_current", "silver_issue_scd2", "silver_issue_scd2_changelog",
-             "silver_issue_change", "silver_issue_link", "silver_issue_worklog",
-             "silver_issue_comment", "silver_issue_watcher", "silver_issue_field_value",
+# Silver publishes both issue flavours, the children, the audit log and every
+# dimension, under the prefix.
+for name in ("silver_issue_current", "silver_issue_scd2", "silver_issue_scd2_states",
+             "silver_issue_link", "silver_issue_watcher",
              "silver_audit_records", "silver_field_mapping", "silver_field_mapping_error",
              "silver_projects", "silver_sprints"):
     assert name in rec.tables, f"{name} is not published"
 
 # And bronze publishes the landing tables and nothing else.
 assert sorted(rec.tables).count("bronze_issues") == 1
-for name in ("bronze_issues", "bronze_issue_changelog", "bronze_audit_records",
-             "bronze_projects"):
+for name in ("bronze_issues", "bronze_issue_links", "bronze_issue_watchers",
+             "bronze_audit_records", "bronze_projects"):
     assert name in rec.tables, f"{name} is not landed"
 assert "bronze_issue_current" not in rec.tables, "a silver dataset was named into bronze"
 
@@ -350,26 +436,36 @@ rec = load(
 )
 # Silver reads bronze for the payloads...
 assert "landing_issues_hist" in rec.reads, "the issue stream did not follow"
-assert "landing_issue_changelog_hist" in rec.reads, "the changelog reads did not follow"
+assert "landing_issue_links_hist" in rec.reads, "the link reads did not follow"
 assert "landing_projects_hist" in rec.reads, "a dimension read did not follow"
 assert "landing_audit_records_hist" in rec.reads, "the audit read did not follow"
-# ...and itself for the spine, the mapping and the changelog's dimension joins.
-assert "slv_issue_current_v3" in rec.reads, "a silver fact did not follow the silver rename"
-assert "slv_field_mapping_v3" in rec.reads, "issue_change did not read the silver mapping"
-assert "slv_status_v3" in rec.reads, "the changelog replay's dimension join did not follow"
-assert "slv_issue_worklog_scd_v3" in rec.reads, "the worklog read did not follow"
+# ...and itself for the spine, the SCD2 states and the mapping's dimension joins.
+assert "slv_issue_current_v3" in rec.reads, "a silver child did not follow the silver rename"
+assert "slv_issue_scd2_states_v3" in rec.reads, "the SCD2 view did not follow"
+assert "slv_field_mapping_v3" in rec.reads, "the error table did not read the mapping"
+assert "slv_projects_v3" in rec.reads, "the mapping's dimension join did not follow"
 print("reads under both renames:", len(set(rec.reads)), "distinct tables, none dangling")
 
 # --- the cascade reads the spine, in every child dataset ------------------
-# The semi-join that gives cascade deletes is invisible in the published schema,
-# so this is the only place it is checked. `silver_issue_current` must be read by
-# the children and by every fact that carries an issue spine.
-current = compose(SILVER_PREFIX_DEFAULT, "issue_current", "")
-assert load().reads.count(current) >= 6, (
-    "the issue spine is read fewer times than there are datasets that need it - "
-    "a child projection or a fact has lost its cascade"
-)
-print("every child dataset reads the issue spine")
+# The join that gives cascade deletes is invisible in the published schema, so
+# this is the only place it is checked - and it has to be checked *per dataset*.
+# A total count says nothing: `issue_link` reads the spine three times on its own
+# (the snapshot anchor, its own spine join and the self-join for the linked
+# issue), so any threshold low enough to be honest about two datasets is one
+# `issue_link` alone can satisfy while `issue_watcher` quietly drops its only
+# cascade and republishes the watchers of deleted issues.
+current = compose(SILVER_PREFIX_DEFAULT, ISSUE_CURRENT, "")
+rec = load()
+for entity in (ISSUE_LINK, ISSUE_WATCHER):
+    dataset = compose(SILVER_PREFIX_DEFAULT, entity, "")
+    assert current in rec.reads_by.get(dataset, []), (
+        f"{dataset} does not read {current}: it is published at child grain, so "
+        "that read is both what anchors its snapshot to the issue's newest payload "
+        "and what cascades an issue delete into it. Without it the dataset keeps "
+        "publishing children of issues that no longer exist."
+    )
+print("every child dataset reads the issue spine:",
+      ", ".join(compose(SILVER_PREFIX_DEFAULT, e, "") for e in (ISSUE_LINK, ISSUE_WATCHER)))
 
 # --- the collisions the shared schema makes possible ----------------------
 # Both layers live in one schema and share 23 entity names: silver's dimension
@@ -413,3 +509,60 @@ assert sorted(as_notebooks.tables) == expected(
     (BRONZE_PREFIX_DEFAULT, ""), (SILVER_PREFIX_DEFAULT, "")
 ), "notebook-loaded modules publish different names"
 print("every module imports with no `__file__`, as the pipeline loads them")
+
+
+# --- the layers are two pipelines, and each must be self-sufficient -------
+# Splitting bronze and silver bought a full refresh of one layer that cannot
+# touch the other, at the price of two configuration blocks that can drift.
+# Both failures are silent: a glob that matches no module publishes nothing, and
+# a pipeline missing `jira.bronze_table_prefix` composes the *default* name and
+# reads a table nobody wrote - which builds cleanly and returns empty.
+
+RESOURCES = os.path.abspath(os.path.join(HERE, "..", "resources"))
+
+pipelines = {}
+for name in sorted(os.listdir(RESOURCES)):
+    if not name.endswith(".yml"):
+        continue
+    with open(os.path.join(RESOURCES, name), encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh) or {}
+    pipelines.update((doc.get("resources") or {}).get("pipelines") or {})
+
+assert len(pipelines) == 2, f"expected one pipeline per layer, found {sorted(pipelines)}"
+
+# Each glob resolves to exactly one layer directory, and the two between them
+# cover every source exactly once. A module in neither is never executed by any
+# pipeline; a module in both is defined twice in one schema.
+claimed = {}
+for key, pipeline in sorted(pipelines.items()):
+    includes = [
+        lib["glob"]["include"] for lib in pipeline.get("libraries", []) if "glob" in lib
+    ]
+    assert len(includes) == 1, f"{key}: expected one glob, got {includes}"
+    include = includes[0]
+    # A bare trailing `**` is the only pattern the pipelines API accepts.
+    assert include.endswith("/**"), f"{key}: glob must end in a bare /** - {include}"
+    layer = include[: -len("/**")].rsplit("/", 1)[-1]
+    assert layer in LAYER_DIRS, f"{key}: glob points at {layer!r}, not a layer directory"
+    assert layer not in claimed, f"{layer} is claimed by two pipelines"
+    claimed[layer] = key
+
+assert set(claimed) == set(LAYER_DIRS), (
+    f"the globs cover {sorted(claimed)}, the source tree has {sorted(LAYER_DIRS)}"
+)
+print("pipeline globs partition the layers:",
+      ", ".join(f"{layer} -> {key}" for layer, key in sorted(claimed.items())))
+
+# And each pipeline supplies every `jira.*` setting its own modules read. Silver
+# needs bronze's prefix pair as well as its own - it reads the landing tables by
+# name - and bronze needs silver's, because `assert_distinct` compares the two.
+for layer, key in sorted(claimed.items()):
+    supplied = set(pipelines[key].get("configuration") or {})
+    asked = {k for k in load(layers=(layer,)).conf_keys if k.startswith("jira.")}
+    missing = sorted(asked - supplied)
+    assert not missing, (
+        f"pipeline {key} runs the {layer} modules, which read {missing}, but its "
+        f"`configuration:` block does not set them. It would fall back to the "
+        f"default and read or write the wrong table names. Supplied: {sorted(supplied)}"
+    )
+    print(f"  {key}: {len(asked)} jira.* settings read, all supplied")

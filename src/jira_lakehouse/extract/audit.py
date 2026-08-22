@@ -18,9 +18,9 @@ Three properties of the endpoint shape everything below.
 works with a plain Browse Projects token; this one does not. A `403` here is a
 permission regression, never "there were no deletes", so it is deliberately *not*
 in any `allow_status` - it raises and fails the run. That is also why the sweep
-runs last (see `run_order` in `cli.extract`): issues, children and worklogs have
-already landed and check-pointed by then, so a token that loses admin costs you
-the delete signal and an alert, not the run's data.
+runs last (see the order of calls in `cli.extract`): the issue family has already
+landed and check-pointed by then, so a token that loses admin costs you the delete
+signal and an alert, not the run's data.
 
 **It caps at 1000 records per query and has no cursor.** `offset`/`limit` exist,
 but a window holding more than 1000 records cannot be paged through, and the API
@@ -30,7 +30,7 @@ each half fits.
 
 **Its `total` is a lie.** `from`/`to` filter the `records` correctly, but `total`
 comes back as the record count for the *whole site*, ignoring the bounds entirely
-(see docs/jira-api-pitfalls.md §23). On any real site that is permanently above
+(see docs/jira-api-pitfalls.md §20). On any real site that is permanently above
 the ceiling, so a sweep that decided to bisect on `total` would bisect every
 window all the way to `MIN_WINDOW` - tens of thousands of requests to collect a
 handful of records - and then log a scary, wrong "records are unreachable" at
@@ -61,20 +61,21 @@ look up is the key the issue has now and a tombstoned issue is not offered.
 
 When the table is not there yet
 ------------------------------
-That table is created by the **pipeline**, and the pipeline is the `publish` task,
-which runs *after* this one. So there is a window where the extract task is asked
+That table is created by the **bronze pipeline**, which the job runs as the
+`publish_bronze` task, *after* this one. (`publish_silver` follows it and creates
+nothing this sweep reads.) So there is a window where the extract task is asked
 to read a table nothing has created yet: a first deployment, and every rename of
 `bronze_table_prefix`/`_suffix`, where the new name has never been published.
 
-Failing the run there is a trap. `publish` depends on `extract`, so a failed
-extract skips the very pipeline update that would have created the table, and
-every subsequent run fails in the same place - the job cannot heal itself, and no
-data moves at all until somebody runs the pipeline by hand.
+Failing the run there is a trap. `publish_bronze` depends on `extract`, so a
+failed extract skips the very pipeline update that would have created the table,
+and every subsequent run fails in the same place - the job cannot heal itself, and
+no data moves at all until somebody runs the pipeline by hand.
 
 So a **missing** table defers instead: the deletes in that window are left
 unresolved, the audit watermark is *not* advanced past it, and the sweep stops.
 Nothing is lost and nothing is guessed - the same window is swept again on the
-next run, by which point `publish` has created the table. The principle the old
+next run, by which point `publish_bronze` has created the table. The principle the old
 `BronzeIssuesUnreadable` protected is intact, because "could not look" is still
 never recorded as "nothing to delete"; it is recorded as "not yet".
 
@@ -131,8 +132,8 @@ ISSUE_DELETE_TYPE = "ISSUE_DELETE"
 #: _row_seq)` descending and keeping the first is what turns that into "the issue
 #: as it stands", so a key that was renamed by a project move resolves to the name
 #: it has now, and an issue whose newest row is a tombstone is not offered at all.
-#: Exactly `silver.sources.deletion_state`'s rule, spelled in SQL because the
-#: extract task runs without the pipeline's Spark session helpers.
+#: The same newest-wins rule `silver_issue_current` is merged with, spelled in SQL
+#: because the extract task runs without the pipeline's Spark session helpers.
 _BY_KEY_COLUMNS = (
     "_key AS issue_id",
     "try_variant_get(payload, '$.key', 'string') AS issue_key",
@@ -200,7 +201,7 @@ class AuditExtractor:
         self._issue_ids: dict[str, set[str]] | None = None
         #: Set once the issues table turns out not to exist yet. From then on no
         #: delete can be resolved, so the run stops advancing the audit watermark
-        #: and leaves the rest for a run that happens after `publish`.
+        #: and leaves the rest for a run that happens after `publish_bronze`.
         self._deferred = False
         self._cap_reported = False
         #: Issue ids already tombstoned this run. A single `ISSUE_DELETE` record
@@ -296,7 +297,7 @@ class AuditExtractor:
 
         Reads the window to the ceiling first and only then asks whether it was
         big enough to be hiding anything, because the count of records handed
-        over is the one honest number here - `total` is site-wide (§23) and
+        over is the one honest number here - `total` is site-wide (§20) and
         deciding on it bisects every window down to `MIN_WINDOW` forever.
 
         A window that came back short of the ceiling is complete by definition
@@ -489,8 +490,9 @@ class AuditExtractor:
             self._deferred = True
             log.error(
                 "audit: %s does not exist yet, so no ISSUE_DELETE in this run can be "
-                "resolved to an issue id (%s). That table is created by the *pipeline*, "
-                "which runs after this task, so it is expected on a first deployment "
+                "resolved to an issue id (%s). That table is created by the *bronze "
+                "pipeline*, which the job runs as the publish_bronze task after this "
+                "one, so it is expected on a first deployment "
                 "and after a bronze_table_prefix/_suffix rename - run the pipeline once "
                 "and the next run resolves them. If it persists, the two sides disagree "
                 "on the name: the pipeline publishes with jira.bronze_table_prefix/"

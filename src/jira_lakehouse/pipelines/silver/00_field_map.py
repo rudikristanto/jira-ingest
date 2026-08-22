@@ -13,9 +13,8 @@ unexpectedly NULL:
     One row per problem. Static problems come from the file itself - a duplicate
     name, an unparseable `extract`, a tracked column that is not a column. The
     interesting ones need Jira: **a field id that does not exist on this site**,
-    which is what a rule copied between environments looks like, and a mapped
-    field that no issue in the project has ever populated, which is what a rule
-    copied between *projects* looks like.
+    which is what a rule copied between environments looks like, a project the
+    site does not have, and a declared type Jira disagrees with.
 
 Neither table stops the pipeline. A configuration mistake produces a NULL column
 and a row here, because the failure being guarded against is a promotion to
@@ -30,7 +29,6 @@ from jira_lakehouse.silver import schema as S
 from jira_lakehouse.silver.fieldmap import (
     mapping_catalogue_rows,
     mapping_override_rows,
-    referenced_field_ids,
 )
 
 silver_name = silver_namer(spark)  # noqa: F821
@@ -39,10 +37,8 @@ silver_name = silver_namer(spark)  # noqa: F821
 CFG = S.silver_config(spark, globals().get("__file__"))  # noqa: F821
 
 # The only module in silver that reads nothing from bronze. Everything it needs
-# has already been standardised by another silver dataset: the issue spine, the
-# field values that say what is actually populated, and two dimension views.
-ISSUES = silver_name(S.ISSUE_CURRENT)
-ISSUE_FIELD_VALUES = silver_name(S.ISSUE_FIELD_VALUE)
+# has already been standardised by another silver dataset: the field catalogue
+# and the project dimension.
 ISSUE_FIELDS = silver_name("issue_fields")
 PROJECTS = silver_name("projects")
 
@@ -60,7 +56,7 @@ OVERRIDE_SCHEMA = (
 )
 
 #: Every problem row, whatever produced it, is shaped like this before the
-#: environment stamp goes on. Keeping the shape in one place is what lets the six
+#: environment stamp goes on. Keeping the shape in one place is what lets the
 #: checks below be `unionByName`d without a column drifting out of order.
 PROBLEM_COLUMNS = [
     "severity",
@@ -85,6 +81,21 @@ def lit(value: str) -> str:
 ENV = lit(CFG.environment)
 MAP_PATH = lit(CFG.field_map.path)
 VERSION = CFG.field_map.version
+
+#: An `extract` that reads the field's own value, whole - which is the only case
+#: where the canonical type describes the *field* rather than one part of it. A
+#: `bigint` plucked out of an option object with `$.id` says nothing about the
+#: field being a Jira `number`, and comparing them anyway produces a standing
+#: warning on a configuration that is correct - which is how a real one gets
+#: missed. `$` and `$[*]` are the identity spellings `fieldmap._normalised_extract`
+#: also treats as "the whole value".
+READS_WHOLE_FIELD = "(extract IS NULL OR extract IN ('$', '$[*]'))"
+
+#: An `extract` whose wildcard is at the *top* level, so the field itself still has
+#: to be an array for the path to select anything: `$[*]`, `$[*].id`. A wildcard
+#: further in - `$.a.b[*].c` - crosses an array nested inside an object and says
+#: nothing about the field's own shape, so the array check does not apply there.
+READS_FIELD_AS_ARRAY = f"({READS_WHOLE_FIELD} OR extract LIKE '$[*]%')"
 
 #: The tail of the unknown-field message. A literal rather than an inline
 #: fragment because it names the two things to compare, and both come from Python.
@@ -214,18 +225,6 @@ def field_mapping():
 def field_mapping_error():
     static = spark.createDataFrame(CFG.problem_rows(), S.PROBLEM_SCHEMA)  # noqa: F821
     mapping = spark.read.table(FIELD_MAPPING)  # noqa: F821
-    issues = spark.read.table(ISSUES).selectExpr("issue_id", "project_key")  # noqa: F821
-
-    # (project, field) pairs that actually carry data. Used twice: to spot a
-    # mapped field nobody populates, and to spot a populated field nobody mapped.
-    populated = (
-        spark.read.table(ISSUE_FIELD_VALUES)  # noqa: F821
-        .selectExpr("issue_id", "field_id")
-        .join(issues, ["issue_id"], "inner")
-        .selectExpr("project_key", "field_id")
-        .distinct()
-    )
-    projects_with_issues = issues.selectExpr("project_key").distinct()
 
     # -- the id does not exist on this site --------------------------------
     # The headline check. A rule promoted from UAT keeps the UAT number, the
@@ -264,8 +263,11 @@ def field_mapping_error():
     )
 
     # -- the declared type disagrees with Jira -----------------------------
-    # Only the unambiguous disagreements. `string` is never flagged: it is the
-    # right answer for an option, a user, a version and a dozen other shapes.
+    # Only the unambiguous disagreements, and only where the two are comparable
+    # at all: `extract` decides which *part* of the field the column reads, so a
+    # rule that selects a sub-path is describing that part and not the field. See
+    # READS_WHOLE_FIELD. `string` is never flagged either way - it is the right
+    # answer for an option, a user, a version and a dozen other shapes.
     type_mismatch = (
         mapping.selectExpr(
             "canonical_name",
@@ -274,12 +276,15 @@ def field_mapping_error():
             "canonical_type",
             "jira_field_type",
             "CASE WHEN jira_field_type IS NULL THEN NULL "
+            f"     WHEN canonical_type LIKE 'array<%' AND NOT {READS_FIELD_AS_ARRAY} "
+            "          THEN NULL "
+            "     WHEN canonical_type LIKE 'array<%' "
+            "          AND jira_field_type <> 'array' THEN 'array' "
+            f"     WHEN NOT {READS_WHOLE_FIELD} THEN NULL "
             "     WHEN canonical_type IN ('double','bigint','int') "
             "          AND jira_field_type <> 'number' THEN 'number' "
             "     WHEN canonical_type IN ('date','timestamp') "
             "          AND jira_field_type NOT IN ('date','datetime') THEN 'date or datetime' "
-            "     WHEN canonical_type LIKE 'array<%' "
-            "          AND jira_field_type <> 'array' THEN 'array' "
             "     ELSE NULL END AS expected_jira_type",
         )
         .where("expected_jira_type IS NOT NULL")
@@ -295,70 +300,10 @@ def field_mapping_error():
         )
     )
 
-    # -- mapped, but nothing has ever populated it -------------------------
-    # Distinct from unknown_field_id: the id exists, it is just not the one this
-    # project uses. Two projects, one rule, and the rule was written against the
-    # other one.
-    never_populated = (
-        mapping.where("resolution IN ('project', 'site') AND field_id IS NOT NULL")
-        .join(projects_with_issues, ["project_key"], "leftsemi")
-        .join(populated, ["project_key", "field_id"], "left_anti")
-        .selectExpr(
-            "'warning' AS severity",
-            "'field_never_populated' AS check_name",
-            "canonical_name",
-            "project_key",
-            "field_id",
-            "concat(canonical_name, ' maps to ', field_id, ' in project ', project_key, "
-            "', but no issue in that project has ever had a value for it. Either the "
-            "field is genuinely unused there, or the rule names the wrong id.') AS message",
-        )
-    )
-
-    # -- populated everywhere, mapped nowhere ------------------------------
-    # The mapping exists to cover the custom fields every project uses. This is
-    # the list of candidates it has not covered yet: reachable today through the
-    # issue table's `payload`, worth promoting to a typed column.
-    referenced = spark.createDataFrame(  # noqa: F821
-        [(field_id,) for field_id in referenced_field_ids(CFG.resolution)],
-        "field_id string",
-    )
-    custom_fields = (
-        spark.read.table(ISSUE_FIELDS)  # noqa: F821
-        .where("is_custom = true")
-        .selectExpr("field_id", "field_name")
-    )
-    per_field = (
-        populated.groupBy("field_id")
-        .count()
-        .withColumnRenamed("count", "projects_with_values")
-    )
-    total = projects_with_issues.selectExpr("count(*) AS project_count")
-
-    unmapped_common = (
-        per_field.crossJoin(total)
-        .where("project_count > 0 AND projects_with_values = project_count")
-        .join(referenced, ["field_id"], "left_anti")
-        .join(custom_fields, ["field_id"], "inner")
-        .selectExpr(
-            "'info' AS severity",
-            "'unmapped_common_field' AS check_name",
-            "CAST(NULL AS STRING) AS canonical_name",
-            "CAST(NULL AS STRING) AS project_key",
-            "field_id",
-            "concat(field_id, ' (', coalesce(field_name, 'unnamed'), ') has values in all ',"
-            " project_count, ' projects that hold issues, but no canonical name claims it. "
-            "It is reachable today as payload:fields.', field_id, ', and would become a "
-            "typed column with a stable name if you added it to the mapping.') AS message",
-        )
-    )
-
     problems = (
         static.selectExpr(*PROBLEM_COLUMNS)
         .unionByName(unknown_field)
         .unionByName(unknown_project)
         .unionByName(type_mismatch)
-        .unionByName(never_populated)
-        .unionByName(unmapped_common)
     )
     return _stamped(problems)

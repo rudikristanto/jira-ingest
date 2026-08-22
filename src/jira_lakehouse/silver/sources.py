@@ -1,25 +1,19 @@
-"""How silver reads bronze: the five recipes, written down once.
+"""How silver reads bronze: the three recipes, written down once.
 
 Bronze is append-only. Every table in it holds every payload the extractor ever
 landed for that entity, so nothing in bronze answers "what is true now" - each
 silver dataset has to say what it means by current, and the ways of saying it are
-few and shared. Left in the pipeline modules they were copied five times, and the
-copies drifted: `silver_issue_scd2` and `silver_issue_scd2_changelog` carried the
-same twelve lines of deletion logic with a comment on one of them explaining that
-it had to stay byte for byte identical to the other. That comment is this module.
-
-`silver_issue_scd2` has since become an AUTO CDC target and gets its deletes from
-`apply_as_deletes` instead, so `deletion_state` has one caller left. It stays here
-rather than moving into `15_issue_scd2_changelog.py`: the rule it spells is still
-shared - the streaming tables just express it in the flow rather than in SQL - and
-a copy that drifted from `apply_as_deletes` is the failure this module exists to
-prevent.
+few and shared. Left in the pipeline modules they were copied, and the copies
+drifted.
 
     newest_row_per_key      one row per `_key`, newest wins
-    newest_payload          the newest payload per issue, tombstones ignored
-    deletion_state          is the newest thing we hold for this issue a tombstone
-    latest_child_snapshot   an issue's current children, cascaded
+    latest_child_snapshot   an issue's children as of its newest payload
     newest_run              the rows from the most recent extractor run
+
+The issue tables are not on that list, and deliberately: `silver_issue_current`
+and `silver_issue_scd2` are AUTO CDC targets, so "newest wins" and "the newest
+thing we hold is a tombstone" are expressed in the flow - `sequence_by` and
+`apply_as_deletes` - rather than in SQL here.
 
 Ordering is always `(_seq, _row_seq)` descending. `_seq` is constant for an
 extractor run and `_row_seq` increments within it, so the pair is landing order,
@@ -30,27 +24,17 @@ to decide which of two payloads we saw last.
 Importable without a `spark`, like `jira_lakehouse.naming` - `spark` is a
 parameter rather than a global, and nothing here imports `pyspark`. Every recipe
 is expressed in `selectExpr` strings for that reason, which is also why the
-newest-row rules are written as a window plus a filter rather than as a
-`groupBy`: Spark cannot take a window function in a `WHERE`, so the rank has to
-land in a column first and be dropped again afterwards.
+newest-row rule is written as a window plus a filter rather than as a `groupBy`:
+Spark cannot take a window function in a `WHERE`, so the rank has to land in a
+column first and be dropped again afterwards.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-#: Carried onto every silver row so it can be traced back to the extractor run
-#: that produced it. Duplicated from `schema.AUDIT_COLUMNS` deliberately not at
-#: all - it is imported from there, so there is one list.
-from .schema import AUDIT_COLUMNS
-
-#: Landing order, newest first. The `ORDER BY` half of every rule below.
+#: Landing order, newest first. The `ORDER BY` half of the rules below.
 BY_ARRIVAL_DESC = "_seq DESC, _row_seq DESC"
-
-#: A tombstone is the extractor saying "this is gone"; every other row is a
-#: payload. `_op` is NULL on the vast majority of rows, so the test is written to
-#: survive that rather than relying on `<> 'D'` being NULL-safe (it is not).
-IS_PAYLOAD = "_op IS NULL OR _op <> 'D'"
 
 
 def newest_row_per_key(spark: Any, table: str) -> Any:
@@ -71,95 +55,58 @@ def newest_row_per_key(spark: Any, table: str) -> Any:
     )
 
 
-def newest_payload(spark: Any, table: str, audit: tuple[str, ...] = AUDIT_COLUMNS) -> Any:
-    """`(issue_id, payload, audit...)` - the newest **payload** per issue.
-
-    Tombstones are filtered out *before* the newest row is picked, not after, and
-    the difference is the whole point: a deleted issue still gets a row here,
-    carrying the last state we saw it in. That is what lets the two history
-    tables date a delete rather than losing the issue's past along with its
-    present. Use `deletion_state` alongside it to find out whether the issue is
-    still alive.
-    """
-    return (
-        spark.read.table(table)
-        .where(IS_PAYLOAD)
-        .selectExpr(
-            "_key AS issue_id",
-            "payload",
-            *audit,
-            f"row_number() OVER (PARTITION BY _key ORDER BY {BY_ARRIVAL_DESC}) AS _rn",
-        )
-        .where("_rn = 1")
-        .selectExpr("issue_id", "payload", *audit)
-    )
-
-
-def deletion_state(spark: Any, table: str) -> Any:
-    """`(issue_id, issue_is_deleted, deleted_at)` for every issue we have landed.
-
-    Deleted iff the *newest* thing we hold is a tombstone. Stated that way round
-    on purpose: a payload landing after a tombstone makes the issue alive again,
-    which is how a tombstone written in error - or an issue somebody pulled back
-    out of the project trash - heals itself with no intervention.
-
-    This is the batch spelling of the rule `apply_as_deletes` applies on the two
-    streaming issue tables, so `silver_issue_scd2_changelog` - which computes its
-    history itself and is the one caller left - cannot disagree with them about
-    who is deleted.
-    """
-    return (
-        spark.read.table(table)
-        .selectExpr(
-            "_key AS issue_id",
-            "_op",
-            "_extracted_at AS last_seen_at",
-            f"row_number() OVER (PARTITION BY _key ORDER BY {BY_ARRIVAL_DESC}) AS _rn",
-        )
-        .where("_rn = 1")
-        .selectExpr(
-            "issue_id",
-            "_op = 'D' AS issue_is_deleted",
-            "CASE WHEN _op = 'D' THEN last_seen_at END AS deleted_at",
-        )
-    )
-
-
-def latest_child_snapshot(spark: Any, table: str, issues_table: str | None) -> Any:
+def latest_child_snapshot(spark: Any, table: str, issues_table: str) -> Any:
     """An issue's children as of the last time we looked at that issue.
 
     Every time the extractor touches an issue it re-lands that issue's **entire**
     child collection, stamped with the run's `_seq`. So "the current state of
-    issue X's comments" is simply "the rows from the highest `_seq` we hold for
-    issue X" - a comment somebody deleted in Jira is absent from that snapshot and
-    therefore absent from the result, with no delete feed and no extra API calls.
+    issue X's links" is "the rows carrying the `_seq` of the last payload we
+    landed for issue X" - a link somebody removed in Jira is absent from that
+    snapshot and therefore absent from the result, with no delete feed and no
+    extra API calls.
 
-    Note the rank is on `_seq` alone. A child collection lands as many rows inside
-    one run, so `_row_seq` differs across the rows we want to *keep* - ranking on
-    the pair would return one comment per issue instead of all of them.
+    The anchor is the **issue's** sequence, read off `issues_table`, and not the
+    child table's own `max(_seq)` per parent. That distinction is the whole
+    correctness of the rule, because the two only agree while the collection is
+    non-empty:
 
-    `issues_table` is cascade delete, and it is spelled out at every call site
-    rather than defaulted because both answers are correct somewhere:
+        run 100   issue 10042 lands, two watchers land at _seq=100
+        run 200   both watchers removed in Jira, issue 10042 re-lands at
+                  _seq=200 - and `_emit_watchers` writes *nothing*, because
+                  there is nothing to write and there are no tombstones here
 
-    * **Name a table** and the `leftsemi` drops children whose issue has been
-      tombstoned. That is what a dataset published at child grain wants - when an
-      issue disappears its comments, watchers and field values go with it.
-    * **Pass `None`** when the caller then joins the issue spine itself, which
-      restricts to live issues anyway, so cascading here would be the same
-      semi-join done twice. `silver_issue_scd2_changelog` passes `None` for a
-      second reason and the interesting one: it is *about* deleted issues, and a
-      cascade would leave every one of them with no history to replay.
+    Ranking inside the child table sees a per-parent maximum still sitting at
+    100 and republishes both ex-watchers forever; nothing newer ever arrives to
+    displace them. Ranking against the issue's own 200 drops them, which is what
+    "as of the last time we looked" has to mean. Same for links, whose last
+    entry being deleted lands nothing at all.
+
+    Note the match is on `_seq` alone, and never on `(_seq, _row_seq)`. A child
+    collection lands as many rows inside one run, so `_row_seq` differs across
+    the rows we want to *keep* - matching on the pair would return one link per
+    issue instead of all of them.
+
+    The join to `issues_table` is also the cascade delete: a tombstoned issue is
+    not in the spine, so its children leave with it. That is why the table is a
+    required argument rather than an option - both jobs need it, and a caller
+    that skipped it would silently get stale children rather than an error.
+
+    One consequence worth stating: a run where the *issue* landed but its child
+    fetch failed - `/watchers` answering 403 or 404, which `_emit_watchers`
+    swallows - publishes an empty collection rather than the previous one. That
+    is the honest reading of the snapshot, and it matches what the tables say
+    about themselves; the alternative is to keep serving a list we no longer
+    have any evidence for.
     """
-    children = (
-        spark.read.table(table)
-        .selectExpr("*", "max(_seq) OVER (PARTITION BY _parent_key) AS _latest_seq")
-        .where("_seq = _latest_seq")
-        .drop("_latest_seq")
+    parents = spark.read.table(issues_table).selectExpr(
+        "issue_id AS _parent_key", "_seq AS _parent_seq"
     )
-    if issues_table is None:
-        return children
-    live = spark.read.table(issues_table).selectExpr("issue_id AS _parent_key")
-    return children.join(live, ["_parent_key"], "leftsemi")
+    return (
+        spark.read.table(table)
+        .join(parents, ["_parent_key"], "inner")
+        .where("_seq = _parent_seq")
+        .drop("_parent_seq")
+    )
 
 
 def newest_run(spark: Any, table: str) -> Any:
@@ -180,10 +127,7 @@ def newest_run(spark: Any, table: str) -> Any:
 
 __all__ = [
     "BY_ARRIVAL_DESC",
-    "IS_PAYLOAD",
-    "deletion_state",
     "latest_child_snapshot",
-    "newest_payload",
     "newest_row_per_key",
     "newest_run",
 ]

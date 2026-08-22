@@ -34,7 +34,7 @@ class Settings:
 
     # --- Unity Catalog ---
     catalog: str
-    schema: str  # always "bronze"
+    schema: str  # the one schema every layer lands in; `bronze` by default
     volume: str  # landing volume name
 
     # --- Behaviour ---
@@ -42,8 +42,6 @@ class Settings:
     lookback_minutes: int = 90  # eventual-consistency safety overlap
     backfill_chunk_days: int = 30  # size of one checkpointed extraction window
     max_page_size: int = 100  # issues per /search/jql page
-    changelog_batch: int = 500  # issue ids per /changelog/bulkfetch call
-    worklog_batch: int = 1000  # worklog ids per /worklog/list call
     requests_per_second: float = 8.0  # client-side throttle (well under burst caps)
     max_retries: int = 6
     max_deletes_per_run: int = 5000  # safety cap on tombstones emitted per run
@@ -103,7 +101,7 @@ class Settings:
 
 
 def build_settings(argv: list[str] | None = None) -> Settings:
-    p = argparse.ArgumentParser(prog="jira-bronze")
+    p = argparse.ArgumentParser(prog="jira-lakehouse")
     p.add_argument("--site-url", required=True)
     p.add_argument("--secret-scope", required=True)
     p.add_argument("--secret-key-email", default="jira-email")

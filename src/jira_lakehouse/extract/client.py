@@ -85,7 +85,7 @@ class JiraClient:
                 "Authorization": f"Basic {token}",
                 "Accept": "application/json",
                 "Content-Type": "application/json",
-                "User-Agent": "databricks-jira-bronze/1.0",
+                "User-Agent": "databricks-jira-lakehouse/1.0",
             }
         )
         adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=0)
@@ -261,8 +261,7 @@ class JiraClient:
         page_size: int = 100,
         max_pages: int = 100_000,
     ) -> Iterator[dict[str, Any]]:
-        """Cursor pagination via nextPageToken (POST /search/jql,
-        POST /changelog/bulkfetch).
+        """Cursor pagination via nextPageToken (POST /search/jql).
 
         Guards against the known failure mode where a site keeps handing back a
         token that never advances: if a page returns nothing new we stop.
