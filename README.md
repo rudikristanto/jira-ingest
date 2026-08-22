@@ -124,7 +124,7 @@ setup.sql                            one-time schema + volume + grants
 pyproject.toml                       wheel definition, console scripts
 
 conf/                                ← the per-environment custom field mapping
-  dev.yml  uat.yml  prd.yml          canonical names → customfield_NNNNN, per project
+  dev.yml  uat.yml  prd.yml          canonical names → customfield_NNNNN, per project and window
 
 resources/
   jira_lakehouse.job.yml             the hourly ingest job: extract -> bronze -> silver
@@ -326,7 +326,7 @@ happened"; aggregation and the definitions it needs are gold's job.
 | `silver_issue_link` | one directed link | `relationship` reads as a sentence, with the issue as subject |
 | `silver_issue_watcher` | one (issue, watcher) | only fetched when `watchCount > 0` |
 | `silver_audit_records` | newest row per record id | the whole Jira audit log, every category. `is_issue_delete` is what tombstoned an issue. *Extra vs. the managed connector* |
-| `silver_field_mapping`, `silver_field_mapping_error` | | what the mapping resolved to, and what is wrong with it |
+| `silver_field_mapping`, `silver_field_mapping_error` | one row per (canonical field, project, window) | what the mapping resolved to, and what is wrong with it. A field whose Jira id migrated has a row per side of the cutover, so `WHERE is_current_rule` for a single answer |
 | `silver_projects`, `silver_boards`, `silver_sprints`, `silver_project_board`, `silver_project_components`, `silver_version`, `silver_project_categories`, `silver_project_roles`, `silver_project_role_actor`, `silver_project_permissions`, `silver_permission_schemes`, `silver_security_schemes`, `silver_security_level`, `silver_issue_fields`, `silver_issue_types`, `silver_status`, `silver_status_category`, `silver_priority`, `silver_resolutions`, `silver_users`, `silver_user_group`, `silver_application_roles` | full refresh, latest run wins | 22 dimensions from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
 
 Plus one internal table, `silver_issue_scd2_states` — the AUTO CDC target behind
@@ -373,8 +373,16 @@ row per issue is what the child tables join for cascade deletes.
 > refresh** of `silver_issue_current` and of `silver_issue_scd2_states`. A new
 > canonical column otherwise arrives NULL on every row already merged — and on the
 > SCD2 side the mapping feeds the state digest, so a stale one leaves the row set
-> wrong rather than one column NULL. The rest of silver is materialized views and
-> picks the change up on the next update for free.
+> wrong rather than one column NULL. It is not only *new* columns: bounding a rule
+> with `effective_from`/`effective_until` changes the **value** of a column that is
+> already there. The rest of silver is materialized views and picks the change up
+> on the next update for free.
+>
+> The refresh replays the same bronze payloads rather than calling Jira, so an
+> issue nobody has edited since a field migration keeps resolving through the rule
+> that was in force when its last payload was read. That is correct — it is the
+> field that payload actually carries — and only a re-*extract* gives it a newer
+> one. [docs/silver.md §2.6](docs/silver.md) is the whole procedure.
 
 ---
 
@@ -629,12 +637,15 @@ trap: [docs/pipeline.md §7](docs/pipeline.md).
 SELECT severity, check_name, canonical_name, project_key, field_id, message
 FROM   main.bronze.silver_field_mapping_error WHERE severity = 'error';
 ```
-Empty is the healthy state. `unknown_field_id` means the mapping names a field
-this Jira site does not have — almost always an id carried over from another
-environment when a conf file was copied. NULL in *one* project is usually rule 2
+Empty is the healthy state. `unknown_field_id` means a rule **in force now** names
+a field this Jira site does not have — almost always an id carried over from
+another environment when a conf file was copied. An *expired* rule naming a field
+the site no longer has is not that: it is `retired_field_id` at `info`, and it is
+what a completed migration looks like. NULL in *one* project is usually rule 2
 doing its job; `silver_field_mapping` says so, with `resolution = 'shadowed'` and
-the name of the canonical field that claimed the id. Full triage in
-[docs/silver.md §10](docs/silver.md).
+the name of the canonical field that claimed the id. After a change that moves a
+rule's window, widen the query to `severity IN ('error', 'warning')`. Full triage
+in [docs/silver.md §9](docs/silver.md).
 
 **Adding a custom field to silver**
 One entry in **all three** `conf/*.yml`, each with that environment's own field
@@ -799,7 +810,10 @@ second without a workspace.
   search index is eventually consistent. Hourly is the honest target.
 - **`silver_issue_scd2` is *observed* state history**, at extraction granularity.
   Two changes to a tracked column between hourly runs produce one version, not
-  two. The extraction schedule is the only knob that moves that.
+  two. The extraction schedule is the main knob that moves that; the other is a
+  window boundary in `conf/<env>.yml`, which opens a version only where the old
+  and the new field id genuinely held different values — a migration that copied
+  the values across opens none ([docs/silver.md §2.6](docs/silver.md)).
 - **Delete detection inherits the audit log's limits.** Three of them, all in
   [§7](#7-how-deletes-work): records expire after the site's retention setting, a
   deleted *project* is one audit record rather than one per issue, and an issue

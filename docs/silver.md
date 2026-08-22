@@ -119,11 +119,24 @@ canonical_fields:
     sources:
       - projects: ["*"]
         field_id: customfield_11016
-      - projects: ["IOS", "AND"]        # migrated, never backfilled
+      - projects: ["IOS", "AND"]                    # mobile read a different field
         field_id: customfield_11230
+        effective_until: "2026-08-20T00:00:00Z"     # ...until the admin consolidated
 ```
 
-### 2.1 The three precedence rules
+A `sources:` entry takes five keys and only these five — anything else is
+ignored, with a `warning` row naming it and suggesting the key you probably
+meant, because a misspelled `effective_until` looks exactly like a correct file:
+
+| Key | |
+|---|---|
+| `projects` | `["*"]`, or the project keys the rule applies to |
+| `field_id` | the Jira custom field it reads |
+| `extract` | which part of that field's value — §2.2 |
+| `effective_from` | when the rule starts applying, inclusive |
+| `effective_until` | when it stops, exclusive |
+
+### 2.1 The four precedence rules
 
 They exist because a Jira site with more than a handful of projects never has one
 clean answer, and each rule earns its place with a case that actually happens.
@@ -149,18 +162,34 @@ it.** `sprint_ids` (`extract: "$[*].id"`) and `sprint_names`
 (`extract: "$[*].name"`) both read the sprint field, and both are right. Shadowing
 only applies to two fields wanting the *same sub-path*, which is real ambiguity.
 
+**4. All three of the above are read "at that instant".** `effective_from` and
+`effective_until` bound a rule to a half-open window `[from, until)` over the
+payload's `_extracted_at`. Two rules on one scope clash only if they are ever in
+force together, so disjoint windows are a migration rather than a mistake; and a
+named claim shadows a `*` rule only while both apply. §2.6 is the case it exists
+for.
+
 Resolution happens in Python at graph-build time, so a canonical column is one
-`CASE` over `project_key` rather than a join:
+`CASE` over `project_key` — and, where a rule is bounded, over `_extracted_at` —
+rather than a join:
 
 ```sql
-CASE WHEN project_key IN ('AND', 'IOS') THEN try_variant_get(payload, '$.fields.customfield_11230', 'double')
+CASE WHEN project_key IN ('AND', 'IOS')
+      AND _extracted_at < try_to_timestamp('2026-08-20T00:00:00.000+0000', "yyyy-MM-dd'T'HH:mm:ss.SSSZ")
+                                        THEN try_variant_get(payload, '$.fields.customfield_11230', 'double')
      WHEN project_key IN ('OPS')        THEN CAST(NULL AS DOUBLE)
      ELSE try_variant_get(payload, '$.fields.customfield_11016', 'double') END AS story_points
 ```
 
 That keeps standardisation a projection — no shuffle, no dependency on the
 project dimension, and the identical expression works over the current snapshot
-and over historical payloads in the SCD2 build.
+and over historical payloads in the SCD2 build. The bound is a literal folded at
+graph-build time, never `current_timestamp()`: a column definition that moved
+with the wall clock would read as an edited graph on every pipeline update, and
+the same payload would resolve differently on two runs of one full refresh. The
+offset travels inside the literal, so the cutover is one instant whatever
+`spark.sql.session.timeZone` is set to — the same argument §2.2 makes about
+Jira's own timestamps.
 
 ### 2.2 The `extract` grammar
 
@@ -298,6 +327,112 @@ and the useful artefact then is *a list of what broke* — not a pipeline that
 refused to start and explained nothing while the rest of the layer, which was
 fine, also stopped.
 
+### 2.6 Surviving a Jira field migration
+
+The case rule 4 exists for, and the one that costs history if it is got wrong.
+
+A Jira admin consolidates story points onto `customfield_11016` for every
+project, including the mobile ones that had drifted onto `customfield_11230`. The
+honest mapping now says so — one `*` rule, no exception. So delete the mobile
+rule?
+
+**No.** Bronze holds every payload the extractor ever wrote, silver is rebuilt
+from those payloads, and in the ones landed before the migration the mobile
+points are in `customfield_11230` while `customfield_11016` is empty. Delete the
+rule and the next full refresh reads the new id out of payloads that never
+carried it: `story_points` is NULL across the entire pre-migration history. And
+because the canonical columns feed `state_hash`, `silver_issue_scd2` loses the
+**versions** as well as the values — the row set changes, not one column.
+
+Bound the old rule instead:
+
+```yaml
+  - name: story_points
+    type: double
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11016
+      - projects: ["IOS", "AND"]
+        field_id: customfield_11230
+        effective_until: "2026-08-20T00:00:00Z"
+```
+
+Every payload now resolves through the rule that was in force when it was read.
+The file describes today's Jira *and* every yesterday bronze still holds.
+
+The same two keys express a site-wide migration with no per-project exception —
+two `*` rules meeting at the cutover, which before rule 4 was a
+`duplicate_site_source` warning with the second rule silently ignored:
+
+```yaml
+    sources:
+      - projects: ["*"]
+        field_id: customfield_10554
+        effective_until: "2026-08-20T00:00:00Z"
+      - projects: ["*"]
+        field_id: customfield_10999
+        effective_from: "2026-08-20T00:00:00Z"
+```
+
+**Which clock.** The window is tested against `_extracted_at` — when the
+extractor *observed* the payload — not `updated_at`. A payload is a snapshot of
+the site's field layout at read time, so an issue last edited in January and
+extracted after the cutover carries its points wherever the field lives now;
+keying on business time would route it to the retired field and return NULL.
+`_extracted_at` is also replay-safe: the extractor writes it into the landed
+JSONL line and bronze re-parses it verbatim, so a full refresh off the Volume
+puts every payload back in the window it was in the first time.
+
+**Choosing the instant.** Pick a moment in the gap between two extractor runs, so
+no run straddles it:
+
+```sql
+SELECT max(_extracted_at) FROM main.bronze.bronze_issues
+WHERE  payload:fields.customfield_11230 IS NOT NULL;
+```
+
+**What it does to `silver_issue_scd2`.** Usually nothing. The digest moves only
+if the two field ids hold *different values* for that issue — so a migration that
+copies the values across resolves identically on both sides and opens no version
+at all. One that does not is a real change in what we observed, and a version is
+the honest answer; note that its interval can be zero-length, because the payload
+that crosses the boundary is a re-*observation* and its `updated` did not move.
+
+**What it does to `silver_issue_current`.** It stays mixed, and that is correct.
+Each merged row is standardised from *its own* payload's `_extracted_at`, and
+incremental extraction never re-lands an issue nobody edited — so a dormant
+mobile issue keeps reading `customfield_11230`, which is the field its payload
+actually carries. No silver full refresh changes that, since it replays the same
+payloads; only a full re-*extract* gives those issues a post-migration payload.
+
+**Three things the checks will tell you.** Widen the triage query to
+`severity IN ('error', 'warning')` after a window edit:
+
+| | |
+|---|---|
+| `unknown_source_key` | warning — a misspelled key, ignored. `effective_untill` leaves the rule unbounded, which looks exactly like a correct file; the row names the key you meant |
+| `duplicate_site_source`, `duplicate_project_scope` | warning — two rules on one scope **in force at once**. Disjoint windows do not trip these |
+| `uncovered_window` | warning — two rules that were meant to hand over and do not, leaving a band where the column is NULL. The bounds are half-open, so `effective_until: X` and `effective_from: X` meet exactly |
+
+**What a window cannot express.** A canonical field declares one `type` for all
+of its windows. A migration that also changes the field's *shape* — a select
+option read as `string` replaced by a Jira number — is not two windows of one
+name, because the type would be wrong on one side whichever way it is declared.
+Declare a second canonical field and coalesce the two in gold.
+
+**Retiring a rule for good.** A bounded rule is load-bearing for exactly as long
+as a replay can still reach a payload observed inside its window — and that day
+does not arrive on its own. A silver full refresh replays `bronze_issues`, and
+nothing prunes that table, so the rule stays load-bearing for as long as the
+table does. It is dead weight only once bronze itself has been rebuilt off a
+Volume no longer holding a file from inside the window; [scaling.md](scaling.md)
+is where that trade is set out.
+
+If the Jira admin deletes the field itself in the meantime, the expired rule
+produces a `retired_field_id` **info** row rather than an `unknown_field_id`
+error: a bounded rule pointing at a field this site no longer has is what a
+completed migration looks like, not a mistake.
+
 ---
 
 ## 3. The two observability tables
@@ -306,15 +441,29 @@ Read these first when a silver column is unexpectedly NULL.
 
 ### `silver_field_mapping`
 
-One row per (canonical field, project). What the file resolved to *here*:
+One row per (canonical field, project, **window**). What the file resolved to
+*here*, and when:
 
 | Column | |
 |---|---|
-| `field_id`, `extract` | the Jira field in force for this project |
+| `field_id`, `extract` | the Jira field in force for this project, over this window |
+| `effective_from`, `effective_until` | the window, over the payload's `_extracted_at`; NULL where the rule has always applied |
+| `is_current_rule` | whether this is the window in force right now |
 | `resolution` | `project` (named rule), `site` (`*` rule), `shadowed`, `unmapped` |
 | `shadowed_by` | which canonical field took the id, when shadowed |
 | `jira_field_name`, `jira_field_type`, `field_exists_in_jira` | joined from `issue_fields` |
 | `sql_expression` | the SQL the standardisation is actually running |
+
+The window is the grain to notice. A field that migrated (§2.6) has **two rows**
+per project — one either side of the cutover — so a query that expects one answer
+needs `WHERE is_current_rule` to get today's:
+
+```sql
+SELECT canonical_name, project_key, field_id, effective_from, effective_until
+FROM   main.bronze.silver_field_mapping
+WHERE  canonical_name = 'story_points' AND project_key = 'IOS'
+ORDER  BY effective_from NULLS FIRST;
+```
 
 ### `silver_field_mapping_error`
 
@@ -322,15 +471,21 @@ Empty is the healthy state. Three severities:
 
 | `check_name` | Severity | What it means |
 |---|---|---|
-| `unknown_field_id` | error | **the headline check** — the id does not exist on this site, which is what a rule copied from another environment looks like |
+| `unknown_field_id` | error | **the headline check** — the id does not exist on this site, which is what a rule copied from another environment looks like. Only for a rule *in force now*: an expired one gets `retired_field_id` instead |
 | `unknown_project` | error | a rule is scoped to a project Jira does not have, or the token cannot see |
 | `environment_mismatch` | error | the file says `prd`, the deployment says `uat` |
 | `unsupported_type`, `unsupported_extract`, `duplicate_canonical_name`, … | error | static problems in the file |
 | `unknown_tracked_column`, `untrackable_column` | error | `issue_scd2.tracked_columns` names a column that table does not have, or cannot version on; it is dropped and opens no version (§2.3) |
 | `empty_tracked_columns` | error | nothing in the block resolved, so the table tracks every column instead (§2.3) |
-| `type_mismatch` | warning | declared `double`, Jira says `option` — the cast returns NULL rather than failing |
-| `ambiguous_claim` | warning | two canonical names read the same sub-path of the same field |
-| `shadowed_by_project_rule` | info | rule 2 fired — records *why* a column is NULL in one project |
+| `type_mismatch` | warning | declared `double`, Jira says `option` — the cast returns NULL rather than failing. Current rules only: Jira reports a field's type *now*, which says nothing about how an expired rule's payloads should have been read |
+| `ambiguous_claim` | warning | two canonical names read the same sub-path of the same field, in windows that overlap |
+| `unknown_source_key` | warning | a `sources:` entry has a key that is not read — the misspelled-`effective_until` check (§2.6) |
+| `duplicate_site_source`, `duplicate_project_scope` | warning | two rules on one scope in force at the same time; the second is ignored. Disjoint windows do not trip these (§2.6) |
+| `uncovered_window` | warning | two rules with a band between them that neither covers, so the column is NULL for exactly that band (§2.6) |
+| `invalid_effective_bound` | error | `effective_from`/`effective_until` is not ISO-8601; the bound is dropped and the rule stays in force on that side |
+| `empty_effective_window` | error | `effective_from` is at or after `effective_until`, so the rule is never in force and reads nothing |
+| `shadowed_by_project_rule` | info | rule 2 fired — records *why* a column is NULL in one project, and over which window |
+| `retired_field_id` | info | an *expired* rule names a field this site no longer has — what a completed migration looks like, not a mistake (§2.6) |
 | `retired_setting` | info / warning | the file carries a setting that is no longer read: top-level `scd2.tracked_columns` (info, §2.3), or `issue_scd2_changelog`, whose table was removed (warning) |
 | `self_moving_tracked_column` | info | `issue_scd2.tracked_columns` names a column that moves without the issue changing, so it will version often (§2.3) |
 | `reserved_canonical_name` | error | a canonical field is named after a column the issue tables already publish; it is dropped, because publishing it would emit the name twice and fail the update |
@@ -364,7 +519,13 @@ tombstone into a real row removal. Incremental, which matters because this is th
 largest table and the one everything else joins.
 
 The price: **a change to `conf/<env>.yml` needs a full refresh of this table.** A
-new canonical column arrives NULL on every row the flow already merged.
+new canonical column arrives NULL on every row the flow already merged — and so
+does an edit that adds no column at all, since changing a rule's `field_id` or
+its window changes the *value* of a column on rows already merged. Note what a
+refresh cannot do: it replays the same bronze payloads, so after a field
+migration a dormant issue keeps resolving through the rule that was in force when
+its last payload was read. That is the right answer for it; §2.6 says why, and
+what to do if you want otherwise.
 
 ### `silver_issue_scd2` — one row per distinct tracked state per issue
 
@@ -392,13 +553,18 @@ Four things are worth being blunt about.
 column changed twice between two hourly runs, only the later value was ever
 visible to us, and the table shows one version. No window function fixes that:
 it is a property of snapshot-based history, and the extraction schedule is the
-knob that moves it.
+knob that moves it. The one other thing that can open a version is a mapping
+window boundary (§2.6) — and only when the old and new field ids genuinely held
+different values, which is still a change in what we observed.
 
 **A change to `conf/<env>.yml` needs a full refresh of this table too, and the
 failure is worse here.** On `silver_issue_current` a stale mapping means one
 column is NULL on old rows. Here the mapping feeds `state_hash`, and `state_hash`
 decides where one version ends and the next begins — so a stale mapping makes the
 **row set** wrong, not a column. Same for any edit to `issue_scd2.tracked_columns`.
+It is also why §2.6 matters: *deleting* a rule that used to be right, rather than
+bounding it, destroys history on the next refresh, and the payloads that would
+rebuild it are still sitting in bronze.
 
 **An untracked column on a closed interval shows its value as the state
 *ended*.** The SCD2 flow updates the open row in place when nothing tracked
@@ -608,9 +774,29 @@ Narrowing `tracked_columns` is the cheaper first move.
 ```sql
 SELECT * FROM main.bronze.silver_field_mapping_error WHERE severity = 'error';
 ```
-`unknown_field_id` means the mapping names a field this site does not have —
-almost always an id carried over from another environment. Compare against
+`unknown_field_id` means a rule **in force now** names a field this site does not
+have — almost always an id carried over from another environment. Compare against
 `SELECT field_id, field_name FROM main.bronze.silver_issue_fields WHERE is_custom`.
+
+An *expired* rule naming a field the site no longer has is not this: it produces
+`retired_field_id` at `info`, and is what a completed migration looks like (§2.6).
+
+**A canonical column is NULL only for a date range**
+
+The symptom of a window that does not cover what you thought it did. Widen the
+triage to warnings and look for `uncovered_window` — two rules that were meant to
+hand over and do not — then read the timeline:
+
+```sql
+SELECT project_key, field_id, effective_from, effective_until, resolution
+FROM   main.bronze.silver_field_mapping
+WHERE  canonical_name = 'story_points'
+ORDER  BY project_key, effective_from NULLS FIRST;
+```
+
+A `resolution = 'unmapped'` row between two others is the band. Fix the bounds
+and full-refresh both issue tables — the payloads are still in bronze, so nothing
+is lost.
 
 **A canonical column is NULL in one project**
 
@@ -619,6 +805,8 @@ SELECT resolution, field_id, shadowed_by, sql_expression
 FROM   main.bronze.silver_field_mapping
 WHERE  canonical_name = 'story_points' AND project_key = 'OPS';
 ```
+Add `AND is_current_rule` for a single answer, or leave it off and read the whole
+timeline — a project whose field migrated has a row per side of the cutover.
 `resolution = 'shadowed'` is rule 2 working as intended and `shadowed_by` says
 which field took the id. `resolution = 'unmapped'` means no rule covers that
 project. If the rule looks right, check the field is populated there at all:
@@ -635,6 +823,15 @@ project_key = 'OPS' LIMIT 20`.
 3. Deploy, then full-refresh both issue tables. They rebuild from bronze and the
    landing tables — no Jira calls.
 4. Check `silver_field_mapping_error`.
+
+**A Jira admin moved a custom field**
+
+Do **not** simplify the mapping to the new id — bronze still holds payloads that
+carry the old one, and the next full refresh would blank that history. Bound the
+old rule with `effective_until` and add the new one; §2.6 is the whole procedure,
+including how to pick the instant. Then step 2 to 4 above, and widen step 4 to
+`severity IN ('error', 'warning')` so `uncovered_window` and `unknown_source_key`
+are visible.
 
 **`silver_issue_scd2` has one row per issue and nothing else**
 

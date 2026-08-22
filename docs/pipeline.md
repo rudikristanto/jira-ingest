@@ -67,11 +67,20 @@ envelope. The pipeline depends on nothing else:
 | `_op` | `U` upsert, `D` tombstone |
 | `_seq` | constant for one extractor run; the ordering axis |
 | `_row_seq` | monotonic within a run; breaks ties inside `_seq` |
+| `_extracted_at` | when the extractor *observed* the payload — and, where a mapping rule is bounded, which Jira field id silver reads it through |
 | `_payload` | the verbatim Jira object, becomes `VARIANT` |
 
 `_seq` + `_row_seq` together are the sequence. `_seq` alone is not enough: it is
 constant across a whole run, so two rows for the same key landed in one run would
 tie, and AUTO CDC would pick one arbitrarily.
+
+`_extracted_at` used to be traceability alone and is now load-bearing. A
+`sources:` entry in `conf/<env>.yml` may carry `effective_from`/`effective_until`,
+and a canonical column then branches on this column to decide which field id that
+payload resolves through — [silver.md §2.6](silver.md) is the case it exists for.
+`extract/landing.py` stamps it per record and bronze re-parses it verbatim, which
+is what makes a full refresh put every payload back on the branch it took the
+first time.
 
 ---
 
@@ -257,8 +266,12 @@ every delete gets deleted rather than fixed.
 > **The price of Pattern A on a standardised table.** A change to
 > `conf/<env>.yml` needs a **full refresh of both issue tables**. A new canonical
 > column arrives NULL on every row already merged; only rows streaming through
-> afterwards get it filled in. The rest of silver is materialized views, where the
-> same change is picked up on the next update for free.
+> afterwards get it filled in. An edit that adds no column at all is the same
+> problem in disguise: bounding a rule with `effective_from`/`effective_until`
+> changes the *value* of a column that is already there, and every merged row
+> keeps the old one until the refresh ([silver.md §2.6](silver.md)). The rest of
+> silver is materialized views, where the same change is picked up on the next
+> update for free.
 >
 > On `silver_issue_scd2` it is worse than a NULL column, because the mapping feeds
 > `state_hash` and `state_hash` decides where one version ends and the next
@@ -750,7 +763,15 @@ A full refresh of `silver_issue_current` replays every `U` and `D` in
 `bronze_issues` in sequence order and converges to the identical final state,
 tombstones included. It is also one of the two you have to remember: it is a
 streaming target, so a **custom-field mapping change is not picked up without it**
-(§5, Pattern A).
+(§5, Pattern A) — including a change that adds no column, since bounding a rule
+moves the value of one already published.
+
+Replay is also the limit of what the refresh can do. A bounded rule resolves each
+payload by its own `_extracted_at`, so an issue nobody has re-extracted since a
+Jira field migration keeps reading the field its last payload actually carries —
+correct, not stale, and no number of full refreshes changes it, because they
+replay the same payloads. Only a fresh *extract* gives that issue a new one
+([silver.md §2.6](silver.md)).
 
 `silver_issue_scd2_states` is the other, and it is the one that bites. Full
 refresh replays the same rows through the SCD2 flow and converges the same way —
@@ -859,7 +880,8 @@ is expressed in. The original string is always still in `payload`.
 |---|---|---|
 | Table empty, extractor green | files not landing where the pipeline looks | `LIST '/Volumes/<cat>/bronze/jira_raw/issues/'` |
 | A column is all null | wrong VARIANT path | run the `try_variant_get` against `bronze_*` in a SQL editor |
-| A *canonical* column is all null | the mapping, not the pipeline | `silver_field_mapping_error` — see [silver.md §10](silver.md) |
+| A *canonical* column is all null | the mapping, not the pipeline | `silver_field_mapping_error` — see [silver.md §9](silver.md) |
+| A *canonical* column is null only for a date range | a window that does not cover what you thought it did | `uncovered_window` in `silver_field_mapping_error` — a *warning*, so widen the triage past `severity = 'error'`. It reports gaps *between* two rules only, so an empty table does not clear this: read the whole timeline out of `silver_field_mapping` ([silver.md §2.6](silver.md)) |
 | A new canonical column is null on old rows only | `silver_issue_current` is an AUTO CDC target | full-refresh it (§5, Pattern A) |
 | SCD2 version boundaries look wrong after a mapping edit | `state_hash` moved but `silver_issue_scd2_states` was not refreshed | full-refresh the states table (§7) |
 | Rows dropped by expectations | malformed envelope — our bug | event log `data_quality`, then `landing.py` |
@@ -888,8 +910,12 @@ LIMIT  20;
 `jira_lakehouse/silver/schema.py`. Deploy, then full-refresh both issue tables.
 They rebuild from `bronze_issues`; no Jira calls.
 
-**Add a custom field** — one entry in all three `conf/*.yml`, then
-`python tests/test_fieldmap.py`. See [silver.md](silver.md).
+**Add a custom field** — one entry in each of `conf/dev.yml`, `conf/uat.yml` and
+`conf/prd.yml`, the three the bundle targets are wired to (`conf/*.yml` matches
+more than those), then `python tests/test_fieldmap.py`. Deploy, then full-refresh
+both issue tables. A field a Jira admin *moved* is a different job: bound the old
+rule rather than replacing it, or the refresh reads the new id out of payloads
+that never carried it — [silver.md §2.6](silver.md).
 
 **Add a reference table** — one `FullSpec` in `specs.py`. `00_landing.py` and
 `30_dimensions.py` both iterate the registry, so the bronze streaming table and

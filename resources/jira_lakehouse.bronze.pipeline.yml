@@ -67,7 +67,11 @@ resources:
         jira.silver_table_prefix: ${var.silver_table_prefix}
         jira.silver_table_suffix: ${var.silver_table_suffix}
         # Jira timestamps carry an offset; normalise all display/parsing to UTC
-        # so nobody has to wonder which timezone a bronze timestamp is in.
+        # so nobody has to wonder which timezone a bronze timestamp is in. The
+        # silver pipeline sets the same value, but nothing couples the two: an
+        # `effective_from`/`effective_until` bound in conf/<env>.yml is emitted
+        # as a literal carrying its own offset, so a canonical column scoped in
+        # time cuts over at one instant whatever either pipeline is set to.
         spark.sql.session.timeZone: UTC
 
       notifications:

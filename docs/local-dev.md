@@ -158,12 +158,13 @@ each one. It runs the dataset bodies to get those column lists, so what it
 checks is the projection the **table** gets rather than the constant the module
 starts from: `silver_issue_link` reshapes twice, and only the second one ships.
 
-`test_fieldmap.py` covers the custom field mapping without Spark: the three
-precedence rules, the whole `extract` grammar, `tracked_columns` validation,
-and the invariant the design rests on — that `dev.yml`, `uat.yml` and `prd.yml`
-declare the *same canonical names with the same types and different field ids*.
-A canonical name in one file and not another is a silver column that appears and
-disappears with the deploy target.
+`test_fieldmap.py` covers the custom field mapping without Spark: the four
+precedence rules and the validity windows that scope them in time, the whole
+`extract` grammar, `tracked_columns` validation, and the invariant the design
+rests on — that `dev.yml`, `uat.yml` and `prd.yml` declare the *same canonical
+names with the same types and different field ids*. A canonical name in one file
+and not another is a silver column that appears and disappears with the deploy
+target.
 
 None of them can check that the VARIANT paths match Jira's payloads.
 
@@ -224,7 +225,11 @@ The precedence rules and the supported `extract` forms are in
 [silver.md §2](silver.md). The one to know before you scope a rule to a project:
 a named project beats another canonical field's `*` for the same field id, which
 is how one `customfield_11016` can be story points everywhere and a T-shirt size
-in OPS.
+in OPS. The same rules also run across *time* — `effective_from` and
+`effective_until` bound a rule to a window over the payload's `_extracted_at`,
+which is what lets the file be simplified after a Jira admin moves a field
+without blanking the history bronze still holds; [silver.md §2.6](silver.md) is
+the procedure.
 
 > One caveat from the LDP docs: the list you loop over must only ever grow. Remove
 > an entity from `ALL_ENTITIES` and the pipeline **drops** the corresponding table

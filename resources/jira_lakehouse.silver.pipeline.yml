@@ -4,14 +4,19 @@ resources:
     # Layer 2: `bronze_*` -> everything people query. Its own pipeline so that a
     # full refresh here - the common one, since every edit to conf/<env>.yml
     # needs one - rebuilds from the landing tables without re-reading the Volume,
-    # and cannot be confused with a bronze refresh that would.
+    # and cannot be confused with a bronze refresh that would. Adding a canonical
+    # field is the obvious case; bounding an existing rule with
+    # `effective_from`/`effective_until` is the one that gets skipped, because it
+    # adds no column and instead changes the value of one already published. The
+    # refresh replays the same bronze payloads either way, so it changes how they
+    # resolve and never which of them exist - docs/silver.md 2.6.
     #
     # It also isolates failure in the direction that matters. Silver is the half
     # with configuration in it: a mapping typo, an unresolvable field id, a bad
-    # `extract`. In one graph any of those failed the update and stopped bronze
-    # landing data with it. Bronze is the irreplaceable half - it is what every
-    # silver table is rebuilt from - so it keeps ingesting now even while silver
-    # is broken.
+    # `extract`, a window that does not cover the payloads it was meant to. In
+    # one graph any of those failed the update and stopped bronze landing data
+    # with it. Bronze is the irreplaceable half - it is what every silver table
+    # is rebuilt from - so it keeps ingesting now even while silver is broken.
     #
     # Ordering is not free any more: nothing here reads a dataset this pipeline
     # defines *from* the bronze one, so the engine cannot derive an edge across

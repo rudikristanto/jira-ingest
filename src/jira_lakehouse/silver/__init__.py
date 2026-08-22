@@ -2,8 +2,9 @@
 
 ==============  ===========================================================
 `fieldmap`      `conf/<env>.yml`: loading, the precedence rules, the
-                `extract` grammar, and the SQL each canonical field resolves
-                to over the issue `payload`
+                `extract` grammar, the validity windows that scope a rule in
+                time, and the SQL each canonical field resolves to - over the
+                issue `payload`, and over `_extracted_at` where a rule is bounded
 `schema`        what a standardised issue looks like: dataset names, the
                 system column set, the SCD2 change hash, `SilverConfig`
 `reference`     one projection per reference entity - the columns the 22

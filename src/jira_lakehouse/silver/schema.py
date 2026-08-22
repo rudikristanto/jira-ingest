@@ -17,8 +17,11 @@ both issue tables: `silver_issue_current` standardises the payloads as they
 stream in, and `silver_issue_scd2` standardises every payload bronze ever held.
 
 **Canonical columns** come from the environment's mapping file. Their SQL is a
-`CASE` over `project_key`, because which custom field backs `story_points`
-depends on the project - see `fieldmap.column_sql`.
+`CASE` over `project_key` and, where the file bounds a rule with
+`effective_from`/`effective_until`, over `_extracted_at` as well - because which
+custom field backs `story_points` depends on the project, and on whether the
+payload was read before or after the Jira admin moved the field. See
+`fieldmap.column_sql`.
 
 **`payload`** is the escape hatch: the verbatim Jira object bronze landed,
 carried through unchanged. Everything the two groups above did not name is still
@@ -55,6 +58,7 @@ from typing import Any
 
 from ..specs import FULL_REFRESH_ENTITIES
 from .fieldmap import (
+    OBSERVED_AT,
     SCD2_TABLE,
     SEVERITY_ERROR,
     SEVERITY_INFO,
@@ -228,6 +232,12 @@ SYSTEM_COLUMN_NAMES = tuple(name for name, _sql, _kind in SYSTEM_COLUMNS)
 
 #: Carried through from bronze's envelope so a silver row can always be traced
 #: back to the extractor run that produced it.
+#:
+#: `_extracted_at` does one more job than the other three. Where `conf/<env>.yml`
+#: bounds a rule with `effective_from`/`effective_until`, the canonical column's
+#: own `CASE` tests it - so for those columns this tuple is an *input* to the
+#: value and not only a provenance tail. `standardise` refuses an `audit` that
+#: drops it while such a column exists.
 AUDIT_COLUMNS = ("_seq", "_row_seq", "_extracted_at", "_run_id")
 
 #: The verbatim Jira object bronze landed, republished so nothing Jira sent is out
@@ -345,6 +355,27 @@ class SilverConfig:
     def environment(self) -> str:
         return self.field_map.environment
 
+    @property
+    def time_scoped_names(self) -> tuple[str, ...]:
+        """Canonical columns whose `CASE` tests `_extracted_at` as well as the project.
+
+        Read off the resolution rather than off the SQL, so it says which columns
+        the *file* bounded rather than which strings happen to contain a column
+        name. Empty for a mapping with no `effective_from`/`effective_until`
+        anywhere, which is every mapping written before those keys existed.
+        """
+        resolution = self.resolution
+        scoped = set()
+        for name in self.canonical_names:
+            windows = [rule.window for rule in resolution.site_sources(name)]
+            for project in resolution.by_project:
+                windows += [rule.window for rule in resolution.project_sources(name, project)]
+            for projects in resolution.shadowed.get(name, {}).values():
+                windows += [shadow.window for shadow in projects]
+            if any(window.is_bounded for window in windows):
+                scoped.add(name)
+        return tuple(name for name in self.canonical_names if name in scoped)
+
     # ---------------------------------------------------------------- shaping
 
     def standardise(self, source: Any, audit: tuple[str, ...] = AUDIT_COLUMNS) -> Any:
@@ -361,7 +392,23 @@ class SilverConfig:
         flow, and that needs `_op` to ride along beside the audit tail so the flow
         can read it. `except_column_list` drops it again before it reaches the
         table, so the published column set is the same either way.
+
+        It is also the reason for the check below. A time-scoped canonical column
+        reads `_extracted_at` in its second-pass `CASE`, which only works because
+        the audit tail is projected in the first - so narrowing `audit` past that
+        column turns a mapping decision into an `AnalysisException` several frames
+        away, naming a column nobody wrote. Said here instead, once, in terms of
+        the file that caused it.
         """
+        scoped = self.time_scoped_names
+        if scoped and OBSERVED_AT not in audit:
+            raise ValueError(
+                f"standardise() was given audit={audit!r}, which omits {OBSERVED_AT!r}, "
+                f"but {len(scoped)} canonical column(s) are scoped in time by "
+                f"`effective_from`/`effective_until` in {self.field_map.path} and read "
+                f"it: {', '.join(scoped)}. Keep {OBSERVED_AT!r} in the audit tail, or "
+                "remove the bounds from the mapping."
+            )
         system = [f"{sql} AS {name}" for name, sql, _kind in SYSTEM_COLUMNS]
         canonical = [f"{sql} AS {name}" for name, sql in self.canonical_columns]
         return source.selectExpr("issue_id", *system, "payload", *audit).selectExpr(
@@ -401,6 +448,14 @@ class SilverConfig:
         update including `silver_field_mapping_error`, the one dataset that
         reports the bad type. `is_supported_type` is the same test
         `CanonicalField.spark_type` uses to decide that.
+
+        One answer per column, not per window: `type` is declared on the
+        canonical *field*, so every rule backing it - whatever its
+        `effective_from`/`effective_until` - publishes the same Spark type, and
+        the digest treats the column the same way either side of a cutover. That
+        is also the limit on what a window can express: a migration that changes
+        a field's shape as well as its id needs a second canonical name, because
+        one `type` cannot be right on both sides.
         """
         for name, _sql, kind in SYSTEM_COLUMNS:
             if name == column:
@@ -619,6 +674,7 @@ __all__ = [
     "ISSUE_SCD2",
     "ISSUE_SCD2_STATES",
     "ISSUE_WATCHER",
+    "OBSERVED_AT",
     "PAYLOAD_COLUMN",
     "PROBLEM_SCHEMA",
     "RESERVED_COLUMN_NAMES",

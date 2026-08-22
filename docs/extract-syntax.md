@@ -10,15 +10,24 @@ of that.
 - name: approval_status          # the silver column
   type: string                   # its Spark type
   sources:
-    - projects: ["*"]
+    - projects: ["*"]            # where the rule applies
       field_id: customfield_10678
       extract: "$.value"         # which part of the field's value
+      # effective_from / effective_until  # optional: when the rule applies
 ```
 
+Five keys, and only these five. Anything else is ignored, with an
+`unknown_source_key` warning naming the key you probably meant — a misspelled
+`effective_untill` leaves the rule unbounded and looks exactly like a correct
+file. The two bounds are a half-open window `[from, until)` over the payload's
+`_extracted_at`, and omitting both means always, which is what every example
+below means. [silver.md §2.6](silver.md) is the migration they exist for.
+
 Resolution happens in Python when the pipeline graph is built, so an `extract`
-compiles to one expression over `payload` and standardisation stays a
-projection — no joins, no UDFs, nothing evaluated per row that was not decided
-up front. [silver.md §2](silver.md) covers the file as a whole and the three
+compiles to one expression over `payload` — plus a comparison against the bronze
+`_extracted_at`, where the rule is bounded — and standardisation stays a
+projection: no joins, no UDFs, nothing evaluated per row that was not decided up
+front. [silver.md §2](silver.md) covers the file as a whole and the four
 precedence rules; this is the value-shape half.
 
 **Contents**
@@ -92,7 +101,7 @@ alone silently splits its history in two the first time "Pending" becomes
 > **`id` stays `string`.** It looks like a number and Jira sometimes writes it as
 > one, but option ids are opaque, and a `bigint` column turns any non-numeric one
 > into NULL rather than an error. Same reasoning as the ids in `silver_issue_*`
-> — see [silver.md](silver.md), "Why the ids stay STRING".
+> — see [silver.md](silver.md), "Why the ids are still STRING".
 
 > **The `self` URL is deliberately not extracted.** It embeds the site hostname,
 > so it differs between environments for the same logical field. It is still in
@@ -485,14 +494,20 @@ In order — each step rules out the one above:
 **1. Did the mapping resolve at all?**
 
 ```sql
-SELECT canonical_name, project_key, field_id, resolution, shadowed_by, sql_expression
+SELECT project_key, field_id, effective_from, effective_until, is_current_rule,
+       resolution, shadowed_by, sql_expression
 FROM   main.bronze.silver_field_mapping
-WHERE  canonical_name = 'approval_status';
+WHERE  canonical_name = 'approval_status'
+ORDER  BY project_key, effective_from NULLS FIRST;
 ```
 
 `resolution = 'unmapped'` — no rule covers this project. `'shadowed'` — another
 canonical field claimed the id here, and the column is NULL *by design*
-(precedence rule 2); `shadowed_by` names it.
+(precedence rule 2); `shadowed_by` names it. The grain is (project, **window**),
+so a field whose rule was bounded has a row per side of its cutover: add
+`AND is_current_rule` for the one answer that applies to what Jira holds now, or
+read the whole timeline — an `unmapped` row *between* two others is a NULL band
+rather than a NULL column.
 
 **2. Is the mapping wrong?**
 
@@ -504,8 +519,9 @@ ORDER  BY severity, check_name;
 
 | `check_name` | Means |
 |---|---|
-| `unknown_field_id` | the id does not exist on this site — an id carried over from another environment. Every row NULL. |
+| `unknown_field_id` | a rule **in force now** names an id this site does not have — an id carried over from another environment. Every row NULL. An *expired* rule naming a field the site has since dropped is `retired_field_id` at `info`, which is what a finished migration looks like |
 | `unknown_project` | the rule is scoped to a project Jira does not have, or the token cannot see. Every rule scoped to it is dead. |
+| `uncovered_window` | two rules with a band of observation time between them that neither covers — NULL for exactly that band, and nothing else ([silver.md §2.6](silver.md)) |
 | `type_mismatch` | declared `double`, Jira says `option`. The cast returns NULL rather than failing |
 | `unsupported_extract`, `multiple_array_wildcards`, `adf_text_needs_string` | the `extract` did not compile; the column is a typed NULL everywhere (§4) |
 
@@ -536,11 +552,13 @@ WHERE  approval_status IS NULL AND project_key = 'ABC'
 LIMIT  20;
 ```
 
-### 3.6 NULL in the history tables
+### 3.6 NULL in the history table
 
-Both SCD2 tables hash the tracked columns to decide "a distinct state", and NULL
-is hashed as a value in its own right — with a marker that is not the empty
-string, so `assignee_display_name` going from unset to `''` is a real version.
+`silver_issue_scd2_states` hashes the tracked columns into `state_hash` to decide
+"a distinct state" — `silver_issue_scd2` is a projection over it and hashes
+nothing of its own — and NULL is hashed as a value in its own right, with a
+marker that is not the empty string, so `assignee_display_name` going from unset
+to `''` is a real version.
 
 A field going NULL is therefore a version like any other, which is what you want:
 somebody clearing an approval status is an event. What is *not* distinguishable
@@ -565,7 +583,7 @@ Nothing raises: the column is published as a typed NULL and the reason goes to
 | `extract_returns_array` | one `[*]` but a scalar `type` | `type: string`, `extract: "$[*].id"` |
 | `adf_text_needs_string` | `adf_text` with a non-string `type` | `type: array<string>`, `extract: "adf_text($)"` |
 | `unsupported_type` | a `type` outside §2.4 | `struct<a:int>` |
-| `ambiguous_claim` | two canonical fields read the same sub-path of one field | warning; both columns publish the same value |
+| `ambiguous_claim` | two canonical fields read the same sub-path of one field, in windows that overlap | warning; both columns publish the same value |
 
 Why not raise: the failure this guards against is a promotion to production that
 quietly blanks six dashboards, and the useful artefact then is a list of what
@@ -606,11 +624,13 @@ environment's own id. Then deploy and **full-refresh both `AUTO CDC` targets**:
 already merged, and `silver_issue_scd2_states`, where the mapping feeds the state
 digest and a stale one leaves the SCD2 row set wrong rather than one column NULL.
 The other silver tables are materialized views and pick the change up on the next
-update.
+update. An edit that adds no column at all needs the same refresh — moving a
+rule's `field_id`, or bounding it with a window, changes the *value* of a column
+on rows already merged.
 
 **After deploying**, `silver_field_mapping_error` empty is the healthy state, and
-the field's own row in `silver_field_mapping` says what it resolved to per
-project.
+the field's own rows in `silver_field_mapping` say what it resolved to per
+project, and per window where a rule is bounded.
 
 ---
 
@@ -622,5 +642,7 @@ project.
   has *not* named
 - [jira-api-pitfalls.md](jira-api-pitfalls.md) — timestamp offsets, timezone
   handling, and the rest of what Jira's API does that surprises people
-- `src/jira_lakehouse/silver/fieldmap.py` — the parser and the SQL builders
-- `tests/test_fieldmap.py` — the grammar and the seven shapes, as assertions
+- `src/jira_lakehouse/silver/fieldmap.py` — the parser, the SQL builders, and the
+  resolver that turns a field's rules into a timeline of windows
+- `tests/test_fieldmap.py` — the grammar, the seven shapes and both sides of a
+  cutover, as assertions

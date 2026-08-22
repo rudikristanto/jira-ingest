@@ -4,14 +4,24 @@
 # again. `story_points` is customfield_11016 in dev, customfield_10234 in UAT
 # and customfield_10554 here.
 #
+# A field migration on the production site is bounded here and nowhere else --
+# each site cuts over on its own date -- and docs/silver.md 2.6 is the procedure.
+#
 # Before promoting a change to this file:
 #
 #   1. deploy to UAT and read silver_field_mapping_error -- `unknown_field_id`
-#      means a rule names a field this site does not have, which is exactly what
-#      copying a rule between environments produces;
+#      means a rule *in force now* names a field this site does not have, which
+#      is exactly what copying a rule between environments produces. An expired
+#      rule naming a field the site no longer has is `retired_field_id` at info
+#      instead, which is what a finished migration looks like. Read the table at
+#      `severity IN ('error', 'warning')` after a change that bounds a rule: an
+#      overlapping pair, a band neither rule covers, and a misspelled
+#      `effective_until` are all warnings;
 #   2. check silver_field_mapping for the projects you care about: `resolution`
 #      says whether a canonical field came from a named rule, the '*' rule, or
-#      was shadowed by another canonical field;
+#      was shadowed by another canonical field. Its grain is (canonical field,
+#      project, window), so a field that migrated has a row per side of the
+#      cutover -- add `WHERE is_current_rule` when you want one answer;
 #   3. bump `mapping_version`, so a silver table can be traced to the revision
 #      of the mapping that built it.
 

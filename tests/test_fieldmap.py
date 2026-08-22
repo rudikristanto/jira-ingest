@@ -1,11 +1,18 @@
 """The custom-field mapping contract: `conf/<env>.yml`.
 
 Pure Python, no Spark and no Jira. What is worth testing here is not that YAML
-parses - it is the three precedence rules, because they are the part somebody
+parses - it is the four precedence rules, because they are the part somebody
 will trip over when they add a project-specific field six months from now, and
 because getting them wrong produces a *plausible* wrong answer rather than an
 error: a story-point column quietly full of NULLs, or full of T-shirt sizes
 coerced to double.
+
+Rule 4 - the validity windows that scope a rule in time - is the one whose wrong
+answer is the most expensive, because it is not visible until a full refresh:
+delete a rule that used to be right and the replay reads the new field id out of
+payloads that never carried it, blanking the history bronze could still have
+rebuilt. So its section pins both branches of a cutover at fixed instants either
+side of the boundary rather than against the wall clock.
 
 The second half checks the shipped files against each other. The entire premise
 of the design is that the canonical names are identical across environments and
@@ -16,15 +23,26 @@ is a column that appears and disappears with the deploy target.
 import os
 import sys
 import tempfile
+import textwrap
+from datetime import UTC, datetime
 
 sys.path.insert(0, "src")
 
 from jira_lakehouse.silver.fieldmap import (
     ADF_MAX_DEPTH,
+    ALWAYS,
+    FIELD_SCHEMA,
+    PROJECT_SCHEMA,
     SEVERITY_ERROR,
     SEVERITY_INFO,
     SEVERITY_WARNING,
+    SITE_SCHEMA,
+    Window,
     load_field_map,
+    mapping_field_rows,
+    mapping_project_rows,
+    mapping_site_rows,
+    parse_instant,
     resolve_field_map_path,
 )
 from jira_lakehouse.silver.schema import (
@@ -40,6 +58,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CONF = os.path.abspath(os.path.join(HERE, "..", "conf"))
 ENVIRONMENTS = ("dev", "uat", "prd")
 
+#: dev.yml bounds its mobile `story_points` rule here - the instant the Jira admin
+#: brought IOS and AND back onto customfield_11016. Two instants either side of it
+#: are what every temporal assertion below is written against, rather than the
+#: wall clock: a suite whose answers changed on the day the cutover passed would
+#: be pinning the calendar, not the mapping.
+CUTOVER = parse_instant("2026-08-20T00:00:00Z")
+BEFORE_CUTOVER = datetime(2026, 8, 19, 23, 59, 59, tzinfo=UTC)
+AFTER_CUTOVER = datetime(2026, 8, 20, 0, 0, 0, tzinfo=UTC)
+
 
 def write(text: str, name: str = "test.yml") -> str:
     """A mapping file on disk, since that is what the loader takes."""
@@ -48,6 +75,21 @@ def write(text: str, name: str = "test.yml") -> str:
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
     return path
+
+
+def from_yaml(text: str):
+    """A `SilverConfig` from indented YAML, for the cases written inline below.
+
+    `write` takes the text as it stands, so the older blocks in this file keep
+    their YAML at column 0. Dedenting here lets a case sit at the indentation of
+    the code around it, which matters once a case is a dozen lines of rules and
+    windows rather than two.
+
+    Not named `config`: the loops over `CONFIGS` below bind that name to a
+    `SilverConfig`, and a helper that stops existing halfway down the file is a
+    `TypeError` a long way from its cause.
+    """
+    return build_config(load_field_map(write(textwrap.dedent(text))))
 
 
 def problems(config, check: str) -> list:
@@ -134,10 +176,22 @@ assert "WHEN project_key IN ('OPS') THEN CAST(NULL AS DOUBLE)" in story_points, 
     f"story_points is not shadowed in OPS: {story_points}"
 )
 assert "customfield_11016" in column["tshirt_size"]
-assert dev.resolution.shadowed["story_points"] == {"OPS": "tshirt_size"}
-assert dev.resolution.source_for("story_points", "OPS") is None
-assert dev.resolution.source_for("story_points", "IOS").field_id == "customfield_11230"
-assert dev.resolution.source_for("story_points", "PAY").field_id == "customfield_11016"
+
+ops_shadows = dev.resolution.shadows("story_points", "OPS")
+assert len(ops_shadows) == 1, f"expected one shadow window in OPS, got {ops_shadows}"
+assert ops_shadows[0].shadowed_by == "tshirt_size"
+assert ops_shadows[0].field_id == "customfield_11016"
+# tshirt_size's claim carries no window, so the shadow it casts carries none
+# either: story_points is NULL in OPS at every instant, not merely at some.
+assert ops_shadows[0].window == ALWAYS, "an unbounded claim produced a bounded shadow"
+
+# `source_for` needs an instant now - see rule 4 below. Both sides of dev.yml's
+# story_points cutover are pinned there; here it is enough that OPS resolves to
+# nothing whenever you ask, and that PAY, which the file never names, gets the
+# `*` rule.
+for at in (BEFORE_CUTOVER, AFTER_CUTOVER):
+    assert dev.resolution.source_for("story_points", "OPS", at) is None
+    assert dev.resolution.source_for("story_points", "PAY", at).field_id == "customfield_11016"
 
 # And it says so out loud, because "story_points is NULL in OPS" is otherwise
 # indistinguishable from a broken mapping.
@@ -182,6 +236,352 @@ assert "alpha" in ambiguous[0].message and "beta" in ambiguous[0].message
 assert "customfield_1" in dict(clash.canonical_columns)["alpha"]
 assert "customfield_1" in dict(clash.canonical_columns)["beta"]
 print("rule 3: different sub-paths coexist, the same sub-path is flagged")
+
+
+# ===========================================================================
+# Rule 4: every rule above is also scoped in time
+# ===========================================================================
+#
+# The rule that exists so this file can be *simplified* without rewriting
+# history. Bronze keeps every payload the extractor ever wrote and silver
+# rebuilds from those, so a rule deleted the day a Jira admin consolidates a
+# field takes the pre-migration history with it: the new field id is read out of
+# payloads that never carried it, the column standardises to NULL across the
+# whole back-catalogue, and because the canonical columns feed `state_hash` the
+# SCD2 *row set* goes with it. Bounding the old rule keeps every payload
+# resolving the way it resolved when it was read.
+#
+# dev.yml is the worked example: mobile story points came from customfield_11230
+# until the cutover and from the site-wide customfield_11016 after it.
+
+assert dev.time_scoped_names == ("story_points",), (
+    f"dev.yml's cutover did not reach the column set: {dev.time_scoped_names}"
+)
+
+# Both branches, in one expression, over the observation stamp - not over
+# `updated_at`. A payload is a snapshot of the site's field layout at read time,
+# so an issue last edited in January and extracted after the cutover carries its
+# points wherever the field lives now; keying on business time would route it to
+# the retired field and return NULL.
+assert "_extracted_at <" in story_points, f"the window is not on the payload: {story_points}"
+assert "updated_at <" not in story_points.replace("_extracted_at <", ""), (
+    "the window is keyed on business time, which reads the wrong field for any "
+    f"issue not edited since the cutover: {story_points}"
+)
+# A literal instant, folded at graph-build time. `current_timestamp()` here would
+# make the column definition move with the wall clock, so Lakeflow would see an
+# edited graph on every update and the same payload would resolve differently on
+# two runs of the same full refresh.
+assert "current_timestamp" not in story_points, (
+    f"the window is evaluated at run time rather than baked in: {story_points}"
+)
+# ...and the offset travels with it, so the cutover is one instant whatever the
+# session timezone is set to. Same argument as `read_sql` makes for Jira's own
+# timestamps: being consistently wrong by a fixed offset is what looks fine.
+assert "+0000" in story_points and "SSSZ" in story_points, (
+    f"the bound would be read in the session timezone: {story_points}"
+)
+
+# The handover itself, at issue grain.
+assert dev.resolution.source_for("story_points", "IOS", BEFORE_CUTOVER).field_id == (
+    "customfield_11230"
+)
+assert dev.resolution.source_for("story_points", "IOS", AFTER_CUTOVER).field_id == (
+    "customfield_11016"
+)
+# Half-open, so the cutover instant itself belongs to the *new* rule and the two
+# windows neither overlap nor leave a gap.
+assert dev.resolution.source_for("story_points", "AND", CUTOVER).field_id == (
+    "customfield_11016"
+)
+# A project the file never names is untouched by any of it.
+assert dev.resolution.source_for("story_points", "PAY", BEFORE_CUTOVER).field_id == (
+    "customfield_11016"
+)
+
+# The timeline is gap-free and disjoint: exactly one rule answers at any instant,
+# which is what lets `column_sql` emit a `CASE` whose branches cannot both match.
+ios = dev.resolution.timeline("story_points", "IOS")
+assert [w.resolution for w in ios] == ["project", "site"]
+assert ios[0].window.end == ios[1].window.start == CUTOVER, "the windows do not meet"
+assert ios[0].window.from_or_none is None and ios[1].window.until_or_none is None, (
+    "the open ends of the timeline were not left open"
+)
+assert ios[0].source.field_id == "customfield_11230"
+assert ios[1].source.field_id == "customfield_11016"
+
+# A bounded rule is not a broken one. Nothing in the shipped file is an error or
+# a warning because of the cutover.
+assert not [p for p in dev.problems if p.severity in (SEVERITY_ERROR, SEVERITY_WARNING)], (
+    f"the cutover made dev.yml unhealthy: {[(p.severity, p.check) for p in dev.problems]}"
+)
+
+# -- disjoint windows are a migration, overlapping ones are still a mistake ----
+#
+# Before rule 4, a second `*` source was refused outright and silently dropped.
+# That is exactly how a site-wide migration is written - no per-project exception
+# at all, just "the whole site moved on this date" - so it has to be legal when
+# the windows do not meet, and still refused when they do.
+
+site_migration = from_yaml(
+    """
+    mapping_version: 1
+    environment: dev
+    canonical_fields:
+      - name: story_points
+        type: double
+        sources:
+          - projects: ["*"]
+            field_id: customfield_1
+            effective_until: "2026-08-20"
+          - projects: ["*"]
+            field_id: customfield_2
+            effective_from: "2026-08-20"
+    """
+)
+assert not problems(site_migration, "duplicate_site_source"), (
+    "two '*' rules with disjoint windows were reported as duplicates"
+)
+migrated = dict(site_migration.canonical_columns)["story_points"]
+assert "customfield_1" in migrated and "customfield_2" in migrated, (
+    f"half the migration was dropped: {migrated}"
+)
+assert site_migration.resolution.source_for("story_points", "ANY", BEFORE_CUTOVER).field_id == (
+    "customfield_1"
+)
+assert site_migration.resolution.source_for("story_points", "ANY", AFTER_CUTOVER).field_id == (
+    "customfield_2"
+)
+# With every `*` rule bounded there is no unbounded fallback, so the `ELSE` is a
+# typed NULL - which is also where a payload with no `_extracted_at` at all
+# lands. Outside every window is honestly "no rule said", not "use the last one".
+assert migrated.endswith("ELSE CAST(NULL AS DOUBLE) END"), migrated
+
+overlapping = from_yaml(
+    """
+    mapping_version: 1
+    environment: dev
+    canonical_fields:
+      - name: story_points
+        type: double
+        sources:
+          - projects: ["*"]
+            field_id: customfield_1
+          - projects: ["*"]
+            field_id: customfield_2
+            effective_from: "2026-08-20"
+    """
+)
+clash = problems(overlapping, "duplicate_site_source")
+assert len(clash) == 1 and clash[0].severity == SEVERITY_WARNING
+assert "customfield_2" in clash[0].message and "ignored" in clash[0].message
+assert "effective_from" in clash[0].message, "the message does not say how to fix it"
+
+# -- a shadow expires with the claim that cast it ----------------------------
+#
+# Rule 2 read at an instant. If the OPS T-shirt-size claim were itself bounded,
+# story_points would stop being shadowed there when the claim lapsed - which is
+# what makes a per-project field handover expressible without freezing every
+# other field that project claims.
+
+handover = from_yaml(
+    """
+    mapping_version: 1
+    environment: dev
+    canonical_fields:
+      - name: story_points
+        type: double
+        sources:
+          - projects: ["*"]
+            field_id: customfield_1
+      - name: tshirt_size
+        type: string
+        sources:
+          - projects: ["OPS"]
+            field_id: customfield_1
+            effective_until: "2026-08-20"
+    """
+)
+shadows = handover.resolution.shadows("story_points", "OPS")
+assert len(shadows) == 1 and shadows[0].shadowed_by == "tshirt_size"
+assert shadows[0].window.end == CUTOVER, f"the shadow outlived the claim: {shadows[0].window}"
+assert handover.resolution.source_for("story_points", "OPS", BEFORE_CUTOVER) is None
+assert handover.resolution.source_for("story_points", "OPS", AFTER_CUTOVER).field_id == (
+    "customfield_1"
+), "the column never came back after the claim lapsed"
+# And two names sharing one field id in windows that never meet is a handover
+# rather than an ambiguity, so it earns no warning.
+assert not problems(handover, "ambiguous_claim")
+
+# -- the bounds themselves ---------------------------------------------------
+
+# YAML resolves an unquoted timestamp before this module ever sees it - into a
+# `date`, or a `datetime` that may or may not carry a tzinfo - while a quoted one
+# arrives as `str`. Six spellings of one instant, and all six have to mean the
+# same instant, or a file is silently sensitive to a pair of quotes: the same
+# cutover would move by hours between two edits that look identical in review.
+SPELLINGS = {
+    "quoted": '"2026-08-20T00:00:00Z"',       # str
+    "quoted_date": '"2026-08-20"',            # str, date only
+    "bare_date": "2026-08-20",                # yaml -> date
+    "bare_instant": "2026-08-20T00:00:00Z",   # yaml -> aware datetime
+    "bare_offset": "2026-08-20T08:00:00+08:00",  # yaml -> datetime, +08:00
+    "bare_naive": "2026-08-20 00:00:00",      # yaml -> naive datetime, read as UTC
+}
+spellings = from_yaml(
+    """
+    mapping_version: 1
+    environment: dev
+    canonical_fields:
+"""
+    + "".join(
+        f"""      - name: {name}
+        type: string
+        sources:
+          - projects: ["*"]
+            field_id: customfield_{index}
+            effective_until: {literal}
+"""
+        for index, (name, literal) in enumerate(SPELLINGS.items())
+    )
+)
+ends = {
+    name: spellings.resolution.site_sources(name)[0].window.end for name in SPELLINGS
+}
+assert set(ends.values()) == {CUTOVER}, f"the spellings disagree: {ends}"
+assert not [p for p in spellings.problems if p.severity == SEVERITY_ERROR]
+
+# A bound that is not a time is dropped, and the rule keeps the end that parsed.
+# Dropped conservatively: the rule stays in force, so the column keeps reading
+# the field it was reading rather than going NULL from the deploy onward.
+bad_bounds = from_yaml(
+    """
+    mapping_version: 1
+    environment: dev
+    canonical_fields:
+      - name: unreadable
+        type: string
+        sources:
+          - projects: ["*"]
+            field_id: customfield_1
+            effective_until: "whenever"
+      - name: backwards
+        type: string
+        sources:
+          - projects: ["*"]
+            field_id: customfield_2
+            effective_from: "2026-09-01"
+            effective_until: "2026-08-01"
+    """
+)
+invalid = problems(bad_bounds, "invalid_effective_bound")
+assert len(invalid) == 1 and invalid[0].severity == SEVERITY_ERROR
+assert invalid[0].canonical_name == "unreadable"
+assert bad_bounds.resolution.site_sources("unreadable")[0].window == ALWAYS
+assert "customfield_1" in dict(bad_bounds.canonical_columns)["unreadable"], (
+    "an unreadable bound took the whole rule with it"
+)
+
+empty = problems(bad_bounds, "empty_effective_window")
+assert len(empty) == 1 and empty[0].severity == SEVERITY_ERROR
+assert empty[0].canonical_name == "backwards"
+# A window that is no time at all claims nothing, so it earns no branch either -
+# a dead rule must not leave dead SQL behind.
+assert dict(bad_bounds.canonical_columns)["backwards"] == "CAST(NULL AS STRING)"
+assert not bad_bounds.resolution.site_sources("backwards")
+
+# The misspelling this whole check exists for. `effective_untill` leaves the rule
+# unbounded, which looks exactly like a correct file and shows up months later as
+# a column that went NULL at the migration - so the key set is closed, and the
+# row says which key was meant.
+typo = from_yaml(
+    """
+    mapping_version: 1
+    environment: dev
+    canonical_fields:
+      - name: story_points
+        type: double
+        sources:
+          - projects: ["*"]
+            field_id: customfield_1
+            effective_untill: "2026-08-20"
+    """
+)
+unknown_key = problems(typo, "unknown_source_key")
+assert len(unknown_key) == 1 and unknown_key[0].severity == SEVERITY_WARNING
+assert "effective_untill" in unknown_key[0].message
+assert "effective_until" in unknown_key[0].message, "no suggestion for the misspelling"
+assert typo.resolution.site_sources("story_points")[0].window == ALWAYS
+
+# Every key a `sources:` entry does read is exercised by the shipped files, so
+# none of them may trip the check that guards the ones it does not.
+for env, config in CONFIGS.items():
+    assert not problems(config, "unknown_source_key"), f"{env}.yml has an unread key"
+
+# -- the interval arithmetic underneath --------------------------------------
+
+a = Window(parse_instant("2026-01-01"), parse_instant("2026-06-01"))
+b = Window(parse_instant("2026-03-01"), parse_instant("2026-09-01"))
+assert a.overlaps(b) and b.overlaps(a)
+assert a.intersect(b) == Window(parse_instant("2026-03-01"), parse_instant("2026-06-01"))
+# Half-open: two windows meeting at an instant do not overlap, which is what lets
+# a cutover be written as one date on both rules.
+meeting = Window(parse_instant("2026-06-01"), parse_instant("2026-09-01"))
+assert not a.overlaps(meeting) and not meeting.overlaps(a)
+# A claim strictly inside another leaves a head *and* a tail. Dropping either
+# would publish a shadow over a stretch where nothing shadows anything.
+inner = Window(parse_instant("2026-02-01"), parse_instant("2026-03-01"))
+assert a.subtract(inner) == (
+    Window(parse_instant("2026-01-01"), parse_instant("2026-02-01")),
+    Window(parse_instant("2026-03-01"), parse_instant("2026-06-01")),
+)
+assert ALWAYS.subtract(ALWAYS) == ()
+assert a.subtract(Window(parse_instant("2025-01-01"), parse_instant("2027-01-01"))) == ()
+assert not ALWAYS.is_bounded and Window(end=CUTOVER).is_bounded
+
+# -- the frames `silver_field_mapping` is built from -------------------------
+#
+# The window grain reaches the published table through three literal frames, and
+# `spark.createDataFrame` matches a row to a schema by *position*. A column added
+# to a builder and not to its schema is therefore not an error - it is a column
+# of the wrong name holding the wrong values, in the one table people consult
+# when a mapping looks wrong. The stub in test_table_naming.py cannot see it
+# either, so the arity is pinned here.
+
+FRAMES = (
+    (mapping_field_rows, FIELD_SCHEMA, "field"),
+    (mapping_site_rows, SITE_SCHEMA, "site"),
+    (mapping_project_rows, PROJECT_SCHEMA, "project"),
+)
+for build, schema, label in FRAMES:
+    rows = build(dev.resolution)
+    assert rows, f"the {label} frame is empty"
+    widths = {len(row) for row in rows}
+    assert widths == {len(schema.split(","))}, (
+        f"the {label} frame has rows of width {widths} against a schema of "
+        f"{len(schema.split(','))} columns: {schema}"
+    )
+
+# Every named project carries its whole answer, not only its overrides - the
+# cross-join in 00_field_map.py only covers the projects the file never names, so
+# a canonical field missing here is a row missing from the published table.
+project_rows = mapping_project_rows(dev.resolution)
+declared = {f.name for f in dev.field_map.fields}
+for project in dev.resolution.named_projects:
+    covered = {row[0] for row in project_rows if row[1] == project}
+    assert covered == declared, f"{project} is missing {sorted(declared - covered)}"
+
+# IOS reads two field ids over two windows that meet, and OPS reads none at all.
+ios_rows = [r for r in project_rows if r[0] == "story_points" and r[1] == "IOS"]
+assert [(r[2], r[7]) for r in ios_rows] == [
+    ("customfield_11230", "project"),
+    ("customfield_11016", "site"),
+], ios_rows
+assert ios_rows[0][6] == ios_rows[1][5] == CUTOVER, "the published windows do not meet"
+ops_rows = [r for r in project_rows if r[0] == "story_points" and r[1] == "OPS"]
+assert [(r[2], r[7], r[8]) for r in ops_rows] == [(None, "shadowed", "tshirt_size")]
+
+print("rule 4: windows cut over, expire a shadow, and refuse to overlap")
 
 
 # ===========================================================================

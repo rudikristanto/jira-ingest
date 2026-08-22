@@ -8,7 +8,7 @@ python tests/test_registry_and_landing.py   # SPECS registry, the entity set, ti
 python tests/test_client.py                 # mock Jira: auth, 429 retry, 410, pagination, loop guard
 python tests/test_backfill.py               # window planning, kill/crash resumption
 python tests/test_audit.py                  # deletes: record ceiling, key lookup, run order
-python tests/test_fieldmap.py               # conf/<env>.yml: precedence, extract grammar, tracked columns
+python tests/test_fieldmap.py               # conf/<env>.yml: precedence, validity windows, extract grammar, tracked columns
 python tests/test_table_naming.py           # bronze_*/silver_* names and every read between them
 python tests/test_reference_projection.py   # the 22 dimension projections
 python tests/test_child_projection.py       # the per-issue link and watcher projections

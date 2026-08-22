@@ -158,6 +158,17 @@ history out of exactly the superseded snapshots the "safe" prune above deletes, 
 pruning it turns the next refresh into silent history loss rather than a loss of
 current state. Don't prune it; the Volume files are the archive.
 
+How far back that archive reaches is also what decides when a bounded mapping
+rule can go. A `sources:` entry carrying an `effective_until` is load-bearing for
+exactly as long as a replay can still reach a payload observed inside its window:
+delete it sooner and the next full refresh reads today's field id out of
+pre-migration payloads and blanks that stretch of history —
+[silver.md §2.6](silver.md). Since nothing prunes `bronze_issues`, that date does
+not arrive on its own: a silver refresh replays the table, not the Volume, so the
+payloads stay reachable for as long as the table does and the rule stays
+load-bearing with them. It is dead weight only once bronze itself has been
+rebuilt off a Volume no longer holding a file from inside the window.
+
 **b. Switch to streaming + AUTO CDC.** Trade correct child-delete detection for
 incremental processing: a `create_streaming_table` + `create_auto_cdc_flow` keyed
 on the child id, the same shape the two issue tables use. Deleted children then

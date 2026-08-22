@@ -92,6 +92,11 @@ variables:
       the canonical column names identical across all three. Each target sets this,
       and the file's own `environment:` key is cross-checked against it so a
       copied file cannot silently run against the wrong site.
+      The mapping varies across time on one site as well - a rule may carry
+      `effective_from`/`effective_until` when a Jira admin moves a field - and
+      that instant stays in the conf file next to the rule it bounds rather than
+      becoming a variable here: it is a fact about one site's field history, not
+      about the deployment, and each site cuts over on its own date.
     default: dev
   landing_volume:
     description: UC managed volume used as the raw landing zone.

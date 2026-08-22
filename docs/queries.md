@@ -36,6 +36,23 @@ FROM   main.bronze.silver_issue_fields
 WHERE  lower(field_name) LIKE '%story point%';
 ```
 
+**And which id was in force when.** A canonical column need not have one id
+behind it: a Jira field migration bounds the old rule rather than deleting it, so
+payloads landed before the cutover keep resolving through the field they actually
+carry. `silver_field_mapping` has a row per window, which is the whole timeline:
+
+```sql
+SELECT project_key, field_id, effective_from, effective_until, is_current_rule
+FROM   main.bronze.silver_field_mapping
+WHERE  canonical_name = 'story_points'
+ORDER  BY project_key, effective_from NULLS FIRST;
+```
+
+Add `AND is_current_rule` for the single row that describes what Jira holds now —
+without it, a project whose field migrated returns one row per side of the
+cutover. The bounds are over the payload's `_extracted_at`, not `updated_at`;
+[silver.md §2.6](silver.md) says why.
+
 **Arrays.** Explode straight out of the VARIANT:
 
 ```sql

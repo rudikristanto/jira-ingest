@@ -40,6 +40,7 @@ The file
             field_id: customfield_11016
           - projects: ["IOS", "AND"]
             field_id: customfield_11230
+            effective_until: "2026-08-20T00:00:00Z"
 
       - name: sprint_ids
         type: array<bigint>
@@ -54,7 +55,10 @@ below is the whole grammar; `docs/extract-syntax.md` is the same thing as prose,
 with a worked example per Jira value shape and what each one does with a NULL or
 an absent key.
 
-Three rules decide what a canonical column actually resolves to, and they are the
+`effective_from` and `effective_until` say *when* a rule applies, as a half-open
+interval over the payload's `_extracted_at` - see rule 4 below and `OBSERVED_AT`.
+
+Four rules decide what a canonical column actually resolves to, and they are the
 whole reason this module exists rather than a dict literal:
 
 **1. A named project beats `*`.** `story_points` above is `customfield_11016`
@@ -75,6 +79,43 @@ the sprint field and are both correct - they are complementary projections, not 
 conflict. Shadowing only applies when two canonical fields want the *same
 sub-path* of the same field, which is genuine ambiguity.
 
+**4. Every rule above is also scoped in time**, by `effective_from` and
+`effective_until` - a half-open interval `[from, until)` over the payload's
+`_extracted_at`, defaulting to all of time. Rules 1 to 3 then read "at that
+instant": two rules on the same scope are a duplicate only if they are ever in
+force together, and a named claim shadows a `*` rule only while both apply.
+
+The case it exists for is a Jira admin *fixing* a field discrepancy. Once every
+project keeps story points in `customfield_11016`, the honest file says so - but
+bronze still holds thirty days of payloads in which the mobile projects kept
+theirs somewhere else, and silver rebuilds from those payloads. Delete the mobile
+rule and the next full refresh reads `customfield_11016` out of payloads that
+never had it: `story_points` is NULL across the whole pre-migration history, and
+since the canonical columns feed `state_hash`, `silver_issue_scd2` loses the
+*versions* too, not just the values. Bounding the old rule instead keeps every
+payload resolving the way it resolved when it was read, so the history survives
+the simplification::
+
+    sources:
+      - projects: ["*"]
+        field_id: customfield_11016
+      - projects: ["IOS", "AND"]
+        field_id: customfield_11230
+        effective_until: "2026-08-20T00:00:00Z"
+
+The same two keys express a site-wide migration with no per-project exception -
+two `*` rules whose windows meet at the cutover - which before would have been a
+`duplicate_site_source` warning with the second rule ignored. Two rules that
+*fail* to meet are still reported, as `uncovered_window`: a band of observation
+time with a rule either side and none inside it is two dates that were meant to
+be one, and the column is NULL for exactly that band.
+
+What a window cannot express: a canonical field declares one `type` for all of
+its windows, so a migration that also changes the field's *shape* - an option
+read as `string` replaced by a Jira number - is not two windows of one name. The
+type would be wrong on one side of the cutover whichever way it is declared.
+Declare a second canonical field instead, and let a gold view coalesce the two.
+
 Nothing here raises on a bad rule. A configuration mistake produces a
 `MappingProblem`, the affected column resolves to NULL, and the problem is
 published as a row in the silver mapping-error table - because the failure this
@@ -86,10 +127,12 @@ empty file raises, since there is nothing to run at all in that case.
 
 from __future__ import annotations
 
+import difflib
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -154,6 +197,46 @@ RETIRED_SETTINGS: dict[str, tuple[str, str]] = {
 #: the offset instead of dropping it, or every timestamp is silently shifted.
 JIRA_TS = "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
 
+#: The bronze column a `sources:` window is tested against: when the extractor
+#: *observed* the payload, not when Jira last changed the issue.
+#:
+#: The distinction is the whole of the feature. A payload is a snapshot of the
+#: site's field layout at read time, so an issue last edited in January and
+#: extracted today carries its value wherever the field lives *today* - and
+#: `updated_at`, being January, would route it to the field that was retired in
+#: between and return NULL. `_extracted_at` is also replay-safe: it is written
+#: into the landed JSONL line by `extract.landing.LandingWriter` and re-parsed
+#: verbatim by the bronze projection, so a full refresh off the Volume puts every
+#: payload back in the same window it was in the first time.
+#:
+#: `SilverConfig.standardise` selects the audit tail in its first pass, which is
+#: what makes this column legal to reference from a canonical column's SQL in the
+#: second - no join, no shuffle, and the same expression over the streaming
+#: snapshot and over every historical payload in the SCD2 build.
+OBSERVED_AT = "_extracted_at"
+
+#: The bounds of time, so a window is always a pair of real instants and the
+#: comparisons below need no `None` handling. Converted back to `None` at the
+#: edges - parsing, and the published mapping table - where "unbounded" is the
+#: honest thing to show.
+MIN_INSTANT = datetime.min.replace(tzinfo=UTC)
+MAX_INSTANT = datetime.max.replace(tzinfo=UTC)
+
+#: The two keys that bound a `sources:` entry, as a half-open interval
+#: `[effective_from, effective_until)`. Half-open so two rules can name the same
+#: cutover instant and neither overlap nor leave a gap - which is exactly how a
+#: migration is written.
+BOUND_KEYS = ("effective_from", "effective_until")
+
+#: Every key a `sources:` entry understands. Checked, unlike before these two
+#: bounds existed, because the cost of a misspelling changed. A typo in `extract`
+#: reads the whole field instead of one key, which is visibly the wrong value in
+#: the first row anybody looks at; a typo in `effective_until` leaves the rule
+#: unbounded, which looks *exactly* like a correct file and only shows up as a
+#: column that goes NULL from the migration onward - the promoted-to-prod-and-six-
+#: dashboards-went-blank failure this layer is built to report rather than suffer.
+SOURCE_KEYS = ("projects", "field_id", "extract", *BOUND_KEYS)
+
 #: Types a canonical field may declare. Deliberately small: every one of these
 #: has an unambiguous `try_variant_get` spelling, and a type nobody can spell
 #: wrong is worth more than a type system that covers every Jira shape.
@@ -185,6 +268,160 @@ ADF_MAX_DEPTH = 8
 
 
 # ---------------------------------------------------------------------------
+# Windows: when a rule is in force
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, order=True)
+class Window:
+    """A half-open interval of observation time, `[start, end)`.
+
+    Always a pair of real instants - `MIN_INSTANT` and `MAX_INSTANT` stand in for
+    the open ends - so intersection and overlap are plain comparisons and there
+    is no `None` arithmetic anywhere. `start`/`end` come back out as `None` at
+    the edges, where "this rule has always applied" is what a reader wants to
+    see rather than year 1.
+
+    Ordered, so a chain of rules sorts chronologically without a key function.
+    """
+
+    start: datetime = MIN_INSTANT
+    end: datetime = MAX_INSTANT
+
+    @property
+    def is_bounded(self) -> bool:
+        return self.start != MIN_INSTANT or self.end != MAX_INSTANT
+
+    @property
+    def is_empty(self) -> bool:
+        return self.start >= self.end
+
+    @property
+    def from_or_none(self) -> datetime | None:
+        return None if self.start == MIN_INSTANT else self.start
+
+    @property
+    def until_or_none(self) -> datetime | None:
+        return None if self.end == MAX_INSTANT else self.end
+
+    def overlaps(self, other: Window) -> bool:
+        """Do the two rules ever apply at the same instant?
+
+        The question every duplicate check now asks. Two rules on the same field
+        and the same scope are a mistake only if there is an instant where both
+        claim it; disjoint windows are a migration, which is the point.
+        """
+        return self.start < other.end and other.start < self.end
+
+    def intersect(self, other: Window) -> Window:
+        """The window where both are in force. `is_empty` when there is none."""
+        return Window(max(self.start, other.start), min(self.end, other.end))
+
+    def subtract(self, other: Window) -> tuple[Window, ...]:
+        """This window minus `other` - nothing, one piece, or two.
+
+        Two when `other` sits strictly inside: a rule scoped to the middle of
+        another rule's life leaves a head and a tail, and dropping either would
+        publish a shadow over a stretch where nothing shadows anything.
+        """
+        if not self.overlaps(other):
+            return (self,)
+        pieces = []
+        if self.start < other.start:
+            pieces.append(Window(self.start, other.start))
+        if other.end < self.end:
+            pieces.append(Window(other.end, self.end))
+        return tuple(pieces)
+
+    def describe(self) -> str:
+        """The window in prose, for a `MappingProblem` message."""
+        if not self.is_bounded:
+            return "at every instant"
+        if self.start == MIN_INSTANT:
+            return f"before {_iso(self.end)}"
+        if self.end == MAX_INSTANT:
+            return f"from {_iso(self.start)}"
+        return f"from {_iso(self.start)} until {_iso(self.end)}"
+
+
+#: The whole of time. The default window, and what every rule written before
+#: `effective_from`/`effective_until` existed still means.
+ALWAYS = Window()
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def subtract_all(window: Window, others: tuple[Window, ...]) -> tuple[Window, ...]:
+    """`window` minus every one of `others`, as a set of disjoint pieces."""
+    pieces = (window,)
+    for other in others:
+        pieces = tuple(p for piece in pieces for p in piece.subtract(other))
+    return tuple(p for p in pieces if not p.is_empty)
+
+
+def parse_instant(value: Any) -> datetime | None:
+    """One `effective_from`/`effective_until` value as a UTC instant.
+
+    Three spellings reach here, because YAML resolves two of them before this
+    module ever sees them: a quoted `"2026-08-20T00:00:00Z"` arrives as `str`,
+    an unquoted one as `datetime`, and an unquoted `2026-08-20` as `date`. All
+    three are accepted and mean the same thing, so a file is not silently
+    sensitive to a pair of quotes.
+
+    A bare date is midnight UTC. A naive instant - no offset at all - is read as
+    UTC too rather than as the machine's local time, because the pipeline runs on
+    serverless compute whose local time is not the author's and a rule that moved
+    by a timezone between two deploys is the least debuggable outcome available.
+
+    `None` when the value is not a time at all; the caller reports that.
+    """
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=UTC)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    # `fromisoformat` reads `Z` only from 3.11 on, and the repo targets 3.12.
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def instant_sql(moment: datetime) -> str:
+    """A window bound as SQL, with its offset carried in the string.
+
+    `TIMESTAMP '...'` would be read in the *session* timezone, so the same
+    mapping would cut over at a different instant on a cluster configured
+    differently - and being consistently wrong by a fixed offset is the failure
+    mode this repo already avoids for Jira's own timestamps. So the bound goes
+    through `try_to_timestamp` with `JIRA_TS`, the same offset-carrying pattern
+    `read_sql` uses, and means one instant everywhere. Spark folds it to a
+    constant, so it costs nothing per row.
+    """
+    text = moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+0000"
+    return f"try_to_timestamp('{text}', \"{JIRA_TS}\")"
+
+
+def window_sql(window: Window, column: str = OBSERVED_AT) -> str:
+    """The predicate that says "this payload was observed inside the window".
+
+    `''` for an unbounded window, which the callers read as "no test needed" -
+    the branch is then exactly what it was before windows existed.
+    """
+    tests = []
+    if window.start != MIN_INSTANT:
+        tests.append(f"{column} >= {instant_sql(window.start)}")
+    if window.end != MAX_INSTANT:
+        tests.append(f"{column} < {instant_sql(window.end)}")
+    return " AND ".join(tests)
+
+
+# ---------------------------------------------------------------------------
 # The parsed file
 # ---------------------------------------------------------------------------
 
@@ -209,11 +446,15 @@ class MappingProblem:
 
 @dataclass(frozen=True)
 class Source:
-    """One `sources:` entry: which field id backs a canonical name, where."""
+    """One `sources:` entry: which field id backs a canonical name, where - and when."""
 
     projects: tuple[str, ...]
     field_id: str
     extract: str | None = None
+    #: `[effective_from, effective_until)` over the payload's `_extracted_at`.
+    #: `ALWAYS` for a rule that names neither, which is every rule written before
+    #: the keys existed.
+    window: Window = ALWAYS
     #: Position in the file. Only used to break ties deterministically, so two
     #: runs of the same configuration always resolve the same way.
     ordinal: int = 0
@@ -610,17 +851,111 @@ def _parse_sources(
             )
             projects = ["*"]
 
+        problems.extend(_unknown_source_keys(name, ordinal, field_id, entry))
+
+        window, window_problems = _parse_window(name, ordinal, field_id, entry)
+        problems.extend(window_problems)
+
         extract = entry.get("extract")
         sources.append(
             Source(
                 projects=tuple(dict.fromkeys(projects)),
                 field_id=field_id,
                 extract=str(extract).strip() if extract else None,
+                window=window,
                 ordinal=ordinal,
             )
         )
 
     return tuple(sources), problems
+
+
+def _unknown_source_keys(
+    name: str, ordinal: int, field_id: str, entry: dict[str, Any]
+) -> list[MappingProblem]:
+    """A key on a `sources:` entry that this module does not read.
+
+    `warning`, not `info`: an ignored key means the rule is doing something other
+    than what the file says, and `info` is filtered out by the triage query the
+    conf files themselves recommend. Not `error` either - the column still
+    resolves, just not to what was meant - so the severity contract holds.
+
+    The suggestion is the useful half. `effective_untill` is the misspelling this
+    check exists for, and "did you mean `effective_until`" is the difference
+    between a row somebody reads and a row somebody skims.
+    """
+    problems = []
+    for unknown in sorted(set(entry) - set(SOURCE_KEYS)):
+        near = difflib.get_close_matches(str(unknown), SOURCE_KEYS, n=1, cutoff=0.7)
+        hint = f" Did you mean {near[0]!r}?" if near else ""
+        problems.append(
+            MappingProblem(
+                SEVERITY_WARNING,
+                "unknown_source_key",
+                f"{name!r} source {ordinal} has a key {unknown!r}, which is not read "
+                f"and was ignored.{hint} A `sources:` entry takes "
+                + ", ".join(f"`{key}`" for key in SOURCE_KEYS)
+                + ".",
+                canonical_name=name,
+                field_id=field_id or None,
+            )
+        )
+    return problems
+
+
+def _parse_window(
+    name: str, ordinal: int, field_id: str, entry: dict[str, Any]
+) -> tuple[Window, list[MappingProblem]]:
+    """`effective_from` / `effective_until` on one `sources:` entry.
+
+    An unreadable bound is dropped rather than guessed at, and the rule keeps the
+    end of the window that did parse. That is the conservative half: a dropped
+    `effective_until` widens the rule to "still in force", so the column keeps
+    reading the field it was reading, which is wrong-but-unchanged rather than
+    silently NULL from the deploy onward.
+    """
+    problems: list[MappingProblem] = []
+    bounds: dict[str, datetime] = {}
+
+    for key in BOUND_KEYS:
+        if key not in entry or entry[key] is None:
+            continue
+        moment = parse_instant(entry[key])
+        if moment is None:
+            problems.append(
+                MappingProblem(
+                    SEVERITY_ERROR,
+                    "invalid_effective_bound",
+                    f"{name!r} source {ordinal} has {key} {entry[key]!r}, which is not a "
+                    "date or an instant. Expected ISO-8601 - `2026-08-20`, "
+                    "`2026-08-20T00:00:00Z` or `2026-08-20T09:15:00+08:00`. The bound is "
+                    "ignored, so the rule stays in force on that side.",
+                    canonical_name=name,
+                    field_id=field_id,
+                )
+            )
+            continue
+        bounds[key] = moment
+
+    window = Window(
+        bounds.get("effective_from", MIN_INSTANT),
+        bounds.get("effective_until", MAX_INSTANT),
+    )
+    if window.is_empty:
+        problems.append(
+            MappingProblem(
+                SEVERITY_ERROR,
+                "empty_effective_window",
+                f"{name!r} source {ordinal} is in force from {_iso(window.start)} until "
+                f"{_iso(window.end)}, which is no time at all, so {field_id} is never "
+                "read and the rule is dead. The bounds are half-open - "
+                "`[effective_from, effective_until)` - so they may name the same "
+                "instant only if that is meant to select nothing.",
+                canonical_name=name,
+                field_id=field_id,
+            )
+        )
+    return window, problems
 
 
 def _parse_tracked_columns(
@@ -698,7 +1033,46 @@ class ResolvedSource:
     sql: str
     #: `site` for a `*` rule, `project` for a named one.
     scope: str
+    #: When this rule is in force, over the payload's `_extracted_at`.
+    window: Window = ALWAYS
     project_key: str | None = None
+
+
+@dataclass(frozen=True)
+class Shadow:
+    """A stretch of time where another canonical field took the field id here.
+
+    Carries a window for the same reason a source does: a claim that expires
+    stops shadowing when it expires, and the displaced column starts resolving
+    again from that instant. A shadow without a window - the ordinary case - is
+    `ALWAYS` and behaves exactly as it did before windows existed.
+    """
+
+    canonical_name: str
+    project_key: str
+    shadowed_by: str
+    field_id: str
+    window: Window = ALWAYS
+
+
+@dataclass(frozen=True)
+class ResolvedWindow:
+    """One stretch of a canonical column's life in one project, and what it reads.
+
+    The gap-free timeline `silver_field_mapping` publishes: consecutive windows,
+    each labelled with why it resolves the way it does, covering all of time. A
+    stretch nothing claims is `unmapped` and published as such rather than left
+    out, because "the column is NULL between March and June" is the question this
+    table exists to answer and an absent row answers nothing.
+    """
+
+    canonical_name: str
+    project_key: str | None
+    window: Window
+    source: ResolvedSource | None
+    #: `project` | `site` | `shadowed` | `unmapped`
+    resolution: str
+    shadowed_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -710,15 +1084,24 @@ class Resolution:
     project, `by_project` overrides it for named ones, and `shadowed` records the
     projects where a site-wide rule was displaced by another canonical field's
     named rule.
+
+    Each of the three is a *chain* rather than a single entry, because a rule now
+    carries a window and a canonical name may therefore be backed by one field id
+    for one stretch of observation time and another for the next. The chains are
+    sorted chronologically and, within a scope, are guaranteed non-overlapping:
+    two rules that would both claim the same instant are a `duplicate_*` problem
+    and the later one is dropped.
     """
 
     field_map: FieldMap
-    #: project key -> canonical name -> the source in force there
-    by_project: dict[str, dict[str, ResolvedSource]] = dataclass_field(default_factory=dict)
-    #: canonical name -> the `*` source
-    site: dict[str, ResolvedSource] = dataclass_field(default_factory=dict)
-    #: canonical name -> project key -> the canonical field that took the field id
-    shadowed: dict[str, dict[str, str]] = dataclass_field(default_factory=dict)
+    #: project key -> canonical name -> the named rules in force there, in order
+    by_project: dict[str, dict[str, tuple[ResolvedSource, ...]]] = dataclass_field(
+        default_factory=dict
+    )
+    #: canonical name -> the `*` rules, in order
+    site: dict[str, tuple[ResolvedSource, ...]] = dataclass_field(default_factory=dict)
+    #: canonical name -> project key -> when another field took the field id
+    shadowed: dict[str, dict[str, tuple[Shadow, ...]]] = dataclass_field(default_factory=dict)
     problems: tuple[MappingProblem, ...] = ()
 
     @property
@@ -729,13 +1112,75 @@ class Resolution:
             keys.update(projects)
         return tuple(sorted(keys))
 
-    def source_for(self, canonical: str, project: str) -> ResolvedSource | None:
-        override = self.by_project.get(project, {}).get(canonical)
-        if override is not None:
-            return override
-        if project in self.shadowed.get(canonical, {}):
-            return None
-        return self.site.get(canonical)
+    def site_sources(self, canonical: str) -> tuple[ResolvedSource, ...]:
+        return self.site.get(canonical, ())
+
+    def project_sources(self, canonical: str, project: str) -> tuple[ResolvedSource, ...]:
+        return self.by_project.get(project, {}).get(canonical, ())
+
+    def shadows(self, canonical: str, project: str) -> tuple[Shadow, ...]:
+        return self.shadowed.get(canonical, {}).get(project, ())
+
+    def source_for(self, canonical: str, project: str, at: datetime) -> ResolvedSource | None:
+        """The rule backing `canonical` in `project` for a payload observed at `at`.
+
+        `at` is required, and deliberately: with windows in the file there is no
+        longer one answer to "what does this resolve to", and a default would pick
+        an instant on the caller's behalf - either the wall clock, making the
+        function non-deterministic in a module whose whole contract is that the
+        same file always resolves the same way, or the end of time, quietly
+        hiding every rule that has already expired.
+        """
+        for source in self.project_sources(canonical, project):
+            if source.window.start <= at < source.window.end:
+                return source
+        for shadow in self.shadows(canonical, project):
+            if shadow.window.start <= at < shadow.window.end:
+                return None
+        for source in self.site_sources(canonical):
+            if source.window.start <= at < source.window.end:
+                return source
+        return None
+
+    def timeline(self, canonical: str, project: str | None) -> tuple[ResolvedWindow, ...]:
+        """Every stretch of time and what `canonical` reads during it, in order.
+
+        `project=None` asks the same question of the `*` rules alone, which is
+        what a project the file never names resolves to.
+
+        Built by subtraction, in precedence order: a named rule owns its window
+        outright, a shadow takes what is left of its own window, the `*` rules
+        take what neither claimed, and whatever nothing claims is `unmapped`. So
+        the windows are disjoint and cover all of time - the same guarantee the
+        `CASE` in `column_sql` relies on, arrived at the same way.
+        """
+        claimed: list[Window] = []
+        windows: list[ResolvedWindow] = []
+
+        if project is not None:
+            for source in self.project_sources(canonical, project):
+                windows.append(
+                    ResolvedWindow(canonical, project, source.window, source, "project")
+                )
+                claimed.append(source.window)
+            for shadow in self.shadows(canonical, project):
+                for piece in subtract_all(shadow.window, tuple(claimed)):
+                    windows.append(
+                        ResolvedWindow(
+                            canonical, project, piece, None, "shadowed", shadow.shadowed_by
+                        )
+                    )
+                    claimed.append(piece)
+
+        for source in self.site_sources(canonical):
+            for piece in subtract_all(source.window, tuple(claimed)):
+                windows.append(ResolvedWindow(canonical, project, piece, source, "site"))
+                claimed.append(piece)
+
+        for gap in subtract_all(ALWAYS, tuple(claimed)):
+            windows.append(ResolvedWindow(canonical, project, gap, None, "unmapped"))
+
+        return tuple(sorted(windows, key=lambda w: w.window))
 
 
 def _normalised_extract(extract: str | None) -> str:
@@ -746,15 +1191,17 @@ def _normalised_extract(extract: str | None) -> str:
 
 
 def resolve(field_map: FieldMap) -> Resolution:
-    """Apply the three precedence rules to a parsed mapping.
+    """Apply the four precedence rules to a parsed mapping.
 
     Everything is sorted or ordinal-keyed, so the same file always resolves to
     the same expressions - a pipeline whose column definitions depended on dict
     iteration order would rebuild tables for no reason.
     """
     problems = list(field_map.problems)
-    site: dict[str, ResolvedSource] = {}
-    by_project: dict[str, dict[str, ResolvedSource]] = defaultdict(dict)
+    site: dict[str, list[ResolvedSource]] = defaultdict(list)
+    by_project: dict[str, dict[str, list[ResolvedSource]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
 
     for field in field_map.fields:
         for source in field.sources:
@@ -762,109 +1209,237 @@ def resolve(field_map: FieldMap) -> Resolution:
             if error is not None:
                 problems.append(error)
                 continue
+            if source.window.is_empty:
+                continue  # reported at parse time; a dead rule earns no branch
 
             if source.is_site_wide:
-                if field.name in site:
+                clash = _overlapping(site[field.name], source.window)
+                if clash is not None:
                     problems.append(
                         MappingProblem(
                             SEVERITY_WARNING,
                             "duplicate_site_source",
-                            f"{field.name!r} has more than one '*' source; "
-                            f"{site[field.name].field_id} is used and {source.field_id} "
-                            "is ignored. Scope one of them to the projects it applies to.",
+                            f"{field.name!r} has two '*' sources in force at the same "
+                            f"time - {clash.field_id} {clash.window.describe()} and "
+                            f"{source.field_id} {source.window.describe()}. "
+                            f"{clash.field_id} is used and {source.field_id} is ignored. "
+                            "Scope one of them to the projects it applies to, or give "
+                            "them `effective_from`/`effective_until` bounds that do not "
+                            "overlap.",
                             canonical_name=field.name,
                             field_id=source.field_id,
                         )
                     )
                     continue
-                site[field.name] = ResolvedSource(
-                    field.name, source.field_id, source.extract, sql, "site"
+                site[field.name].append(
+                    ResolvedSource(
+                        field.name, source.field_id, source.extract, sql, "site", source.window
+                    )
                 )
                 continue
 
             for project in source.projects:
-                existing = by_project[project].get(field.name)
-                if existing is not None:
+                clash = _overlapping(by_project[project][field.name], source.window)
+                if clash is not None:
                     problems.append(
                         MappingProblem(
                             SEVERITY_WARNING,
                             "duplicate_project_scope",
-                            f"{field.name!r} is mapped twice for project {project}; "
-                            f"{existing.field_id} is used and {source.field_id} is ignored.",
+                            f"{field.name!r} is mapped twice for project {project} in "
+                            f"force at the same time - {clash.field_id} "
+                            f"{clash.window.describe()} and {source.field_id} "
+                            f"{source.window.describe()}. {clash.field_id} is used and "
+                            f"{source.field_id} is ignored. Give them "
+                            "`effective_from`/`effective_until` bounds that do not "
+                            "overlap if this was a migration.",
                             canonical_name=field.name,
                             project_key=project,
                             field_id=source.field_id,
                         )
                     )
                     continue
-                by_project[project][field.name] = ResolvedSource(
-                    field.name, source.field_id, source.extract, sql, "project", project
+                by_project[project][field.name].append(
+                    ResolvedSource(
+                        field.name,
+                        source.field_id,
+                        source.extract,
+                        sql,
+                        "project",
+                        source.window,
+                        project,
+                    )
                 )
 
-    shadowed = _shadowing(field_map, site, by_project, problems)
-    _report_equal_specificity_claims(field_map, site, by_project, problems)
+    ordered_site = {name: _chain(rules) for name, rules in sorted(site.items())}
+    ordered_projects = {
+        project: {name: _chain(rules) for name, rules in sorted(fields.items())}
+        for project, fields in sorted(by_project.items())
+    }
 
-    return Resolution(
+    shadowed = _shadowing(field_map, ordered_site, ordered_projects, problems)
+    _report_equal_specificity_claims(field_map, ordered_site, ordered_projects, problems)
+
+    resolution = Resolution(
         field_map=field_map,
-        by_project={p: dict(sorted(m.items())) for p, m in sorted(by_project.items())},
-        site=dict(sorted(site.items())),
+        by_project=ordered_projects,
+        site=ordered_site,
         shadowed=shadowed,
         problems=tuple(problems),
     )
+    # Last, because it is the only check phrased over the resolved timelines
+    # rather than over the rules that built them.
+    return replace(
+        resolution,
+        problems=resolution.problems + tuple(_report_uncovered_windows(resolution)),
+    )
+
+
+def _report_uncovered_windows(resolution: Resolution) -> list[MappingProblem]:
+    """A stretch between two rules that neither of them covers.
+
+    The other half of making disjoint windows legal. Two rules that overlap are
+    still a `duplicate_*` warning; two that were *meant* to meet and do not leave
+    a band of observation time where the column is NULL, and before this check
+    that band had no diagnostic at all - which is the failure the mapping-error
+    table exists to prevent, arrived at from the other direction.
+
+    Only **interior** gaps. A timeline that starts or ends unmapped is a rule
+    introduced or retired, which is ordinary: a custom field created last March
+    has no rule covering the payloads from February, and `effective_until` with
+    nothing after it is how a field is decommissioned. Neither is distinguishable
+    from intent, and warning about them would put a standing row on every correct
+    file. A hole with a rule on *both* sides is not ambiguous - it is two dates
+    that were supposed to be one.
+    """
+    problems: list[MappingProblem] = []
+    seen: set[tuple[str, Window]] = set()
+
+    for field in resolution.field_map.fields:
+        for project in (None, *resolution.named_projects):
+            timeline = resolution.timeline(field.name, project)
+            for index, resolved in enumerate(timeline):
+                if resolved.resolution != "unmapped":
+                    continue
+                if index == 0 or index == len(timeline) - 1:
+                    continue
+                # A named project falling back to the `*` rules inherits the site
+                # timeline's holes; report each hole once, where it is defined.
+                key = (field.name, resolved.window)
+                if key in seen:
+                    continue
+                seen.add(key)
+                where = f"project {project}" if project else "every project"
+                problems.append(
+                    MappingProblem(
+                        SEVERITY_WARNING,
+                        "uncovered_window",
+                        f"{field.name!r} has no rule in force {resolved.window.describe()} "
+                        f"in {where}, but has one on either side of it - so the column is "
+                        "NULL for every payload bronze observed in that band, and only "
+                        "that band. Two windows that were meant to hand over should name "
+                        "the same instant: the bounds are half-open, so "
+                        "`effective_until: X` and `effective_from: X` meet exactly.",
+                        canonical_name=field.name,
+                        project_key=project,
+                    )
+                )
+    return problems
+
+
+def _chain(rules: list[ResolvedSource]) -> tuple[ResolvedSource, ...]:
+    """One scope's rules, chronologically. Guaranteed non-overlapping by `resolve`."""
+    return tuple(sorted(rules, key=lambda r: r.window))
+
+
+def _overlapping(rules: list[ResolvedSource], window: Window) -> ResolvedSource | None:
+    """The already-accepted rule this window collides with, if any.
+
+    The check that turns "a canonical name may have one rule per scope" into "one
+    rule per scope *per instant*" - which is what makes a cutover expressible at
+    all, and still refuses the case the old rule existed for: two rules that are
+    both in force, where nothing decides between them.
+    """
+    return next((rule for rule in rules if rule.window.overlaps(window)), None)
 
 
 def _shadowing(
     field_map: FieldMap,
-    site: dict[str, ResolvedSource],
-    by_project: dict[str, dict[str, ResolvedSource]],
+    site: dict[str, tuple[ResolvedSource, ...]],
+    by_project: dict[str, dict[str, tuple[ResolvedSource, ...]]],
     problems: list[MappingProblem],
-) -> dict[str, dict[str, str]]:
+) -> dict[str, dict[str, tuple[Shadow, ...]]]:
     """Rule 2: a named claim on a field id displaces another field's `*` claim.
 
     Only when both want the *same sub-path* - `story_points` and `tshirt_size`
     both reading the whole of `customfield_11016` is a genuine conflict, while
     `sprint_ids` (`$[*].id`) and `sprint_names` (`$[*].name`) are not.
 
-    An `info` row goes out for every displacement. It is not an error - it is
-    usually exactly what the file intended - but "story_points is NULL in OPS"
-    is otherwise indistinguishable from a broken mapping, and this is the row
-    that tells you which it is.
+    **And only while both are in force.** A shadow is the intersection of the two
+    windows, minus any stretch where the displaced field has a named rule of its
+    own here - it is not falling back to `*` then, so there is nothing to
+    displace. A claim that expires stops shadowing at that instant and the
+    displaced column starts resolving again, which is what makes a per-project
+    field migration expressible without also freezing every other field the
+    project claims.
+
+    An `info` row goes out for every displacement, and names the window when
+    there is one. It is not an error - it is usually exactly what the file
+    intended - but "story_points is NULL in OPS" is otherwise indistinguishable
+    from a broken mapping, and this is the row that tells you which it is.
     """
-    shadowed: dict[str, dict[str, str]] = defaultdict(dict)
+    shadowed: dict[str, dict[str, list[Shadow]]] = defaultdict(lambda: defaultdict(list))
     order = {f.name: f.ordinal for f in field_map.fields}
 
     for project in sorted(by_project):
         overrides = by_project[project]
         for winner in sorted(overrides, key=lambda n: order.get(n, 0)):
-            claim = (overrides[winner].field_id, _normalised_extract(overrides[winner].extract))
-            for loser, site_source in sorted(site.items(), key=lambda kv: order.get(kv[0], 0)):
-                if loser == winner or loser in overrides:
-                    # A canonical field with its own named rule here is not
-                    # falling back to its '*' rule, so there is nothing to shadow.
-                    continue
-                if (site_source.field_id, _normalised_extract(site_source.extract)) != claim:
-                    continue
-                shadowed[loser][project] = winner
-                problems.append(
-                    MappingProblem(
-                        SEVERITY_INFO,
-                        "shadowed_by_project_rule",
-                        f"{loser!r} is NULL in project {project}: its '*' rule reads "
-                        f"{site_source.field_id}, which {winner!r} claims for {project} "
-                        "specifically. This is the precedence rule working as intended - "
-                        f"remove the {winner!r} rule if it was not.",
-                        canonical_name=loser,
-                        project_key=project,
-                        field_id=site_source.field_id,
-                    )
-                )
-    return {name: dict(sorted(projects.items())) for name, projects in sorted(shadowed.items())}
+            for claim in overrides[winner]:
+                claimed = (claim.field_id, _normalised_extract(claim.extract))
+                for loser in sorted(site, key=lambda n: order.get(n, 0)):
+                    if loser == winner:
+                        continue
+                    own = tuple(rule.window for rule in overrides.get(loser, ()))
+                    for site_source in site[loser]:
+                        if (
+                            site_source.field_id,
+                            _normalised_extract(site_source.extract),
+                        ) != claimed:
+                            continue
+                        overlap = claim.window.intersect(site_source.window)
+                        if overlap.is_empty:
+                            continue
+                        for piece in subtract_all(overlap, own):
+                            shadowed[loser][project].append(
+                                Shadow(loser, project, winner, site_source.field_id, piece)
+                            )
+                            problems.append(
+                                MappingProblem(
+                                    SEVERITY_INFO,
+                                    "shadowed_by_project_rule",
+                                    f"{loser!r} is NULL in project {project} "
+                                    f"{piece.describe()}: its '*' rule reads "
+                                    f"{site_source.field_id}, which {winner!r} claims "
+                                    f"for {project} specifically. This is the precedence "
+                                    "rule working as intended - remove the "
+                                    f"{winner!r} rule if it was not.",
+                                    canonical_name=loser,
+                                    project_key=project,
+                                    field_id=site_source.field_id,
+                                )
+                            )
+    return {
+        name: {
+            project: tuple(sorted(shadows, key=lambda s: s.window))
+            for project, shadows in sorted(projects.items())
+        }
+        for name, projects in sorted(shadowed.items())
+    }
 
 
 def _report_equal_specificity_claims(
     field_map: FieldMap,
-    site: dict[str, ResolvedSource],
-    by_project: dict[str, dict[str, ResolvedSource]],
+    site: dict[str, tuple[ResolvedSource, ...]],
+    by_project: dict[str, dict[str, tuple[ResolvedSource, ...]]],
     problems: list[MappingProblem],
 ) -> None:
     """Two canonical fields wanting the same sub-path at the *same* specificity.
@@ -873,27 +1448,44 @@ def _report_equal_specificity_claims(
     same bytes, which is well-defined but almost never intended. A warning rather
     than an error: the pipeline still runs, and the row says which two names to
     look at.
+
+    Windows narrow it the same way they narrow shadowing: two names reading one
+    field id in windows that never overlap are a handover, not an ambiguity, and
+    reporting it would put a standing warning on the file that describes a
+    migration correctly.
     """
 
     order = {f.name: f.ordinal for f in field_map.fields}
 
-    def check(claims: dict[str, ResolvedSource], project: str | None) -> None:
-        grouped: dict[tuple[str, str], list[str]] = defaultdict(list)
-        for name, source in claims.items():
-            grouped[(source.field_id, _normalised_extract(source.extract))].append(name)
-        for (field_id, extract), names in sorted(grouped.items()):
-            if len(names) < 2:
+    def check(claims: dict[str, tuple[ResolvedSource, ...]], project: str | None) -> None:
+        grouped: dict[tuple[str, str], list[ResolvedSource]] = defaultdict(list)
+        for rules in claims.values():
+            for rule in rules:
+                grouped[(rule.field_id, _normalised_extract(rule.extract))].append(rule)
+        for (field_id, extract), rules in sorted(grouped.items()):
+            clashing = {
+                rule.canonical_name: rule
+                for rule in rules
+                for other in rules
+                if other.canonical_name != rule.canonical_name
+                and rule.window.overlaps(other.window)
+            }
+            if len(clashing) < 2:
                 continue
-            ordered = sorted(names, key=lambda n: order.get(n, 0))
+            ordered = sorted(clashing, key=lambda n: order.get(n, 0))
             where = f"project {project}" if project else "every project"
+            when = clashing[ordered[0]].window
+            at_once = f" at once {when.describe()}" if when.is_bounded else ""
             problems.append(
                 MappingProblem(
                     SEVERITY_WARNING,
                     "ambiguous_claim",
                     f"{', '.join(repr(n) for n in ordered)} all read "
-                    f"{field_id}{extract or ''} in {where}. Both columns are published "
-                    "and both hold the same value; scope one of them, or give them "
-                    "different `extract` paths if they were meant to read different parts.",
+                    f"{field_id}{extract or ''} in {where}{at_once}. Both columns are "
+                    "published and both hold the same value; scope one of them, give "
+                    "them different `extract` paths if they were meant to read different "
+                    "parts, or bound them with `effective_from`/`effective_until` if one "
+                    "replaced the other.",
                     canonical_name=ordered[0],
                     project_key=project,
                     field_id=field_id,
@@ -1163,107 +1755,225 @@ def _in_list(values: list[str] | tuple[str, ...]) -> str:
     return ", ".join(_sql_literal(v) for v in values)
 
 
+def _when(projects: tuple[str, ...] | None, window: Window, then: str) -> str:
+    """One `WHEN` of a canonical column's `CASE`, over project and observation time.
+
+    Both tests are optional and both are literals, so a branch narrows on
+    whichever of the two the rule actually scoped. Nothing here reads
+    `current_timestamp()`: a window is a fixed instant baked into the expression
+    at graph-build time, which is what keeps the column definition stable between
+    pipeline updates - a definition that changed with the wall clock would look
+    to Lakeflow like an edited graph on every run.
+    """
+    tests = []
+    if projects:
+        tests.append(f"project_key IN ({_in_list(projects)})")
+    predicate = window_sql(window)
+    if predicate:
+        tests.append(predicate)
+    return f"WHEN {' AND '.join(tests)} THEN {then}"
+
+
 def column_sql(resolution: Resolution, field: CanonicalField) -> str:
-    """The single expression that resolves one canonical column, for all projects.
+    """The single expression that resolves one canonical column, everywhere and always.
 
     Project scoping is a `CASE` on `project_key` rather than a join, because the
     branches are known when the graph is built - the file names the projects, and
     `*` is the `ELSE`. That keeps the standardisation a projection: no shuffle, no
     dependency on the project dimension, and the same expression works over the
     current issue snapshot and over historical payloads in the SCD2 build.
+
+    A rule's window is tested in the same `CASE`, against `_extracted_at`, and for
+    the same reason: it is a literal at build time, so scoping a rule *in time*
+    costs a comparison and buys the one thing this layer cannot otherwise do -
+    re-read a payload landed before a Jira field migration and resolve it the way
+    it resolved then. Without it, simplifying the file after the migration
+    silently rewrites history on the next full refresh: the old field is no longer
+    read, every pre-migration payload standardises to NULL, and because the digest
+    is built from these columns the SCD2 **row set** changes and not just a column.
+
+    Branch order is precedence order - named rules, then shadows, then the `*`
+    rules - and within each group the windows are disjoint, so at most one branch
+    can match and the `CASE` is a lookup rather than a sequence of overrides.
+
+    A tombstone still standardises to NULL on every branch, which is what
+    `apply_as_deletes` needs, and it is worth knowing *why* now that a branch can
+    be taken without a project test. It carries no payload, so `project_key` is
+    NULL and a project branch is skipped; a purely temporal branch **is** taken,
+    since `_extracted_at` is set on a tombstone, but its `THEN` reads the payload
+    and yields NULL anyway, and a shadow branch is already a typed NULL. That held
+    by accident before and holds by construction now: every `THEN` this builder
+    emits is either a read of `payload` or `CAST(NULL AS ...)`.
     """
     branches: list[str] = []
 
-    # Named-project rules first, grouped so N projects sharing an expression
-    # produce one branch rather than N.
-    per_expression: dict[str, list[str]] = defaultdict(list)
+    # Named-project rules first, grouped so N projects sharing an expression *and*
+    # a window produce one branch rather than N.
+    per_claim: dict[tuple[str, Window], list[str]] = defaultdict(list)
     for project in sorted(resolution.by_project):
-        source = resolution.by_project[project].get(field.name)
-        if source is not None:
-            per_expression[source.sql].append(project)
-    for sql, projects in sorted(per_expression.items(), key=lambda kv: kv[1]):
-        branches.append(f"WHEN project_key IN ({_in_list(projects)}) THEN {sql}")
+        for source in resolution.project_sources(field.name, project):
+            per_claim[(source.sql, source.window)].append(project)
+    for (sql, window), projects in sorted(per_claim.items(), key=lambda kv: (kv[1], kv[0][1])):
+        branches.append(_when(tuple(projects), window, sql))
 
-    # Then the projects where another canonical field took the field id.
-    shadowed = sorted(resolution.shadowed.get(field.name, {}))
-    if shadowed:
-        branches.append(
-            f"WHEN project_key IN ({_in_list(shadowed)}) THEN CAST(NULL AS {field.spark_type})"
-        )
+    # Then the projects where another canonical field took the field id, grouped
+    # the same way: one branch per window, however many projects share it.
+    per_shadow: dict[Window, list[str]] = defaultdict(list)
+    for project, shadows in sorted(resolution.shadowed.get(field.name, {}).items()):
+        for shadow in shadows:
+            per_shadow[shadow.window].append(project)
+    for window, projects in sorted(per_shadow.items(), key=lambda kv: (sorted(kv[1]), kv[0])):
+        branches.append(_when(tuple(sorted(projects)), window, f"CAST(NULL AS {field.spark_type})"))
 
-    site = resolution.site.get(field.name)
-    default = site.sql if site is not None else f"CAST(NULL AS {field.spark_type})"
+    # Finally the `*` rules. At most one of them can be unbounded - an unbounded
+    # window overlaps every other, so a second would have been dropped as a
+    # duplicate - and that one is the `ELSE`. When every `*` rule is bounded the
+    # `ELSE` is a typed NULL, which is also what a payload with no `_extracted_at`
+    # at all lands on: outside every window is genuinely "no rule said".
+    default = f"CAST(NULL AS {field.spark_type})"
+    for source in resolution.site_sources(field.name):
+        if source.window.is_bounded:
+            branches.append(_when(None, source.window, source.sql))
+        else:
+            default = source.sql
+
     if not branches:
         return default
     return "CASE " + " ".join(branches) + f" ELSE {default} END"
 
 
-#: `spark.createDataFrame` takes these as-is; every column after the first three
-#: is NULL when the canonical field has no site-wide rule.
-MappingRow = tuple[str | None, str | None, str | None, str | None, str | None, str | None]
+#: `spark.createDataFrame` takes these as-is. Three frames rather than the two
+#: there used to be, because a window splits what was one answer per (field,
+#: project) into a *timeline* - consecutive, non-overlapping stretches covering
+#: all of time - and the field's own name, type and description do not repeat per
+#: stretch. So: one catalogue frame at field grain, and two window frames.
+#:
+#: A mapping with no `effective_*` bound anywhere emits exactly one window per
+#: scope, and the timeline grain collapses back to the old one.
+MappingRow = tuple[Any, ...]
+
+#: The Spark schemas, beside the builders that fill them so a column added to one
+#: cannot be forgotten in the other. Same argument as `schema.PROBLEM_SCHEMA`: a
+#: schema string is not Spark, and this module stays importable without it.
+FIELD_SCHEMA = "canonical_name string, canonical_type string, description string"
+
+#: What a canonical column reads over one stretch of observation time, and why.
+#: Shared by both window frames; the project one prefixes `project_key`.
+_WINDOW_COLUMNS = (
+    "canonical_name string, field_id string, extract string, sql_expression string, "
+    "effective_from timestamp, effective_until timestamp, "
+    "resolution string, shadowed_by string"
+)
+SITE_SCHEMA = _WINDOW_COLUMNS
+PROJECT_SCHEMA = _WINDOW_COLUMNS.replace(
+    "canonical_name string,", "canonical_name string, project_key string,", 1
+)
 
 
-def mapping_catalogue_rows(resolution: Resolution) -> list[MappingRow]:
-    """One row per canonical field: name, type, description, and the `*` rule.
+def _window_row(resolved: ResolvedWindow) -> tuple[Any, ...]:
+    """One stretch: what is read, when, and why. `None` where nothing resolves.
 
-    Feeds the silver mapping table, which cross-joins this against the project
-    dimension to show what each canonical field resolves to in each project.
+    The window comes back out with its open ends as NULL rather than as year 1
+    and year 9999 - "this rule has always applied" is what a reader of the table
+    is asking, and a sentinel date makes them work it out.
     """
-    rows = []
+    source = resolved.source
+    return (
+        source.field_id if source else None,
+        source.extract if source else None,
+        source.sql if source else None,
+        resolved.window.from_or_none,
+        resolved.window.until_or_none,
+        resolved.resolution,
+        resolved.shadowed_by,
+    )
+
+
+def mapping_field_rows(resolution: Resolution) -> list[MappingRow]:
+    """One row per canonical field: the name, the type and what it means.
+
+    Everything about a canonical column that does not change with the project or
+    with the calendar, so it is stated once and joined on rather than repeated
+    across every window of every project.
+    """
+    return [
+        (field.name, field.type, field.description) for field in resolution.field_map.fields
+    ]
+
+
+def mapping_site_rows(resolution: Resolution) -> list[MappingRow]:
+    """The `*` timeline of each canonical field.
+
+    The answer for every project the file does *not* name - which is what the
+    mapping table cross-joins it against. Named projects get
+    `mapping_project_rows` instead, which already carries their whole answer
+    including the stretches where they fall back to these same `*` rules.
+    """
+    rows: list[MappingRow] = []
     for field in resolution.field_map.fields:
-        site = resolution.site.get(field.name)
-        rows.append(
-            (
-                field.name,
-                field.type,
-                field.description,
-                site.field_id if site else None,
-                site.extract if site else None,
-                site.sql if site else None,
-            )
-        )
+        for resolved in resolution.timeline(field.name, None):
+            rows.append((field.name, *_window_row(resolved)))
     return rows
 
 
-def mapping_override_rows(resolution: Resolution) -> list[MappingRow]:
-    """One row per (canonical field, named project): the override, or the shadow.
+def mapping_project_rows(resolution: Resolution) -> list[MappingRow]:
+    """The complete timeline of every canonical field in every project the file names.
 
-    A shadow row carries no field id - that is the point, the column is NULL
-    there - and names the canonical field that took it instead.
+    Every window, not only the overridden ones: a project that overrides
+    `story_points` until a cutover and falls back to the `*` rule afterwards has
+    both stretches here, labelled `project` and `site`, because "which field backs
+    this column in IOS" stopped having one answer the moment a window appeared.
+    A `shadowed` window carries no field id - that is the point, the column is
+    NULL then - and names the canonical field that took it instead.
     """
-    rows = []
-    for project in sorted(resolution.by_project):
-        for name, source in sorted(resolution.by_project[project].items()):
-            rows.append((name, project, source.field_id, source.extract, source.sql, None))
-    for name, projects in sorted(resolution.shadowed.items()):
-        for project, winner in sorted(projects.items()):
-            rows.append((name, project, None, None, None, winner))
+    rows: list[MappingRow] = []
+    for project in resolution.named_projects:
+        for field in resolution.field_map.fields:
+            for resolved in resolution.timeline(field.name, project):
+                rows.append((field.name, project, *_window_row(resolved)))
     return rows
 
 
 __all__ = [
     "ADF_MAX_DEPTH",
+    "ALWAYS",
+    "BOUND_KEYS",
+    "FIELD_SCHEMA",
     "KNOWN_ENVIRONMENTS",
+    "MAX_INSTANT",
+    "MIN_INSTANT",
+    "OBSERVED_AT",
+    "PROJECT_SCHEMA",
     "SCD2_TABLE",
     "SEVERITY_ERROR",
     "SEVERITY_INFO",
     "SEVERITY_WARNING",
+    "SITE_SCHEMA",
+    "SOURCE_KEYS",
     "CanonicalField",
     "FieldMap",
     "MappingProblem",
     "Resolution",
     "ResolvedSource",
+    "ResolvedWindow",
+    "Shadow",
     "Source",
+    "Window",
     "adf_text_sql",
     "column_sql",
     "expression_for",
+    "instant_sql",
     "is_supported_type",
     "load_field_map",
-    "mapping_catalogue_rows",
-    "mapping_override_rows",
+    "mapping_field_rows",
+    "mapping_project_rows",
+    "mapping_site_rows",
+    "parse_instant",
     "parse_path",
     "pluck_sql",
     "read_sql",
     "resolve",
     "resolve_field_map_path",
+    "subtract_all",
+    "window_sql",
 ]

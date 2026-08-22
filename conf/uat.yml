@@ -11,6 +11,9 @@
 # problem this file was supposed to solve. `check_name = 'unknown_field_id'` in
 # silver_field_mapping_error is the check that catches an id copied over from
 # another environment by mistake.
+#
+# A field migration on the UAT site is bounded here and nowhere else -- each site
+# cuts over on its own date -- and docs/silver.md 2.6 is the procedure.
 
 mapping_version: 1
 environment: uat

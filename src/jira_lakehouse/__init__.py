@@ -9,8 +9,9 @@ Two runtimes share this package, which is why it is laid out the way it is:
     `jira-extract` entry point.
 
 ``silver/``
-    The silver layer's vocabulary: `conf/<env>.yml` parsing and precedence
-    (`silver.fieldmap`), the standardised column set (`silver.schema`), the
+    The silver layer's vocabulary: `conf/<env>.yml` parsing, precedence and the
+    windows that scope a rule in time (`silver.fieldmap`), the standardised
+    column set (`silver.schema`), the
     dimension projections (`silver.reference`) and the rules for reading an
     append-only bronze table as "current" (`silver.sources`). Importable without
     a `spark`, which is what makes all four unit-testable.

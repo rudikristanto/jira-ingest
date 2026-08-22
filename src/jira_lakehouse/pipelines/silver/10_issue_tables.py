@@ -35,6 +35,38 @@ stale mapping makes the **row set** wrong rather than a column. Any edit to
 `issue_scd2.tracked_columns` does the same. Edit the mapping, deploy,
 full-refresh both.
 
+What a full refresh costs when a Jira field moved
+-------------------------------------------------
+The refresh above replays every payload bronze ever landed through *today's*
+mapping - which is exactly what makes a mapping edit dangerous after a Jira admin
+consolidates a custom field. Simplify the file to name only the new field id and
+the replay reads it out of payloads that never carried it: the column is NULL
+across the whole pre-migration history, and on this table the digest goes with it,
+so the *versions* are lost too. `effective_from`/`effective_until` on the old rule
+are what make the refresh safe - each payload resolves through the rule that was
+in force when it was read. See `fieldmap`, rule 4.
+
+Three consequences of that, none of them obvious:
+
+* **A boundary is not automatically a version.** The digest moves only if the two
+  field ids hold *different values* for that issue. A migration that copies the
+  values across resolves identically on both sides and opens nothing at all. One
+  that does not is a genuine change in what we observed, and a version is the
+  honest answer.
+* **A version opened by a boundary can have a zero-length interval.** The payload
+  that crosses it is a re-*observation*, not an edit, so its `updated` has not
+  moved - and the interval is dated from business time (`SEQUENCE` below). The
+  closing version's `valid_to_at` then equals its own `valid_from_at`.
+  `interval_is_ordered` passes on equality and will not flag it.
+* **`silver_issue_current` stays mixed, and that is correct.** Each merged row
+  carries the values computed from *its own* payload's `_extracted_at`, and
+  incremental extraction never re-lands an issue nobody edited. So after a cutover
+  a dormant issue keeps resolving through the retired rule - reading the field
+  that payload actually carried, which is the best answer available for it. No
+  silver refresh changes that, because it replays the same payloads; only a full
+  re-*extract* (`extract/full.py`) gives those issues a post-migration payload to
+  standardise.
+
 Why AUTO CDC and not a window over the stream
 ---------------------------------------------
 The interval is the reason. `valid_to_at` and `is_current` are retroactive edits
@@ -153,7 +185,32 @@ AUDIT = list(S.AUDIT_COLUMNS)
 #: The audit tail with `_op` in front of it. Only the CDC flows' source views use
 #: this: a flow needs the operation to decide a delete, and `except_column_list`
 #: keeps it off the published tables.
+#:
+#: The tail is no longer only traceability. `_extracted_at` rides in it, and where
+#: `conf/<env>.yml` bounds a rule with `effective_from`/`effective_until` the
+#: canonical column's own `CASE` reads it - so narrowing this tuple past that
+#: column stops being a cosmetic choice. `SilverConfig.standardise` refuses it
+#: outright rather than letting Spark raise on a column nobody wrote.
 CDC_AUDIT = ("_op", *S.AUDIT_COLUMNS)
+
+
+def expect_observed_at(fn):
+    """Warn if a payload arrives with no `_extracted_at`, when the mapping reads it.
+
+    Conditional, because the expectation is only meaningful when a window exists.
+    With no bounded rule the column is pure traceability and a NULL costs nothing;
+    with one, a NULL makes every window predicate NULL, the branch is skipped, and
+    the row silently takes the `ELSE` - which is the *post*-cutover rule applied
+    to a payload of unknown vintage. That is the one wrong answer this feature can
+    produce without saying anything, so it says something.
+
+    A warning rather than `expect_or_drop`: the row is still the best record of
+    that issue we have, and every other column on it is right. Dropping it would
+    trade a wrong story-point value for a missing issue.
+    """
+    if not CFG.time_scoped_names:
+        return fn
+    return dp.expect("observed_at_present", f"{S.OBSERVED_AT} IS NOT NULL")(fn)
 
 #: When this state began, and - via the leading pair - which payload we saw last.
 #:
@@ -202,6 +259,7 @@ SEQUENCE = struct(
 @dp.temporary_view(name="issue_changes")
 @dp.expect("issue_key_resolves", "_op = 'D' OR issue_key IS NOT NULL")
 @dp.expect("project_key_resolves", "_op = 'D' OR project_key IS NOT NULL")
+@expect_observed_at
 def issue_changes():
     """Every landed payload, standardised, as a stream into the CDC flow.
 
@@ -257,6 +315,7 @@ dp.create_auto_cdc_flow(
 # mapping change forces on this side does not disturb the spine.
 @dp.temporary_view(name="issue_states")
 @dp.expect("state_is_dated", "coalesce(updated_at, _extracted_at) IS NOT NULL")
+@expect_observed_at
 def issue_states():
     """The same stream, digested, on its way into the SCD2 flow.
 

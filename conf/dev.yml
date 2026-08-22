@@ -9,7 +9,17 @@
 # The bundle picks the file: `field_map_env` in databricks.yml, wired to
 # `jira.field_map_env` in the pipeline configuration. Each target sets it.
 #
-# Precedence, in full (see src/jira_lakehouse/fieldmap.py):
+# A `sources:` entry takes five keys, and only these five -- anything else gets a
+# `warning` row naming it, because a misspelled `effective_until` looks exactly
+# like a correct file:
+#
+#   projects          ["*"], or the project keys the rule applies to
+#   field_id          the Jira custom field it reads
+#   extract           which part of that field's value -- see the examples below
+#   effective_from    when the rule starts applying, inclusive
+#   effective_until   when it stops, exclusive
+#
+# Precedence, in full (see src/jira_lakehouse/silver/fieldmap.py):
 #
 #   1. A named project beats "*".
 #   2. A named project also beats *another* canonical field's "*" -- see
@@ -17,6 +27,22 @@
 #      exists for.
 #   3. Two canonical names may share a field id if they read different parts of
 #      it: sprint_ids and sprint_names below are complementary, not a conflict.
+#   4. All three of the above are read "at that instant". effective_from and
+#      effective_until bound a rule to a half-open window over the payload's
+#      _extracted_at -- when the extractor *read* it, not when Jira last changed
+#      the issue. Two rules on one scope clash only if they are ever in force
+#      together, so disjoint windows are a migration rather than a mistake, and
+#      a named claim shadows a "*" rule only while both apply.
+#
+# Rule 4 is what lets this file be *simplified* after a Jira admin fixes a field
+# discrepancy without rewriting history. Bronze keeps every payload the extractor
+# ever wrote and silver rebuilds from those, so deleting a rule that used to be
+# right makes the next full refresh read the new field out of payloads that never
+# had it -- the column goes NULL across the whole pre-migration history, and
+# because the canonical columns feed the SCD2 state digest, silver_issue_scd2
+# loses the *versions* too and not just the values. Bound the old rule instead
+# and every payload keeps resolving the way it resolved when it was read. See
+# story_points below.
 #
 # Nothing here fails the pipeline. A rule that does not resolve produces a NULL
 # column and a row in the silver mapping-error table, because "six dashboards
@@ -25,6 +51,11 @@
 #
 #   SELECT * FROM main.bronze.silver_field_mapping_error
 #   WHERE severity = 'error' ORDER BY check_name;
+#
+# After a change that adds or moves a window, widen that to
+# `severity IN ('error', 'warning')`: an ignored key and a pair of rules that
+# overlap are both warnings, and both mean the cutover is not doing what the
+# file says it does.
 
 mapping_version: 1
 environment: dev
@@ -57,10 +88,28 @@ canonical_fields:
     sources:
       - projects: ["*"]
         field_id: customfield_11016
-      # Mobile teams migrated to a separate field and never backfilled the old
-      # one, so a global rule would return NULL for every mobile issue.
+      # Mobile teams had migrated to a separate field, so until the admin brought
+      # them back onto customfield_11016 a global rule returned NULL for every
+      # mobile issue.
+      #
+      # The window, not a deletion, is what keeps the history right. Bronze still
+      # holds every mobile payload landed before the cutover, and in those the
+      # points are in customfield_11230 and customfield_11016 is empty; drop this
+      # rule and the next full refresh reads story_points as NULL for all of it.
+      # Bounded, the rule applies to exactly the payloads it was ever true for.
+      #
+      # The instant is a moment in the gap between two extractor runs, so no run
+      # straddles it. Find one:
+      #
+      #   SELECT max(_extracted_at) FROM main.bronze.bronze_issues
+      #   WHERE payload:fields.customfield_11230 IS NOT NULL;
+      #
+      # Because the admin copied the existing values across rather than starting
+      # the new field empty, the digest is the same either side of the boundary
+      # and the cutover opens no version in silver_issue_scd2 at all.
       - projects: ["IOS", "AND"]
         field_id: customfield_11230
+        effective_until: "2026-08-20T00:00:00Z"
 
   - name: sprint_ids
     type: array<bigint>

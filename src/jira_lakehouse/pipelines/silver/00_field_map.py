@@ -4,17 +4,30 @@ Two tables, and they are the first thing to look at when a silver column is
 unexpectedly NULL:
 
 ``silver_field_mapping``
-    One row per (canonical field, project). What `conf/<env>.yml` actually
-    resolved to here - which Jira field id backs `story_points` in project OPS,
-    whether that came from a named rule, the `*` rule, or was shadowed by another
-    canonical field, and the SQL the standardisation is running.
+    One row per (canonical field, project, **window**). What `conf/<env>.yml`
+    actually resolved to here - which Jira field id backs `story_points` in
+    project OPS, whether that came from a named rule, the `*` rule, or was
+    shadowed by another canonical field, and the SQL the standardisation is
+    running.
+
+    The window is the grain a reader has to notice. A `sources:` entry may carry
+    `effective_from`/`effective_until`, so "which field backs this column here"
+    stopped having one answer: a project that read one custom field until a Jira
+    field migration and another one after it has **two rows**, with
+    `effective_until` on the first and `effective_from` on the second, and the
+    bounds are NULL where a rule has always applied. Filter to the rule in force
+    now with::
+
+        WHERE (effective_from  IS NULL OR effective_from  <= current_timestamp())
+          AND (effective_until IS NULL OR effective_until >  current_timestamp())
 
 ``silver_field_mapping_error``
     One row per problem. Static problems come from the file itself - a duplicate
-    name, an unparseable `extract`, a tracked column that is not a column. The
-    interesting ones need Jira: **a field id that does not exist on this site**,
-    which is what a rule copied between environments looks like, a project the
-    site does not have, and a declared type Jira disagrees with.
+    name, an unparseable `extract`, a misspelled key on a `sources:` entry, a
+    tracked column that is not a column. The interesting ones need Jira: **a field
+    id that does not exist on this site**, which is what a rule copied between
+    environments looks like, a project the site does not have, and a declared type
+    Jira disagrees with.
 
 Neither table stops the pipeline. A configuration mistake produces a NULL column
 and a row here, because the failure being guarded against is a promotion to
@@ -27,8 +40,12 @@ from pyspark import pipelines as dp
 from jira_lakehouse.naming import silver_namer
 from jira_lakehouse.silver import schema as S
 from jira_lakehouse.silver.fieldmap import (
-    mapping_catalogue_rows,
-    mapping_override_rows,
+    FIELD_SCHEMA,
+    PROJECT_SCHEMA,
+    SITE_SCHEMA,
+    mapping_field_rows,
+    mapping_project_rows,
+    mapping_site_rows,
 )
 
 silver_name = silver_namer(spark)  # noqa: F821
@@ -46,14 +63,9 @@ PROJECTS = silver_name("projects")
 # this deployment. The `S.` prefix is what keeps the two apart in these modules.
 FIELD_MAPPING = silver_name(S.FIELD_MAPPING)
 
-CATALOGUE_SCHEMA = (
-    "canonical_name string, canonical_type string, description string, "
-    "site_field_id string, site_extract string, site_sql string"
-)
-OVERRIDE_SCHEMA = (
-    "canonical_name string, project_key string, override_field_id string, "
-    "override_extract string, override_sql string, shadowed_by string"
-)
+# Named only to be quoted in the retired-field message below, which tells the
+# reader which table is still resolving the payloads the expired rule covers.
+ISSUE_SCD2 = silver_name(S.ISSUE_SCD2)
 
 #: Every problem row, whatever produced it, is shaped like this before the
 #: environment stamp goes on. Keeping the shape in one place is what lets the
@@ -127,37 +139,91 @@ def _stamped(problems):
 # ---------------------------------------------------------------------------
 
 
+#: What the project dimension contributes to the grid. Spelled out rather than
+#: taken off the frame, because the two branches of the union below have to
+#: select the same columns in the same order and reading them back off a
+#: DataFrame makes that depend on a shape defined thirty lines away.
+PROJECT_DIM_COLUMNS = ["project_id", "project_key", "project_name", "is_archived"]
+
+#: The columns a window frame contributes, in the order both of them declare
+#: them. Named once so the two branches of the union below cannot drift - they
+#: are `unionByName`d, but a column silently missing from one side is an error
+#: worth having a single list to check against.
+WINDOW_COLUMNS = [
+    "canonical_name",
+    "field_id",
+    "extract",
+    "sql_expression",
+    "effective_from",
+    "effective_until",
+    "resolution",
+    "shadowed_by",
+]
+
+#: The union's column set: the grid, then what resolved on it.
+GRID_COLUMNS = PROJECT_DIM_COLUMNS + WINDOW_COLUMNS
+
+#: Whether a row is the rule in force at read time. The mapping table carries
+#: every window a rule ever had, so almost every question about "the mapping"
+#: means this subset - and an expired rule is not a broken one, which is what the
+#: `unknown_field_id` check below needs it for.
+IS_CURRENT_RULE = (
+    "(effective_from IS NULL OR effective_from <= current_timestamp()) "
+    "AND (effective_until IS NULL OR effective_until > current_timestamp())"
+)
+
+
 @dp.materialized_view(
     name=FIELD_MAPPING,
     comment=(
-        "One row per (canonical field, project): which Jira custom field backs it "
-        "in this environment, and why. `resolution` is 'project' for a named rule, "
-        "'site' for the '*' rule, 'shadowed' when another canonical field claimed "
-        "the field id for this project, 'unmapped' when nothing resolved."
+        "One row per (canonical field, project, window): which Jira custom field backs "
+        "it in this environment, when, and why. `resolution` is 'project' for a named "
+        "rule, 'site' for the '*' rule, 'shadowed' when another canonical field claimed "
+        "the field id for this project, 'unmapped' when nothing resolved. "
+        "`effective_from`/`effective_until` bound the window over the payload's "
+        "`_extracted_at` and are NULL when the rule has always applied; a field that "
+        "migrated has one row per side of the cutover, so filter to "
+        "`is_current_rule` for the answer that applies to what Jira holds now."
     ),
     cluster_by=["project_key", "canonical_name"],
 )
 def field_mapping():
     # `*` cannot be expanded in Python - the project list lives in Jira - so the
-    # file contributes two small literal frames and the project dimension turns
+    # file contributes three small literal frames and the project dimension turns
     # them into the per-project grid.
-    catalogue = spark.createDataFrame(  # noqa: F821
-        mapping_catalogue_rows(CFG.resolution), CATALOGUE_SCHEMA
+    #
+    # Three, and joined two different ways, because a named project's answer is
+    # no longer "the site rule, unless overridden". With windows it is a timeline
+    # that can hand back and forth between a named rule, a shadow and the `*`
+    # rule, and `Resolution.timeline` has already worked that out per project. So
+    # named projects take their rows whole, and only the projects the file never
+    # mentions are cross-joined against the `*` timeline.
+    fields = spark.createDataFrame(  # noqa: F821
+        mapping_field_rows(CFG.resolution), FIELD_SCHEMA
     )
-    overrides = spark.createDataFrame(  # noqa: F821
-        mapping_override_rows(CFG.resolution), OVERRIDE_SCHEMA
+    site = spark.createDataFrame(mapping_site_rows(CFG.resolution), SITE_SCHEMA)  # noqa: F821
+    named = spark.createDataFrame(  # noqa: F821
+        mapping_project_rows(CFG.resolution), PROJECT_SCHEMA
     )
-    projects = spark.read.table(PROJECTS).selectExpr(  # noqa: F821
-        "project_id", "project_key", "project_name", "is_archived"
-    )
-    fields = spark.read.table(ISSUE_FIELDS).selectExpr(  # noqa: F821
+    projects = spark.read.table(PROJECTS).selectExpr(*PROJECT_DIM_COLUMNS)  # noqa: F821
+    jira_fields = spark.read.table(ISSUE_FIELDS).selectExpr(  # noqa: F821
         "field_id", "field_name AS jira_field_name", "field_type AS jira_field_type"
     )
 
-    resolved = (
-        projects.crossJoin(catalogue)
-        .join(overrides, ["canonical_name", "project_key"], "left")
+    named_keys = named.selectExpr("project_key").distinct()
+    unnamed = projects.join(named_keys, ["project_key"], "left_anti").crossJoin(site)
+    mentioned = projects.join(named, ["project_key"], "inner")
+
+    resolved = unnamed.selectExpr(*GRID_COLUMNS).unionByName(
+        mentioned.selectExpr(*GRID_COLUMNS)
+    )
+
+    return (
+        resolved.join(fields, ["canonical_name"], "left")
+        .join(jira_fields, ["field_id"], "left")
         .selectExpr(
+            f"{ENV} AS environment",
+            f"{VERSION} AS mapping_version",
             "canonical_name",
             "canonical_type",
             "description",
@@ -165,44 +231,19 @@ def field_mapping():
             "project_key",
             "project_name",
             "is_archived",
-            # A shadowed field resolves to nothing on purpose: another canonical
-            # name took the id for this project, so reading it here would apply
-            # the wrong type to the wrong data.
-            "CASE WHEN override_field_id IS NOT NULL THEN override_field_id "
-            "     WHEN shadowed_by IS NOT NULL THEN NULL "
-            "     ELSE site_field_id END AS field_id",
-            "CASE WHEN override_field_id IS NOT NULL THEN override_extract "
-            "     WHEN shadowed_by IS NOT NULL THEN NULL "
-            "     ELSE site_extract END AS extract",
-            "CASE WHEN override_sql IS NOT NULL THEN override_sql "
-            "     WHEN shadowed_by IS NOT NULL THEN NULL "
-            "     ELSE site_sql END AS sql_expression",
-            "CASE WHEN override_field_id IS NOT NULL THEN 'project' "
-            "     WHEN shadowed_by IS NOT NULL THEN 'shadowed' "
-            "     WHEN site_field_id IS NOT NULL THEN 'site' "
-            "     ELSE 'unmapped' END AS resolution",
+            "field_id",
+            "extract",
+            "effective_from",
+            "effective_until",
+            f"{IS_CURRENT_RULE} AS is_current_rule",
+            "resolution",
             "shadowed_by",
+            "jira_field_name",
+            "jira_field_type",
+            "field_id IS NOT NULL AND jira_field_name IS NOT NULL AS field_exists_in_jira",
+            "sql_expression",
+            "current_timestamp() AS resolved_at",
         )
-    )
-    return resolved.join(fields, ["field_id"], "left").selectExpr(
-        f"{ENV} AS environment",
-        f"{VERSION} AS mapping_version",
-        "canonical_name",
-        "canonical_type",
-        "description",
-        "project_id",
-        "project_key",
-        "project_name",
-        "is_archived",
-        "field_id",
-        "extract",
-        "resolution",
-        "shadowed_by",
-        "jira_field_name",
-        "jira_field_type",
-        "field_id IS NOT NULL AND jira_field_name IS NOT NULL AS field_exists_in_jira",
-        "sql_expression",
-        "current_timestamp() AS resolved_at",
     )
 
 
@@ -229,9 +270,18 @@ def field_mapping_error():
     # -- the id does not exist on this site --------------------------------
     # The headline check. A rule promoted from UAT keeps the UAT number, the
     # column silently returns NULL for every issue, and nothing else notices.
-    unknown_field = mapping.where(
-        "field_id IS NOT NULL AND jira_field_name IS NULL"
-    ).selectExpr(
+    #
+    # Split by whether the rule is still in force, because a *retired* rule
+    # pointing at a field this site no longer has is the expected end state, not
+    # a mistake: the admin migrates the field, the mapping bounds the old rule
+    # with `effective_until` so history keeps resolving, and then somebody deletes
+    # the field from Jira. Reporting that at `error` would put a permanent red row
+    # on a mapping that is correct - and a table whose contract is "empty means
+    # healthy" is worth nothing once it holds a standing false positive. So the
+    # expired case is `info`, and says why it is not an error.
+    missing = mapping.where("field_id IS NOT NULL AND jira_field_name IS NULL")
+
+    unknown_field = missing.where(IS_CURRENT_RULE).selectExpr(
         "'error' AS severity",
         "'unknown_field_id' AS check_name",
         "canonical_name",
@@ -241,9 +291,40 @@ def field_mapping_error():
         f"' in project ', project_key, {UNKNOWN_FIELD_HINT}) AS message",
     )
 
+    # A rule can be out of force in two directions, and they mean opposite things,
+    # so the message says which. Expired is the completed-migration case and needs
+    # no action; not-yet-started is either a cutover scheduled ahead of the admin's
+    # work, or a date nobody meant to put in the future.
+    retired_field = missing.where(f"NOT ({IS_CURRENT_RULE})").selectExpr(
+        "'info' AS severity",
+        "'retired_field_id' AS check_name",
+        "canonical_name",
+        "project_key",
+        "field_id",
+        "CASE WHEN effective_until IS NOT NULL AND effective_until <= current_timestamp() "
+        "     THEN concat('canonical field ', canonical_name, ' read ', field_id, "
+        "                 ' in project ', project_key, ' until ', "
+        "                 CAST(effective_until AS STRING), ', and this Jira site no longer "
+        "                 has that field. That is what a completed field migration looks "
+        "                 like: the rule is bounded, so it applies only to payloads bronze "
+        f"                landed while the field existed, and {ISSUE_SCD2} still resolves "
+        "                 them the way it did then. Nothing to fix - delete the rule once "
+        "                 bronze no longer holds a payload from inside its window.') "
+        "     ELSE concat('canonical field ', canonical_name, ' is scheduled to read ', "
+        "                 field_id, ' in project ', project_key, ' from ', "
+        "                 CAST(effective_from AS STRING), ', and this Jira site does not "
+        "                 have that field yet. Fine if the Jira change is still to come - "
+        "                 the rule starts applying on its own, to payloads observed after "
+        "                 that instant, with no deploy. Check the date if it was not.') "
+        "END AS message",
+    )
+
     # -- the project does not exist ----------------------------------------
-    # `mapping` is the file crossed with the project dimension, so a project key
-    # that never appears in it is one Jira does not have.
+    # `mapping` is the file resolved against the project dimension - every project
+    # Jira has, either crossed with the `*` timeline or carrying its own - so a
+    # project key the file names and that never appears there is one Jira does not
+    # have. Still a whole-table `distinct`, unaffected by the window grain: a
+    # project either survived the join or it did not.
     real_projects = mapping.selectExpr("project_key").distinct()
     unknown_project = (
         spark.createDataFrame(  # noqa: F821
@@ -268,8 +349,16 @@ def field_mapping_error():
     # rule that selects a sub-path is describing that part and not the field. See
     # READS_WHOLE_FIELD. `string` is never flagged either way - it is the right
     # answer for an option, a user, a version and a dozen other shapes.
+    #
+    # Current rules only, for the same reason `retired_field_id` exists: Jira
+    # reports a field's type *now*, and comparing that against a rule that stopped
+    # applying before the migration is a comparison across time. The field may
+    # have been repurposed, or replaced by a differently-typed one under a reused
+    # id; either way today's type says nothing about how the payloads inside that
+    # rule's window should have been read.
     type_mismatch = (
-        mapping.selectExpr(
+        mapping.where(IS_CURRENT_RULE)
+        .selectExpr(
             "canonical_name",
             "project_key",
             "field_id",
@@ -303,6 +392,7 @@ def field_mapping_error():
     problems = (
         static.selectExpr(*PROBLEM_COLUMNS)
         .unionByName(unknown_field)
+        .unionByName(retired_field)
         .unionByName(unknown_project)
         .unionByName(type_mismatch)
     )
