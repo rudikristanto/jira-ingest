@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 620" width="1180" role="img" aria-label="Two timelines over payload observation time. If the old rule is deleted, a single rule reading customfield_11016 applies to all of time and every payload landed before the field migration resolves story_points to NULL. If the old rule is bounded with effective_until, payloads observed before the cutover resolve through customfield_11230 and payloads after it fall through to customfield_11016, so every payload keeps the value it had when it was read.">
+  <style>
+    svg{--ink:#16202b;--muted:#5d6b7a;--rule:#b9c6d3;--panel:#eef3f8;--paper:#ffffff;--accent:#0f6ba8;--accent-soft:#dceaf6;--signal:#9c5406;--signal-soft:#fbeedd;--danger:#b0322c;--danger-soft:#fbe6e4}
+    @media (prefers-color-scheme:dark){svg{--ink:#dae4ee;--muted:#8fa1b3;--rule:#33424f;--panel:#151e27;--paper:#0d141a;--accent:#5fa9de;--accent-soft:#12283a;--signal:#d99b47;--signal-soft:#2d2113;--danger:#e08078;--danger-soft:#33191a}}
+    text{font-family:"IBM Plex Sans",ui-sans-serif,system-ui,"Segoe UI",sans-serif;fill:var(--ink)}
+    .t{font-size:15px;font-weight:600}
+    .s{font-size:12.5px;fill:var(--muted)}
+    .m{font-family:"IBM Plex Mono",ui-monospace,"Cascadia Code",Consolas,monospace;font-size:12px}
+    .lbl{font-size:11.5px;fill:var(--muted)}
+    .eyebrow{font-size:10.5px;letter-spacing:.09em;fill:var(--muted);font-weight:600}
+    .box{fill:var(--panel);stroke:var(--rule);stroke-width:1.25}
+    .frame{fill:none;stroke:var(--rule);stroke-width:1.25;stroke-dasharray:5 4}
+    .edge{stroke:var(--ink);stroke-width:1.5;fill:none}
+    .edge-soft{stroke:var(--muted);stroke-width:1.4;fill:none;stroke-dasharray:5 4}
+    .edge-accent{stroke:var(--accent);stroke-width:1.8;fill:none}
+    .edge-danger{stroke:var(--danger);stroke-width:1.8;fill:none}
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1180" height="620" fill="var(--paper)"/>
+
+  <line x1="660" y1="108" x2="660" y2="530" stroke="var(--signal)" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text class="eyebrow" x="660" y="82" text-anchor="middle" fill="var(--signal)">JIRA ADMIN CONSOLIDATES THE FIELD</text>
+  <text class="m" x="660" y="100" text-anchor="middle" fill="var(--signal)">2026-08-20T00:00:00Z</text>
+
+  <text class="eyebrow" x="20" y="140">OPTION 1 — DELETE THE OLD RULE</text>
+
+  <rect x="190" y="156" width="930" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.25"/>
+  <text class="m" x="655" y="178" text-anchor="middle">customfield_11016 · projects ["*"] · unbounded</text>
+  <text class="lbl" x="178" y="178" text-anchor="end">rule in force</text>
+
+  <line x1="190" y1="222" x2="1120" y2="222" stroke="var(--rule)" stroke-width="1.25"/>
+  <text class="lbl" x="178" y="226" text-anchor="end">payloads in bronze</text>
+  <circle cx="250" cy="222" r="4.5" fill="var(--ink)"/>
+  <circle cx="380" cy="222" r="4.5" fill="var(--ink)"/>
+  <circle cx="510" cy="222" r="4.5" fill="var(--ink)"/>
+  <circle cx="760" cy="222" r="4.5" fill="var(--ink)"/>
+  <circle cx="890" cy="222" r="4.5" fill="var(--ink)"/>
+  <circle cx="1030" cy="222" r="4.5" fill="var(--ink)"/>
+
+  <text class="lbl" x="178" y="266" text-anchor="end">story_points</text>
+  <rect x="216" y="248" width="68" height="26" rx="4" fill="var(--danger-soft)" stroke="var(--danger)" stroke-width="1.1"/>
+  <text class="m" x="250" y="266" text-anchor="middle" fill="var(--danger)">NULL</text>
+  <rect x="346" y="248" width="68" height="26" rx="4" fill="var(--danger-soft)" stroke="var(--danger)" stroke-width="1.1"/>
+  <text class="m" x="380" y="266" text-anchor="middle" fill="var(--danger)">NULL</text>
+  <rect x="476" y="248" width="68" height="26" rx="4" fill="var(--danger-soft)" stroke="var(--danger)" stroke-width="1.1"/>
+  <text class="m" x="510" y="266" text-anchor="middle" fill="var(--danger)">NULL</text>
+  <rect x="726" y="248" width="68" height="26" rx="4" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.1"/>
+  <text class="m" x="760" y="266" text-anchor="middle">5</text>
+  <rect x="856" y="248" width="68" height="26" rx="4" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.1"/>
+  <text class="m" x="890" y="266" text-anchor="middle">8</text>
+  <rect x="996" y="248" width="68" height="26" rx="4" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.1"/>
+  <text class="m" x="1030" y="266" text-anchor="middle">8</text>
+
+  <text class="s" x="190" y="300" fill="var(--danger)">customfield_11016 was empty in every mobile payload landed before the migration, so the whole pre-migration history blanks —</text>
+  <text class="s" x="190" y="318" fill="var(--danger)">and because the canonical columns feed state_hash, silver_issue_scd2 loses the versions, not just the values.</text>
+
+  <line x1="20" y1="350" x2="1160" y2="350" stroke="var(--rule)" stroke-width="1"/>
+
+  <text class="eyebrow" x="20" y="382">OPTION 2 — BOUND THE OLD RULE WITH effective_until</text>
+
+  <rect x="190" y="398" width="470" height="34" rx="4" fill="var(--signal-soft)" stroke="var(--signal)" stroke-width="1.25"/>
+  <text class="m" x="425" y="420" text-anchor="middle">customfield_11230 · ["IOS","AND"]</text>
+  <rect x="660" y="398" width="460" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.25"/>
+  <text class="m" x="890" y="420" text-anchor="middle">customfield_11016 · ["*"]</text>
+  <text class="lbl" x="178" y="420" text-anchor="end">rule in force</text>
+
+  <line x1="190" y1="464" x2="1120" y2="464" stroke="var(--rule)" stroke-width="1.25"/>
+  <text class="lbl" x="178" y="468" text-anchor="end">payloads in bronze</text>
+  <circle cx="250" cy="464" r="4.5" fill="var(--ink)"/>
+  <circle cx="380" cy="464" r="4.5" fill="var(--ink)"/>
+  <circle cx="510" cy="464" r="4.5" fill="var(--ink)"/>
+  <circle cx="760" cy="464" r="4.5" fill="var(--ink)"/>
+  <circle cx="890" cy="464" r="4.5" fill="var(--ink)"/>
+  <circle cx="1030" cy="464" r="4.5" fill="var(--ink)"/>
+
+  <text class="lbl" x="178" y="508" text-anchor="end">story_points</text>
+  <rect x="216" y="490" width="68" height="26" rx="4" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.1"/>
+  <text class="m" x="250" y="508" text-anchor="middle">5</text>
+  <rect x="346" y="490" width="68" height="26" rx="4" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.1"/>
+  <text class="m" x="380" y="508" text-anchor="middle">5</text>
+  <rect x="476" y="490" width="68" height="26" rx="4" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.1"/>
+  <text class="m" x="510" y="508" text-anchor="middle">5</text>
+  <rect x="726" y="490" width="68" height="26" rx="4" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.1"/>
+  <text class="m" x="760" y="508" text-anchor="middle">5</text>
+  <rect x="856" y="490" width="68" height="26" rx="4" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.1"/>
+  <text class="m" x="890" y="508" text-anchor="middle">8</text>
+  <rect x="996" y="490" width="68" height="26" rx="4" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.1"/>
+  <text class="m" x="1030" y="508" text-anchor="middle">8</text>
+
+  <text class="s" x="190" y="546">Every payload resolves through the rule that was in force when the extractor read it. The half-open window is tested against</text>
+  <text class="s" x="190" y="564">_extracted_at, never updated_at: an issue last edited in January but read after the cutover carries its points where the field lives now.</text>
+
+  <line x1="190" y1="590" x2="1120" y2="590" stroke="var(--muted)" stroke-width="1.25" marker-end="url(#a)"/>
+  <text class="lbl" x="190" y="608">observation time — payload._extracted_at, replayed verbatim from the Volume on every full refresh</text>
+</svg>

@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 560" width="1220" role="img" aria-label="Jira Cloud is read by a serverless extract task that writes gzipped NDJSON to a Unity Catalog Volume; the bronze pipeline reads the Volume with Auto Loader into 26 append-only VARIANT tables, and the silver pipeline reads bronze into 30 standardised datasets using the environment's field mapping file. The extract task also reads bronze_issues to resolve deleted issue keys to ids.">
+  <style>
+    svg{--ink:#16202b;--muted:#5d6b7a;--rule:#b9c6d3;--panel:#eef3f8;--paper:#ffffff;--accent:#0f6ba8;--accent-soft:#dceaf6;--signal:#9c5406;--signal-soft:#fbeedd;--danger:#b0322c;--danger-soft:#fbe6e4}
+    @media (prefers-color-scheme:dark){svg{--ink:#dae4ee;--muted:#8fa1b3;--rule:#33424f;--panel:#151e27;--paper:#0d141a;--accent:#5fa9de;--accent-soft:#12283a;--signal:#d99b47;--signal-soft:#2d2113;--danger:#e08078;--danger-soft:#33191a}}
+    text{font-family:"IBM Plex Sans",ui-sans-serif,system-ui,"Segoe UI",sans-serif;fill:var(--ink)}
+    .t{font-size:15px;font-weight:600}
+    .s{font-size:12.5px;fill:var(--muted)}
+    .m{font-family:"IBM Plex Mono",ui-monospace,"Cascadia Code",Consolas,monospace;font-size:12px}
+    .lbl{font-size:11.5px;fill:var(--muted)}
+    .eyebrow{font-size:10.5px;letter-spacing:.09em;fill:var(--muted);font-weight:600}
+    .box{fill:var(--panel);stroke:var(--rule);stroke-width:1.25}
+    .frame{fill:none;stroke:var(--rule);stroke-width:1.25;stroke-dasharray:5 4}
+    .edge{stroke:var(--ink);stroke-width:1.5;fill:none}
+    .edge-soft{stroke:var(--muted);stroke-width:1.4;fill:none;stroke-dasharray:5 4}
+    .edge-accent{stroke:var(--accent);stroke-width:1.8;fill:none}
+    .edge-danger{stroke:var(--danger);stroke-width:1.8;fill:none}
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1220" height="560" fill="var(--paper)"/>
+
+  <rect class="frame" x="290" y="100" width="910" height="250" rx="8"/>
+  <text class="eyebrow" x="306" y="124">LAKEFLOW JOB — jira-lakehouse-ingest · cron 0 17 * * * ? UTC · max_concurrent_runs 1 · timeout 10800s</text>
+
+  <rect class="box" x="20" y="150" width="200" height="110" rx="6"/>
+  <text class="t" x="120" y="196" text-anchor="middle">Jira Cloud</text>
+  <text class="s" x="120" y="217" text-anchor="middle">REST v3 + agile v1</text>
+  <text class="s" x="120" y="235" text-anchor="middle">basic auth, API token</text>
+
+  <rect class="box" x="310" y="150" width="230" height="110" rx="6"/>
+  <text class="eyebrow" x="325" y="173">TASK 1</text>
+  <text class="t" x="325" y="196">extract</text>
+  <text class="s" x="325" y="216">python_wheel_task</text>
+  <text class="s" x="325" y="234">watermarked, resumable</text>
+
+  <rect class="box" x="630" y="150" width="230" height="110" rx="6"/>
+  <text class="eyebrow" x="645" y="173">TASK 2</text>
+  <text class="t" x="645" y="196">publish_bronze</text>
+  <text class="s" x="645" y="216">26 streaming tables</text>
+  <text class="s" x="645" y="234">append-only VARIANT</text>
+
+  <rect class="box" x="950" y="150" width="230" height="110" rx="6"/>
+  <text class="eyebrow" x="965" y="173">TASK 3</text>
+  <text class="t" x="965" y="196">publish_silver</text>
+  <text class="s" x="965" y="216">30 datasets</text>
+  <text class="s" x="965" y="234">standardised columns</text>
+
+  <line class="edge" x1="222" y1="205" x2="302" y2="205" marker-end="url(#a)"/>
+  <text class="lbl" x="262" y="196" text-anchor="middle">paginated</text>
+  <line class="edge-soft" x1="542" y1="205" x2="622" y2="205" marker-end="url(#a)"/>
+  <text class="lbl" x="582" y="196" text-anchor="middle">depends_on</text>
+  <line class="edge-soft" x1="862" y1="205" x2="942" y2="205" marker-end="url(#a)"/>
+  <text class="lbl" x="902" y="196" text-anchor="middle">depends_on</text>
+
+  <path class="edge-soft" d="M700,262 L700,308 L482,308 L482,264" marker-end="url(#a)"/>
+  <text class="lbl" x="591" y="328" text-anchor="middle">bronze_issues — resolves a deleted issue key to its numeric id; defers if the table is not published yet</text>
+
+  <rect class="box" x="350" y="400" width="460" height="90" rx="6"/>
+  <text class="eyebrow" x="368" y="424">UNITY CATALOG VOLUME — THE DURABLE ARCHIVE</text>
+  <text class="m" x="368" y="448">/Volumes/&lt;catalog&gt;/bronze/jira_raw/&lt;entity&gt;/ingest_date=…/*.jsonl.gz</text>
+  <text class="s" x="368" y="470">one JSON object per line: _entity _op _key _parent_key _seq _row_seq _extracted_at _run_id _payload</text>
+
+  <line class="edge-accent" x1="420" y1="262" x2="420" y2="392" marker-end="url(#a)"/>
+  <text class="lbl" x="432" y="378">writes gzipped NDJSON, staged then moved</text>
+  <line class="edge-accent" x1="740" y1="392" x2="740" y2="262" marker-end="url(#a)"/>
+  <text class="lbl" x="728" y="378" text-anchor="end">Auto Loader · format=text + parse_json</text>
+
+  <rect class="box" x="950" y="400" width="230" height="70" rx="6"/>
+  <text class="m" x="965" y="428">conf/&lt;env&gt;.yml</text>
+  <text class="s" x="965" y="450">canonical field mapping</text>
+  <line class="edge-accent" x1="1065" y1="392" x2="1065" y2="262" marker-end="url(#a)"/>
+  <text class="lbl" x="1053" y="330" text-anchor="end">folded into SQL at graph-build time</text>
+</svg>
