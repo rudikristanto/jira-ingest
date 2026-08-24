@@ -1,0 +1,208 @@
+# Value restatements -- DEV
+#
+# `conf/<env>.yml` next door says which Jira field backs each silver column.
+# This file says which *values* Jira got wrong, and what they should have been.
+#
+# Why it exists
+# -------------
+# An issue is created with the team name misspelled. Thirty daily runs land
+# thirty payloads carrying the typo. Somebody notices, an admin fixes the field
+# in Jira, and the next run repairs silver_issue_current -- that table publishes
+# the newest payload and the newest payload is now right.
+#
+# silver_issue_scd2 is not repaired, and cannot be. It records what we
+# *observed*, and for thirty days we observed the wrong name. The fix lands there
+# as one more version: every point-in-time query over that month still returns
+# the typo, and there is now a version boundary describing a Jira edit rather
+# than anything the business did.
+#
+# Bronze cannot fix it either -- bronze is the archive of what Jira said, and
+# what Jira said was wrong. Editing it would destroy the evidence.
+#
+# So a correction is a third thing, declared here, applied when the payloads are
+# standardised, and therefore reaching every payload bronze still holds.
+#
+# The keys
+# --------
+# An entry takes nine keys, and only these nine -- anything else gets a
+# `warning` row naming it, because an ignored `effective_until` never stops
+# asserting a value and looks exactly like a correct file:
+#
+#   id                required. The handle this correction is known by, in
+#                     silver_restatement, in an error row, and in the
+#                     conversation six months from now about why a value differs
+#                     from Jira. Letters, digits and `. _ - : @`
+#   column            required. Any column of the issue tables -- system or
+#                     canonical. Not `issue_id` or `payload`; see below
+#   value             required. What the column should have held. `value: null`
+#                     is a real correction -- "this should have been empty" --
+#                     and is not the same as leaving the key out
+#   reason            why. Optional, warned about when absent, and the only
+#                     record of the correction a reader of the table will find
+#   issues            issue keys, numeric issue ids, or a mix. Optional
+#   projects          project keys. Optional
+#   match             only correct rows where the column currently holds this.
+#                     Optional. Null-safe, so `match: null` is a valid guard
+#   effective_from    when the correction starts applying, inclusive
+#   effective_until   when it stops, exclusive
+#
+# All the optional ones are ANDed: an entry applies to a row inside every scope
+# it names. Which is what makes one shape cover both of the cases people bring:
+#
+#   * name `issues` and you have corrected one issue;
+#   * omit `issues`, keep `match`, and you have a site-wide value remap --
+#     "wherever this column read D-0042 it should have read D-4200" -- which
+#     needs no list of issue keys at all.
+#
+# The two bounds are a half-open interval over the payload's `_extracted_at`,
+# exactly like `effective_from`/`effective_until` on a `sources:` rule in
+# conf/<env>.yml. Same clock, same reason: when the extractor *read* the payload,
+# not when Jira last changed the issue.
+#
+# What it does to silver_issue_scd2 -- the part worth understanding
+# ----------------------------------------------------------------
+# The SCD2 state digest is built from the standardised columns, and a correction
+# is applied *before* the digest is taken. So after a full refresh the thirty
+# pre-fix payloads resolve to the corrected value, their digest equals the digest
+# of the payload that came after the Jira fix, and the AUTO CDC flow opens no
+# version at the boundary. The two intervals **merge into one**, keeping the
+# earlier valid_from_at.
+#
+# That merge is the point, and it has one precondition: the column has to be in
+# `issue_scd2.tracked_columns` in conf/<env>.yml. Correct an untracked column and
+# the value changes on both tables while the row set does not -- you get an
+# `info` row saying so.
+#
+# A restatement needs a **full refresh of the silver pipeline** to reach history,
+# for the same reason any edit to conf/<env>.yml does. Deploy, then:
+#
+#   databricks bundle run jira_lakehouse_silver --refresh-all -t dev
+#
+# What it does not do
+# -------------------
+# It does not touch `payload`. The verbatim Jira object is republished unchanged,
+# so payload:fields.customfield_11101.value still reads 'Platfrom' while
+# team_name reads 'Platform'. That disagreement is deliberate: it is how you
+# prove the correction was ours rather than Jira's, and it is what lets a
+# correction be withdrawn by deleting four lines from this file. Bronze is
+# untouched for the same reason, one layer down.
+#
+# It does not reach the per-issue children, the dimension views or the audit log.
+# Those are projections over bronze that never standardise an issue.
+#
+# It is not cross-checked against restatement/uat.yml or restatement/prd.yml.
+# The conf files *are* held to the same canonical names, because a column that
+# appears and disappears with the deploy target is the failure that design
+# prevents. A restatement is the opposite kind of fact -- this issue, on this
+# site, was wrong -- and requiring the three files to agree would be requiring
+# the same typo in three Jira instances.
+#
+# Check it after every change
+# ---------------------------
+#   SELECT * FROM main.bronze.silver_field_mapping_error
+#   WHERE severity IN ('error', 'warning') ORDER BY check_name;
+#
+# `mapping_path` says which file a row is about. The ones from here:
+#
+#   restatement_matched_nothing   error   -- the scope selects no issue this site
+#                                            has. A typo'd key, almost always
+#   unknown_restated_column       error   -- no such column; entry dropped
+#   untouchable_restated_column   error   -- issue_id, payload or a stamp
+#   invalid_restated_value        error   -- value is not of the column's type
+#   missing_restated_value        error   -- write `value: null` if that is meant
+#   unscoped_restatement          warning -- no issues, no projects, no match, no
+#                                            window: overwrites the column on
+#                                            every issue, forever
+#   overlapping_restatement       warning -- two entries can claim one row; the
+#                                            first in file order wins
+#   restated_identity_column      warning -- see issue_key / project_key below
+#   untracked_restated_column     info    -- corrected, but no versions merge
+#
+# And what each one resolved to, with how much of the history it reached:
+#
+#   SELECT restatement_id, issues_in_scope, states_asserting_value,
+#          states_still_matching
+#   FROM   main.bronze.silver_restatement ORDER BY restatement_id;
+#
+# `states_still_matching` is the one to read after a refresh: it counts the states
+# that STILL hold the value `match` names, so zero means the correction reached
+# everything it was written for and anything above zero means a window closed too
+# early or a scope left something out.
+
+restatement_version: 1
+environment: dev
+
+# Empty is the healthy state, and the whole file may be deleted when it is. The
+# examples below are the four shapes a correction takes; uncomment and edit.
+restatements: []
+
+  # 1. One issue, one column, guarded on the wrong value and bounded at the
+  #    instant the Jira admin fixed it. The shape the feature exists for.
+  #
+  #    The guard means the entry is a no-op on any payload that already reads
+  #    'Platform', so leaving the bound off would be harmless -- but the bound is
+  #    what says *when we stopped being wrong*, and that is worth writing down.
+  #    Find the instant the same way a mapping cutover is found, in the gap
+  #    between two runs:
+  #
+  #      SELECT max(_extracted_at) FROM main.bronze.bronze_issues
+  #      WHERE _key = '10234'
+  #        AND payload:fields.customfield_11101.value::string = 'Platfrom';
+  #
+  # - id: rst-1234-team-name
+  #   column: team_name
+  #   reason: >-
+  #     PROJ-1234 was created against team 'Platfrom'. The admin corrected it in
+  #     Jira on 2026-08-24; bronze holds 30 days of payloads carrying the typo,
+  #     and silver_issue_scd2 was showing the issue on a team that never existed.
+  #   issues: ["PROJ-1234"]
+  #   match: "Platfrom"
+  #   value: "Platform"
+  #   effective_until: "2026-08-24T00:00:00Z"
+
+  # 2. A site-wide value remap: no issue list at all. This is the shape for a
+  #    code that was wrong wherever it appeared -- a division id, a team, a
+  #    vendor reference -- and the one that scales, because it corrects issues
+  #    nobody has found yet.
+  #
+  # - id: rst-division-0042
+  #   column: division_id
+  #   reason: >-
+  #     D-0042 was retired in the HR system and its issues re-badged to D-4200
+  #     there, but the Jira field was never updated. Every payload we hold says
+  #     D-0042; the division dimension has no such row, so the join drops them.
+  #   match: "D-0042"
+  #   value: "D-4200"
+
+  # 3. Narrowed to a project, and correcting a column to NULL -- "somebody filled
+  #    this in and should not have". `value: null` is the correction; leaving the
+  #    key out is an error, because the two are different statements.
+  #
+  # - id: rst-ops-target-date
+  #   column: target_end_date
+  #   reason: >-
+  #     OPS ran a bulk edit in July that stamped its own sprint end onto
+  #     target_end_date for every open issue. The dates are not plans and the
+  #     schedule-drift measure in gold reads them as if they were.
+  #   projects: ["OPS"]
+  #   effective_from: "2026-07-01T00:00:00Z"
+  #   effective_until: "2026-07-31T00:00:00Z"
+  #   value: null
+
+  # 4. A system column, and the one warning worth reading before you write it.
+  #    issue_key and project_key are allowed here, but the canonical columns have
+  #    already resolved against the *original* project_key by the time a
+  #    correction is applied -- so the published column moves and which custom
+  #    field backed each canonical column does not. Harmless unless a rule in
+  #    conf/<env>.yml is scoped to one of the two projects involved; check
+  #    silver_field_mapping if it is.
+  #
+  # - id: rst-9001-moved-project
+  #   column: project_key
+  #   reason: >-
+  #     PROJ-9001 was raised in SANDBOX and moved to OPS on 2026-06-03. Jira
+  #     rewrote the key but our pre-move payloads still say SANDBOX, so the issue
+  #     leaves and re-enters every per-project rollup mid-quarter.
+  #   issues: [9001]
+  #   effective_until: "2026-06-03T00:00:00Z"
+  #   value: "OPS"

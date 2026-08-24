@@ -434,6 +434,13 @@ class MappingProblem:
     triage axis: `error` means a column will not resolve, `warning` means it
     resolves but probably not to what was intended, `info` records a decision the
     resolver made that is easy to be surprised by (a shadowed field, mostly).
+
+    `source_path` is which configuration file the problem is *in*. It exists
+    because the error table now reports on two files: `conf/<env>.yml`, and
+    `restatement/<env>.yml` beside it (see `..restatement`). Left `None` by the
+    checks in this module, which is read as "the mapping file" - the pipeline
+    stamps that path on, so a problem raised here needs no opinion about where
+    the mapping lives.
     """
 
     severity: str
@@ -442,6 +449,7 @@ class MappingProblem:
     canonical_name: str | None = None
     project_key: str | None = None
     field_id: str | None = None
+    source_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -474,8 +482,7 @@ class CanonicalField:
 
     @property
     def element_type(self) -> str | None:
-        match = _ARRAY_TYPE.match(self.type)
-        return match.group(1) if match else None
+        return element_type(self.type)
 
     @property
     def is_array(self) -> bool:
@@ -520,11 +527,22 @@ class FieldMap:
         return "*" in self.declared_tracked_columns
 
 
+def element_type(declared: str) -> str | None:
+    """The `T` of `array<T>`; `None` for a scalar type, or for anything else.
+
+    A free function as well as a `CanonicalField` property because the same
+    question is asked of a *system* column's type - which is a plain string, not
+    a canonical field - when `..restatement` renders a literal for it.
+    """
+    match = _ARRAY_TYPE.match(declared or "")
+    return match.group(1) if match else None
+
+
 def is_supported_type(declared: str) -> bool:
     if declared in SCALAR_TYPES or declared in TEMPORAL_TYPES:
         return True
-    match = _ARRAY_TYPE.match(declared or "")
-    return bool(match) and match.group(1) in ELEMENT_TYPES
+    element = element_type(declared)
+    return element is not None and element in ELEMENT_TYPES
 
 
 # ---------------------------------------------------------------------------
@@ -903,16 +921,25 @@ def _unknown_source_keys(
     return problems
 
 
-def _parse_window(
-    name: str, ordinal: int, field_id: str, entry: dict[str, Any]
+def parse_window(
+    subject: str,
+    entry: dict[str, Any],
+    dead_tail: str,
+    canonical_name: str | None = None,
+    field_id: str | None = None,
 ) -> tuple[Window, list[MappingProblem]]:
-    """`effective_from` / `effective_until` on one `sources:` entry.
+    """`effective_from` / `effective_until` on one entry of any windowed block.
 
-    An unreadable bound is dropped rather than guessed at, and the rule keeps the
+    An unreadable bound is dropped rather than guessed at, and the entry keeps the
     end of the window that did parse. That is the conservative half: a dropped
-    `effective_until` widens the rule to "still in force", so the column keeps
-    reading the field it was reading, which is wrong-but-unchanged rather than
-    silently NULL from the deploy onward.
+    `effective_until` widens the entry to "still in force", so a `sources:` rule
+    keeps reading the field it was reading and a restatement keeps applying -
+    wrong-but-unchanged rather than silently switching off at deploy.
+
+    `subject` and `dead_tail` are prose the caller owns, because the same two
+    checks now serve two blocks that fail differently. A `sources:` rule with an
+    empty window stops reading a field id; a restatement with one stops asserting
+    a value. Naming the wrong consequence is worse than naming none.
     """
     problems: list[MappingProblem] = []
     bounds: dict[str, datetime] = {}
@@ -926,11 +953,11 @@ def _parse_window(
                 MappingProblem(
                     SEVERITY_ERROR,
                     "invalid_effective_bound",
-                    f"{name!r} source {ordinal} has {key} {entry[key]!r}, which is not a "
+                    f"{subject} has {key} {entry[key]!r}, which is not a "
                     "date or an instant. Expected ISO-8601 - `2026-08-20`, "
                     "`2026-08-20T00:00:00Z` or `2026-08-20T09:15:00+08:00`. The bound is "
                     "ignored, so the rule stays in force on that side.",
-                    canonical_name=name,
+                    canonical_name=canonical_name,
                     field_id=field_id,
                 )
             )
@@ -946,16 +973,29 @@ def _parse_window(
             MappingProblem(
                 SEVERITY_ERROR,
                 "empty_effective_window",
-                f"{name!r} source {ordinal} is in force from {_iso(window.start)} until "
-                f"{_iso(window.end)}, which is no time at all, so {field_id} is never "
-                "read and the rule is dead. The bounds are half-open - "
+                f"{subject} is in force from {_iso(window.start)} until "
+                f"{_iso(window.end)}, which is no time at all, so {dead_tail}. "
+                "The bounds are half-open - "
                 "`[effective_from, effective_until)` - so they may name the same "
                 "instant only if that is meant to select nothing.",
-                canonical_name=name,
+                canonical_name=canonical_name,
                 field_id=field_id,
             )
         )
     return window, problems
+
+
+def _parse_window(
+    name: str, ordinal: int, field_id: str, entry: dict[str, Any]
+) -> tuple[Window, list[MappingProblem]]:
+    """`parse_window` for one `sources:` entry, which is where it started."""
+    return parse_window(
+        f"{name!r} source {ordinal}",
+        entry,
+        f"{field_id} is never read and the rule is dead",
+        canonical_name=name,
+        field_id=field_id,
+    )
 
 
 def _parse_tracked_columns(
@@ -1961,6 +2001,7 @@ __all__ = [
     "Window",
     "adf_text_sql",
     "column_sql",
+    "element_type",
     "expression_for",
     "instant_sql",
     "is_supported_type",

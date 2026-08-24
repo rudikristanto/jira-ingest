@@ -1,0 +1,36 @@
+# Value restatements -- UAT
+#
+# restatement/dev.yml documents the file: the nine keys, what each one scopes,
+# why a correction reaches history at all, and what it does to
+# silver_issue_scd2. Read it there; this file is the same shape.
+#
+# What is *not* shared is the content. conf/dev.yml, conf/uat.yml and
+# conf/prd.yml are held to the same canonical names by tests/test_fieldmap.py,
+# because a column that appears and disappears with the deploy target is the
+# failure that design exists to prevent. A restatement is the opposite kind of
+# fact -- this issue, on this site, was wrong -- so the three restatement files
+# are deliberately unrelated, and nothing checks them against each other.
+#
+# In particular: do not promote an entry from here to restatement/prd.yml the way
+# you would promote a mapping rule. An issue key means a different issue on a
+# different site, and a correction carried across sites corrects whatever issue
+# happens to hold that key there. The `environment:` key below is cross-checked
+# against the deploy target for exactly that reason.
+#
+# After any change, in this environment:
+#
+#   SELECT * FROM main.bronze.silver_field_mapping_error
+#   WHERE severity IN ('error', 'warning') ORDER BY check_name;
+#
+#   SELECT * FROM main.bronze.silver_restatement ORDER BY restatement_id;
+#
+# and full-refresh the silver pipeline, which is what carries a correction into
+# history:
+#
+#   databricks bundle run jira_lakehouse_silver --refresh-all -t uat
+
+restatement_version: 1
+environment: uat
+
+# Empty is the healthy state, and the whole file may be deleted when it is.
+restatements: []

@@ -9,6 +9,7 @@ python tests/test_client.py                 # mock Jira: auth, 429 retry, 410, p
 python tests/test_backfill.py               # window planning, kill/crash resumption
 python tests/test_audit.py                  # deletes: record ceiling, key lookup, run order
 python tests/test_fieldmap.py               # conf/<env>.yml: precedence, validity windows, extract grammar, tracked columns
+python tests/test_restatement.py            # restatement/<env>.yml: correction scope, typed literals, and the order the digest is taken in
 python tests/test_table_naming.py           # bronze_*/silver_* names and every read between them
 python tests/test_reference_projection.py   # the 22 dimension projections
 python tests/test_child_projection.py       # the per-issue link and watcher projections
@@ -51,11 +52,28 @@ has to come off the payload VARIANT, rows have to be ranked by arrival
 descending, and tombstones have to be excluded. Drop any one of those and the
 sweep resolves a key to an id that no longer holds it.
 
-`test_table_naming.py` and `test_child_projection.py` are the two that reach into
-`src/jira_lakehouse/pipelines/`. They stub `spark` and `pyspark.pipelines` and
-execute those sources for real, which is the only way to exercise a file the
-pipeline runtime loads as a notebook. If you move or rename a pipeline source,
-these are what will tell you.
+`test_restatement.py` guards a feature whose every failure is quiet. A correction
+declared in `restatement/<env>.yml` leaves no mark on the rows it changes — that
+is the design, so a corrected value is indistinguishable from one Jira always had
+right — which means an entry scoped a little too widely silently rewrites history
+nobody asked it to touch, and one scoped a little too narrowly silently does
+nothing. So the scope predicate is pinned shape by shape, and every literal is
+checked against the column's declared type: a `CASE` whose branches disagree
+about type is resolved by Spark's coercion rules rather than by anything in the
+file, and could widen the published column.
+
+Its last section is the one to read first. A correction can *merge* the two
+`silver_issue_scd2` versions either side of a Jira fix, and the only reason it can
+is that the correction is applied **before** the state digest is taken. Reverse
+those two and every value is still corrected while the row set stops moving — a
+table that is right in every spot check and wrong about when things changed. That
+section executes `10_issue_tables.py` for real and asserts the order.
+
+`test_table_naming.py`, `test_child_projection.py` and `test_restatement.py` are
+the three that reach into `src/jira_lakehouse/pipelines/`. They stub `spark` and
+`pyspark.pipelines` and execute those sources for real, which is the only way to
+exercise a file the pipeline runtime loads as a notebook. If you move or rename a
+pipeline source, these are what will tell you.
 
 `test_table_naming.py` is the broadest of them. It executes every pipeline
 module under each configuration in its `CONFIGS` table and asserts that every

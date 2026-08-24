@@ -29,6 +29,16 @@ unexpectedly NULL:
     environments looks like, a project the site does not have, and a declared type
     Jira disagrees with.
 
+    It reports on **both** of silver's configuration files - `conf/<env>.yml` and
+    `restatement/<env>.yml` beside it - and `mapping_path` says which. One table
+    rather than two because the triage query is the same question either way
+    ("what is wrong with what we deployed"), and a second table is a second query
+    somebody has to remember to run. The restatement checks are the same shape:
+    an entry that cannot be used is dropped and named here, and an entry whose
+    scope selects no issue this site has - a mistyped key, mostly - is an error
+    rather than a silent no-op, because a correction that quietly does nothing
+    looks exactly like one that worked.
+
 Neither table stops the pipeline. A configuration mistake produces a NULL column
 and a row here, because the failure being guarded against is a promotion to
 production that quietly blanks a dashboard, and the useful artefact then is a
@@ -47,6 +57,7 @@ from jira_lakehouse.silver.fieldmap import (
     mapping_project_rows,
     mapping_site_rows,
 )
+from jira_lakehouse.silver.restatement import RESTATEMENT
 
 silver_name = silver_namer(spark)  # noqa: F821
 
@@ -67,6 +78,12 @@ FIELD_MAPPING = silver_name(S.FIELD_MAPPING)
 # reader which table is still resolving the payloads the expired rule covers.
 ISSUE_SCD2 = silver_name(S.ISSUE_SCD2)
 
+# The corrections, resolved and counted against the history - see 05_restatement.
+# Read here rather than re-derived, because the count that matters ("did this
+# entry reach any issue at all") is one scan of the SCD2 table and doing it twice
+# to keep two modules independent would be the expensive kind of tidy.
+RESTATEMENT_TABLE = silver_name(RESTATEMENT)
+
 #: Every problem row, whatever produced it, is shaped like this before the
 #: environment stamp goes on. Keeping the shape in one place is what lets the
 #: checks below be `unionByName`d without a column drifting out of order.
@@ -78,6 +95,16 @@ PROBLEM_COLUMNS = [
     "field_id",
     "message",
 ]
+
+#: The same list plus the file the problem is in, which only the static frame
+#: knows: a check that runs here is by construction about the mapping, and reads
+#: NULL, which `_stamped` fills in with the mapping's own path. A restatement
+#: problem arrives from `SilverConfig.problems` carrying `restatement/<env>.yml`,
+#: and that is the whole of how one table reports on two files.
+PROBLEM_COLUMNS_WITH_SOURCE = [*PROBLEM_COLUMNS, "source_path"]
+
+#: What a check defined in this module contributes for that column.
+NO_SOURCE = "CAST(NULL AS STRING) AS source_path"
 
 
 def lit(value: str) -> str:
@@ -129,7 +156,10 @@ def _stamped(problems):
         "current_timestamp() AS detected_at",
         f"{ENV} AS environment",
         f"{VERSION} AS mapping_version",
-        f"{MAP_PATH} AS mapping_path",
+        # Which file the row is about. A restatement problem carries its own
+        # path; everything else is about the mapping and says nothing, so the
+        # mapping's path is the fallback rather than a value each check repeats.
+        f"coalesce(source_path, {MAP_PATH}) AS mapping_path",
         *PROBLEM_COLUMNS,
     )
 
@@ -255,11 +285,14 @@ def field_mapping():
 @dp.materialized_view(
     name=silver_name(S.FIELD_MAPPING_ERROR),
     comment=(
-        "Problems with the custom-field mapping for this environment. severity="
-        "'error' means a canonical column will not resolve; 'warning' means it "
-        "resolves but probably not to what was meant; 'info' records a decision the "
-        "resolver made. Empty is the healthy state - check it after every mapping "
-        "change and after every promotion between environments."
+        "Problems with either of silver's configuration files for this environment - "
+        "the custom-field mapping conf/<env>.yml and the value corrections in "
+        "restatement/<env>.yml. `mapping_path` says which file a row is about. "
+        "severity='error' means a canonical column will not resolve, or a correction "
+        "will not be applied; 'warning' means it resolves but probably not to what was "
+        "meant; 'info' records a decision the resolver made. Empty is the healthy "
+        "state - check it after every change to either file, and after every promotion "
+        "between environments."
     ),
     cluster_by=["severity", "check_name"],
 )
@@ -289,6 +322,7 @@ def field_mapping_error():
         "field_id",
         f"concat('canonical field ', canonical_name, ' maps to ', field_id, "
         f"' in project ', project_key, {UNKNOWN_FIELD_HINT}) AS message",
+        NO_SOURCE,
     )
 
     # A rule can be out of force in two directions, and they mean opposite things,
@@ -317,6 +351,7 @@ def field_mapping_error():
         "                 the rule starts applying on its own, to payloads observed after "
         "                 that instant, with no deploy. Check the date if it was not.') "
         "END AS message",
+        NO_SOURCE,
     )
 
     # -- the project does not exist ----------------------------------------
@@ -340,6 +375,7 @@ def field_mapping_error():
             "concat('the mapping scopes a rule to project ', project_key, ', which does "
             "not exist on this Jira site, or the ingestion token cannot see it. Every "
             "rule scoped to it is dead.') AS message",
+            NO_SOURCE,
         )
     )
 
@@ -386,14 +422,59 @@ def field_mapping_error():
             "concat(canonical_name, ' is declared ', canonical_type, ', which needs a Jira "
             "field of type ', expected_jira_type, ', but ', field_id, ' is of type ', "
             "jira_field_type, '. The cast returns NULL rather than failing.') AS message",
+            NO_SOURCE,
         )
     )
 
     problems = (
-        static.selectExpr(*PROBLEM_COLUMNS)
+        static.selectExpr(*PROBLEM_COLUMNS_WITH_SOURCE)
         .unionByName(unknown_field)
         .unionByName(retired_field)
         .unionByName(unknown_project)
         .unionByName(type_mismatch)
     )
+    if not CFG.corrections.is_empty:
+        problems = problems.unionByName(_matched_nothing())
     return _stamped(problems)
+
+
+def _matched_nothing():
+    """The failure a value correction has: it reaches nothing and says nothing.
+
+    A correction leaves no mark on the rows it changes - that is the design, so
+    that a corrected value is indistinguishable from one Jira always had right -
+    which means an entry scoped to an issue key this site does not have looks
+    exactly like one that worked. `silver_restatement` has already counted what
+    each entry's scope selects in the history, so this is a filter rather than a
+    second scan of it.
+
+    Scope, never the entry's `match` guard: once the correction has been applied
+    the column no longer holds the value the guard names, so counting on the
+    guard would report zero for every entry that did its job.
+
+    Called only when something is actually restated, and that guard is
+    load-bearing rather than an optimisation. It is the one check in this module
+    that reads a dataset built from the issue tables, so an unconditional read
+    would put `silver_field_mapping_error` downstream of the SCD2 flow - and a
+    table whose job is to explain a broken silver update must not be skipped by
+    one. With no corrections the read is not built, `silver_restatement` reads
+    nothing either, and the graph is exactly what it was before either existed.
+    """
+    return (
+        spark.read.table(RESTATEMENT_TABLE)  # noqa: F821
+        .where("issues_in_scope = 0")
+        .selectExpr(
+            "'error' AS severity",
+            "'restatement_matched_nothing' AS check_name",
+            "column_name AS canonical_name",
+            "CAST(NULL AS STRING) AS project_key",
+            "CAST(NULL AS STRING) AS field_id",
+            "concat('restatement ', restatement_id, ' restates ', column_name, ' but "
+            f"its scope selects no issue in {ISSUE_SCD2}, so it corrects nothing. An "
+            "issue key or id this site does not have is the usual cause - a key is "
+            "also rewritten when an issue moves between projects, and the numeric id "
+            "is not. A window that closed before the payloads it meant to cover, or a "
+            "project key that has been renamed, produce the same reading.') AS message",
+            "CAST(NULL AS STRING) AS source_path",
+        )
+    )

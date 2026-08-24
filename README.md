@@ -126,6 +126,9 @@ pyproject.toml                       wheel definition, console scripts
 conf/                                ← the per-environment custom field mapping
   dev.yml  uat.yml  prd.yml          canonical names → customfield_NNNNN, per project and window
 
+restatement/                         ← the per-environment value corrections. Optional
+  dev.yml  uat.yml  prd.yml          "this column held the wrong value; here is the right one"
+
 resources/
   jira_lakehouse.job.yml             the hourly ingest job: extract -> bronze -> silver
   jira_lakehouse.bronze.pipeline.yml the Volume -> bronze_*
@@ -147,6 +150,7 @@ src/jira_lakehouse/                  ← everything Python, one package
 
   silver/                            ← the silver vocabulary, importable, no spark
     fieldmap.py                      conf/<env>.yml: loading, precedence, SQL grammar
+    restatement.py                   restatement/<env>.yml: scoped value corrections
     schema.py                        the silver column set and the SCD2 change hash
     reference.py                     one column list per dimension view
     sources.py                       how silver reads bronze: the three "current" rules
@@ -157,6 +161,7 @@ src/jira_lakehouse/                  ← everything Python, one package
 
   pipelines/silver/                  ← pipeline 2 of 2, layer 2
     00_field_map.py                  resolved mapping + mapping-error tables
+    05_restatement.py                the value corrections, and what each one reached
     10_issue_tables.py               issue_current (AUTO CDC SCD1) + issue_scd2 (SCD2)
     20_issue_children.py             links and watchers, at child grain
     30_dimensions.py                 22 dimension views + a de-fanned sprint view
@@ -164,7 +169,7 @@ src/jira_lakehouse/                  ← everything Python, one package
 
 docs/
   pipeline.md                        how the declarative pipeline works, in depth
-  silver.md                          the mapping file, the two issue tables, the children
+  silver.md                          the mapping file, restatements, the two issue tables
   extract-syntax.md                  conf/<env>.yml `extract`: every Jira value shape
   jira-api-pitfalls.md               rate limits, consistency, timezones, gotchas
   queries.md                         how to query VARIANT + monitoring SQL
@@ -177,11 +182,12 @@ tests/                               pure-Python, no Databricks or Jira needed
   test_reference_projection.py       dimension projections, stamps, key types
   test_child_projection.py           per-issue projections, aliases, the audit tail
   test_fieldmap.py                   mapping precedence, extract grammar, conf files
+  test_restatement.py                correction scope, typed literals, the digest order
   test_table_naming.py               prefix/suffix across every pipeline module
   test_audit.py                      the delete path: ceiling, key lookup, run order
 ```
 
-> **`pipelines/` is in the package but not in the wheel.** Those six files are
+> **`pipelines/` is in the package but not in the wheel.** Those seven files are
 > *executed* by the pipeline runtime as notebooks — `spark` is injected, there is
 > no `__file__`, and the leading digits mean `import` could not reach them anyway.
 > They live under `src/jira_lakehouse/` so all the Python is in one place, and
@@ -193,7 +199,7 @@ tests/                               pure-Python, no Databricks or Jira needed
 > `jira_lakehouse.specs` and `jira_lakehouse.silver.*` and keep the entity
 > registry and the naming rules defined exactly once. Anything worth
 > unit-testing therefore belongs in the wheel rather than here — which is the
-> whole reason `naming.py` and the four `silver/` modules exist as importable
+> whole reason `naming.py` and the five `silver/` modules exist as importable
 > ones.
 >
 > **Nothing but pipeline sources goes in that directory.** The pipelines API only
@@ -620,7 +626,7 @@ or 1.
 
 **Rebuild the silver tables without touching Jira**
 Full refresh the **silver** pipeline — that is what the split is for. It rebuilds
-all 30 datasets from `bronze_*` and cannot reach the landing layer.
+all 31 datasets from `bronze_*` and cannot reach the landing layer.
 
 ```bash
 databricks bundle run jira_lakehouse_silver -t dev --full-refresh-all
@@ -646,6 +652,44 @@ doing its job; `silver_field_mapping` says so, with `resolution = 'shadowed'` an
 the name of the canonical field that claimed the id. After a change that moves a
 rule's window, widen the query to `severity IN ('error', 'warning')`. Full triage
 in [docs/silver.md §9](docs/silver.md).
+
+**A value in Jira was wrong, and the history still shows it**
+
+Fixing it in Jira repairs `silver_issue_current` on the next run and cannot repair
+`silver_issue_scd2`, which records what we *observed* — so the month of wrong
+values stays, and the fix arrives there as one more version describing a Jira edit
+rather than a business change. Declare the correction instead:
+
+```yaml
+# restatement/prd.yml
+restatements:
+  - id: rst-1234-team-name
+    column: team_name
+    reason: "PROJ-1234 was created against team 'Platfrom'; Jira fixed 2026-08-24."
+    issues: ["PROJ-1234"]
+    match: "Platfrom"
+    value: "Platform"
+    effective_until: "2026-08-24T00:00:00Z"
+```
+
+Deploy, then full-refresh the silver pipeline. The correction is applied when the
+payloads are standardised and *before* the state digest, so the replay corrects
+the whole history **and merges the two SCD2 versions either side of the Jira fix
+into one**. `payload` keeps the original value on purpose — that is the audit
+trail, and it is what makes the correction reversible by deleting the entry.
+
+Drop `issues` and keep `match` and the same shape is a site-wide value remap, for
+a code that was wrong wherever it appeared. Check what each entry reached:
+
+```sql
+SELECT restatement_id, issues_in_scope, states_asserting_value, states_still_matching
+FROM   main.bronze.silver_restatement ORDER BY restatement_id;
+```
+
+`issues_in_scope = 0` means the entry names no issue this site has, and is an
+`error` row in the mapping-error table rather than a silent no-op.
+`states_still_matching = 0` means it reached everything it was written for. Full
+procedure in [docs/silver.md §2.7](docs/silver.md).
 
 **Adding a custom field to silver**
 One entry in **all three** `conf/*.yml`, each with that environment's own field

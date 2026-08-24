@@ -10,7 +10,8 @@
     The same columns plus a validity interval. SCD Type 2 via `AUTO CDC` over the
     same stream, tracking history on the state digest alone, so a payload whose
     tracked columns are unchanged updates the open row rather than opening a new
-    one.
+    one - which is also what lets a declared correction *merge* two versions, see
+    below.
 
 Both carry the same columns, from the same definitions in
 `jira_lakehouse.silver.schema`: Jira's system fields, the canonical custom fields
@@ -66,6 +67,39 @@ Three consequences of that, none of them obvious:
   silver refresh changes that, because it replays the same payloads; only a full
   re-*extract* (`extract/full.py`) gives those issues a post-migration payload to
   standardise.
+
+Correcting a value Jira got wrong
+---------------------------------
+The section above is about a field *moving*. The other half of the same problem
+is a field being *wrong*: an issue created against a misspelled team name, thirty
+days of payloads carrying it, and then a Jira admin fixing the field. That fix
+repairs `silver_issue_current` on the next ordinary run - it publishes the newest
+payload, and the newest payload is now right - and cannot repair this table,
+which records what we observed and what we observed was wrong.
+
+`restatement/<env>.yml` is where the correction is declared, and
+`jira_lakehouse.silver.restatement` is what it becomes: one more pass of
+`selectExpr` inside `CFG.standardise`, after the canonical columns and before
+`state_hash`. So the correction reaches both issue tables, and on this one it
+reaches every payload bronze holds.
+
+What that does to the row set is the part worth knowing:
+
+* **A correction can *remove* a version.** The digest is taken after the
+  correction, so the thirty pre-fix payloads and the first post-fix one now
+  produce the same `state_hash`, `track_history_column_list` opens nothing at the
+  boundary, and the two intervals merge into one keeping the earlier
+  `valid_from_at`. That is the point of the feature: the version that recorded a
+  Jira *edit* rather than a business change stops existing.
+* **Only for a tracked column.** The digest reads
+  `issue_scd2.tracked_columns`, so correcting a column outside that list changes
+  the value on both tables and merges nothing. The mapping-error table says so at
+  `info` when it happens.
+* **It needs the same full refresh a mapping edit needs**, and for the same
+  reason: only a replay re-standardises payloads already merged.
+* **`payload` keeps the original value on purpose**, so the row carries both the
+  correction and the evidence for it - and deleting the entry and refreshing
+  again puts the observed history back, versions and all.
 
 Why AUTO CDC and not a window over the stream
 ---------------------------------------------
@@ -195,20 +229,26 @@ CDC_AUDIT = ("_op", *S.AUDIT_COLUMNS)
 
 
 def expect_observed_at(fn):
-    """Warn if a payload arrives with no `_extracted_at`, when the mapping reads it.
+    """Warn if a payload arrives with no `_extracted_at`, when a published value reads it.
 
     Conditional, because the expectation is only meaningful when a window exists.
-    With no bounded rule the column is pure traceability and a NULL costs nothing;
-    with one, a NULL makes every window predicate NULL, the branch is skipped, and
-    the row silently takes the `ELSE` - which is the *post*-cutover rule applied
-    to a payload of unknown vintage. That is the one wrong answer this feature can
-    produce without saying anything, so it says something.
+    With no bounded rule and no bounded correction the column is pure
+    traceability and a NULL costs nothing; with either, a NULL makes every window
+    predicate NULL, the branch is skipped, and the row silently takes the `ELSE`.
+    For a mapping rule that is the *post*-cutover field id applied to a payload of
+    unknown vintage; for a restatement it is the uncorrected value on a payload
+    the correction was written for. Both are the one wrong answer these features
+    can produce without saying anything, so it says something.
+
+    `reads_observed_at` covers both files, because the two are one question here:
+    what makes the check worth running is that something published is *computed*
+    from this column rather than merely stamped with it.
 
     A warning rather than `expect_or_drop`: the row is still the best record of
     that issue we have, and every other column on it is right. Dropping it would
     trade a wrong story-point value for a missing issue.
     """
-    if not CFG.time_scoped_names:
+    if not CFG.reads_observed_at:
         return fn
     return dp.expect("observed_at_present", f"{S.OBSERVED_AT} IS NOT NULL")(fn)
 
@@ -372,7 +412,9 @@ dp.create_auto_cdc_flow(
         "file - this table's own block; the default '*' tracks every standardised "
         "column, and never `payload`. A change to that file, or to that list, needs a "
         "full refresh: it moves the state digest, so the row set goes stale and not "
-        "just a column. "
+        "just a column. So does an entry in restatement/<env>.yml, which asserts a "
+        "corrected value for a column and can therefore merge the two versions either "
+        "side of a Jira fix into one - see silver_restatement. "
         "State history is at extraction granularity: a tracked column that moved "
         "twice between two runs shows one version, not two."
     ),

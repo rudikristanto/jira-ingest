@@ -57,6 +57,12 @@ from pathlib import Path
 from typing import Any
 
 from ..specs import FULL_REFRESH_ENTITIES
+
+# Imported as a module, not name by name, because `restatement` spells three
+# things the way `fieldmap` already spells them - a `Resolution`, a `resolve`, a
+# `load` - and this module holds both files' worth. An unqualified `Resolution`
+# here would be a silent choice about which file's rules were meant.
+from . import restatement
 from .fieldmap import (
     OBSERVED_AT,
     SCD2_TABLE,
@@ -66,6 +72,7 @@ from .fieldmap import (
     MappingProblem,
     Resolution,
     column_sql,
+    element_type,
     is_supported_type,
     load_field_map,
     read_sql,
@@ -107,14 +114,20 @@ ISSUE_WATCHER = "issue_watcher"
 #: it keeps the same name.
 AUDIT_RECORDS = "audit_records"
 
-#: The mapping made visible: what it resolved to, and what is wrong with it.
+#: The mapping made visible: what it resolved to, and what is wrong with it. The
+#: error table reports on the restatement file as well - one triage query rather
+#: than two - and `mapping_path` on each row says which file it is about.
 FIELD_MAPPING = "field_mapping"
 FIELD_MAPPING_ERROR = "field_mapping_error"
 
-#: Everything silver publishes that is not a dimension view.
+#: Everything silver publishes that is not a dimension view. `RESTATEMENT` takes
+#: its name from the module that owns the concept, the way `ISSUE_SCD2` takes its
+#: from `fieldmap` - so the directory holding the file, the block it configures
+#: and the table reporting on it cannot drift apart.
 SILVER_FACTS = (
     FIELD_MAPPING,
     FIELD_MAPPING_ERROR,
+    restatement.RESTATEMENT,
     ISSUE_CURRENT,
     ISSUE_SCD2,
     ISSUE_SCD2_STATES,
@@ -140,95 +153,129 @@ def dimension_entities() -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 
-def _v(path: str, typ: str = "string") -> str:
+def _read(path: str, typ: str) -> str:
+    """`try_variant_get` over the payload. SQL only - the builders below pair it
+    with the type it produced, since the table wants both."""
     return f"try_variant_get(payload, '$.{path}', '{typ}')"
 
 
-def _ts(path: str) -> str:
-    return read_sql(f"$.{path}", "timestamp")
+def _v(path: str, typ: str = "string") -> tuple[str, str]:
+    return _read(path, typ), typ
 
 
-def _date(path: str) -> str:
-    return read_sql(f"$.{path}", "date")
+def _ts(path: str) -> tuple[str, str]:
+    return read_sql(f"$.{path}", "timestamp"), "timestamp"
 
 
-def _names(path: str) -> str:
+def _date(path: str) -> tuple[str, str]:
+    return read_sql(f"$.{path}", "date"), "date"
+
+
+def _names(path: str) -> tuple[str, str]:
     """`name` off each element of an array-of-objects field (components, versions)."""
     return (
-        f"filter(transform({_v(path, 'array<variant>')}, "
-        f"x -> try_variant_get(x, '$.name', 'string')), v -> v IS NOT NULL)"
+        (
+            f"filter(transform({_read(path, 'array<variant>')}, "
+            f"x -> try_variant_get(x, '$.name', 'string')), v -> v IS NOT NULL)"
+        ),
+        "array<string>",
     )
 
 
-def _ids(path: str) -> str:
+def _ids(path: str) -> tuple[str, str]:
     return (
-        f"filter(transform({_v(path, 'array<variant>')}, "
-        f"x -> try_variant_get(x, '$.id', 'string')), v -> v IS NOT NULL)"
+        (
+            f"filter(transform({_read(path, 'array<variant>')}, "
+            f"x -> try_variant_get(x, '$.id', 'string')), v -> v IS NOT NULL)"
+        ),
+        "array<string>",
     )
 
 
-#: `(column, sql over payload, kind)`. `kind` is `array` or `scalar`, and is only
-#: consulted when building the SCD2 change hash - an array has to be sorted
-#: before it is hashed or Jira handing back the same sprint list in a different
-#: order invents a version that never happened.
-SYSTEM_COLUMNS: tuple[tuple[str, str, str], ...] = (
-    ("issue_key", _v("key"), "scalar"),
-    ("project_id", _v("fields.project.id"), "scalar"),
-    ("project_key", _v("fields.project.key"), "scalar"),
-    ("project_name", _v("fields.project.name"), "scalar"),
-    ("issue_type_id", _v("fields.issuetype.id"), "scalar"),
-    ("issue_type_name", _v("fields.issuetype.name"), "scalar"),
-    ("issue_type_hierarchy_level", _v("fields.issuetype.hierarchyLevel", "int"), "scalar"),
-    ("is_subtask", _v("fields.issuetype.subtask", "boolean"), "scalar"),
-    ("parent_issue_id", _v("fields.parent.id"), "scalar"),
-    ("parent_issue_key", _v("fields.parent.key"), "scalar"),
-    ("summary", _v("fields.summary"), "scalar"),
-    ("status_id", _v("fields.status.id"), "scalar"),
-    ("status_name", _v("fields.status.name"), "scalar"),
-    # 'new' / 'indeterminate' / 'done' - the vocabulary silver_status_category
-    # uses, so it joins, and the only status attribute that is stable enough to
-    # base a cycle-time definition on. Workflow names are not.
-    ("status_category_key", _v("fields.status.statusCategory.key"), "scalar"),
-    ("status_category_name", _v("fields.status.statusCategory.name"), "scalar"),
-    ("priority_id", _v("fields.priority.id"), "scalar"),
-    ("priority_name", _v("fields.priority.name"), "scalar"),
-    ("resolution_id", _v("fields.resolution.id"), "scalar"),
-    ("resolution_name", _v("fields.resolution.name"), "scalar"),
-    ("assignee_account_id", _v("fields.assignee.accountId"), "scalar"),
-    ("assignee_display_name", _v("fields.assignee.displayName"), "scalar"),
-    ("reporter_account_id", _v("fields.reporter.accountId"), "scalar"),
-    ("reporter_display_name", _v("fields.reporter.displayName"), "scalar"),
-    ("creator_account_id", _v("fields.creator.accountId"), "scalar"),
-    ("security_level_id", _v("fields.security.id"), "scalar"),
-    ("labels", _v("fields.labels", "array<string>"), "array"),
-    ("component_ids", _ids("fields.components"), "array"),
-    ("component_names", _names("fields.components"), "array"),
-    ("fix_version_ids", _ids("fields.fixVersions"), "array"),
-    ("fix_version_names", _names("fields.fixVersions"), "array"),
-    ("affects_version_names", _names("fields.versions"), "array"),
-    ("created_at", _ts("fields.created"), "scalar"),
-    ("updated_at", _ts("fields.updated"), "scalar"),
-    ("resolved_at", _ts("fields.resolutiondate"), "scalar"),
-    ("status_changed_at", _ts("fields.statuscategorychangedate"), "scalar"),
-    # Date, not instant: Jira stores a due date with no time component, and
-    # widening it to a timestamp invents a midnight in some timezone.
-    ("due_date", _date("fields.duedate"), "scalar"),
-    ("original_estimate_seconds", _v("fields.timeoriginalestimate", "bigint"), "scalar"),
-    ("remaining_estimate_seconds", _v("fields.timeestimate", "bigint"), "scalar"),
-    ("time_spent_seconds", _v("fields.timespent", "bigint"), "scalar"),
-    ("aggregate_time_spent_seconds", _v("fields.aggregatetimespent", "bigint"), "scalar"),
-    (
-        "aggregate_original_estimate_seconds",
-        _v("fields.aggregatetimeoriginalestimate", "bigint"),
-        "scalar",
-    ),
-    ("watch_count", _v("fields.watches.watchCount", "int"), "scalar"),
-    ("comment_count", _v("fields.comment.total", "int"), "scalar"),
-    ("vote_count", _v("fields.votes.votes", "int"), "scalar"),
-    ("subtask_count", f"size({_v('fields.subtasks', 'array<variant>')})", "scalar"),
+def _count_of(path: str) -> tuple[str, str]:
+    """How many elements an array-valued field has. `size` returns an `int`."""
+    return f"size({_read(path, 'array<variant>')})", "int"
+
+
+#: `(column, sql over payload, declared type)`, and the type does two jobs.
+#:
+#: It says whether the SCD2 change hash has to `array_sort` the column before
+#: hashing it - an array has to be sorted or Jira handing back the same sprint
+#: list in a different order invents a version that never happened - which is
+#: what a hand-maintained `array`/`scalar` flag used to say, less precisely.
+#:
+#: And it is what `..restatement` casts a corrected value to. A `CASE` whose
+#: branches disagree about type is resolved by Spark's coercion rules rather
+#: than by anything written down here, and could widen the published column,
+#: which is the contract every query downstream is written against. So the
+#: literal is typed from the column, and the column's type is stated once, here,
+#: by the same call that produced its SQL.
+SYSTEM_COLUMNS: tuple[tuple[str, str, str], ...] = tuple(
+    (name, sql, typ)
+    for name, (sql, typ) in (
+        ("issue_key", _v("key")),
+        ("project_id", _v("fields.project.id")),
+        ("project_key", _v("fields.project.key")),
+        ("project_name", _v("fields.project.name")),
+        ("issue_type_id", _v("fields.issuetype.id")),
+        ("issue_type_name", _v("fields.issuetype.name")),
+        ("issue_type_hierarchy_level", _v("fields.issuetype.hierarchyLevel", "int")),
+        ("is_subtask", _v("fields.issuetype.subtask", "boolean")),
+        ("parent_issue_id", _v("fields.parent.id")),
+        ("parent_issue_key", _v("fields.parent.key")),
+        ("summary", _v("fields.summary")),
+        ("status_id", _v("fields.status.id")),
+        ("status_name", _v("fields.status.name")),
+        # 'new' / 'indeterminate' / 'done' - the vocabulary silver_status_category
+        # uses, so it joins, and the only status attribute that is stable enough to
+        # base a cycle-time definition on. Workflow names are not.
+        ("status_category_key", _v("fields.status.statusCategory.key")),
+        ("status_category_name", _v("fields.status.statusCategory.name")),
+        ("priority_id", _v("fields.priority.id")),
+        ("priority_name", _v("fields.priority.name")),
+        ("resolution_id", _v("fields.resolution.id")),
+        ("resolution_name", _v("fields.resolution.name")),
+        ("assignee_account_id", _v("fields.assignee.accountId")),
+        ("assignee_display_name", _v("fields.assignee.displayName")),
+        ("reporter_account_id", _v("fields.reporter.accountId")),
+        ("reporter_display_name", _v("fields.reporter.displayName")),
+        ("creator_account_id", _v("fields.creator.accountId")),
+        ("security_level_id", _v("fields.security.id")),
+        ("labels", _v("fields.labels", "array<string>")),
+        ("component_ids", _ids("fields.components")),
+        ("component_names", _names("fields.components")),
+        ("fix_version_ids", _ids("fields.fixVersions")),
+        ("fix_version_names", _names("fields.fixVersions")),
+        ("affects_version_names", _names("fields.versions")),
+        ("created_at", _ts("fields.created")),
+        ("updated_at", _ts("fields.updated")),
+        ("resolved_at", _ts("fields.resolutiondate")),
+        ("status_changed_at", _ts("fields.statuscategorychangedate")),
+        # Date, not instant: Jira stores a due date with no time component, and
+        # widening it to a timestamp invents a midnight in some timezone.
+        ("due_date", _date("fields.duedate")),
+        ("original_estimate_seconds", _v("fields.timeoriginalestimate", "bigint")),
+        ("remaining_estimate_seconds", _v("fields.timeestimate", "bigint")),
+        ("time_spent_seconds", _v("fields.timespent", "bigint")),
+        ("aggregate_time_spent_seconds", _v("fields.aggregatetimespent", "bigint")),
+        (
+            "aggregate_original_estimate_seconds",
+            _v("fields.aggregatetimeoriginalestimate", "bigint"),
+        ),
+        ("watch_count", _v("fields.watches.watchCount", "int")),
+        ("comment_count", _v("fields.comment.total", "int")),
+        ("vote_count", _v("fields.votes.votes", "int")),
+        ("subtask_count", _count_of("fields.subtasks")),
+    )
 )
 
-SYSTEM_COLUMN_NAMES = tuple(name for name, _sql, _kind in SYSTEM_COLUMNS)
+#: `column -> declared type`, for the two callers that want the lookup rather
+#: than the table: the change hash, and the restatement literal.
+SYSTEM_COLUMN_TYPES: dict[str, str] = {
+    name: typ for name, _sql, typ in SYSTEM_COLUMNS
+}
+
+SYSTEM_COLUMN_NAMES = tuple(name for name, _sql, _type in SYSTEM_COLUMNS)
 
 #: Carried through from bronze's envelope so a silver row can always be traced
 #: back to the extractor run that produced it.
@@ -338,6 +385,10 @@ class SilverConfig:
     #: the table actually has. `field_map.declared_tracked_columns` is what the
     #: file said; this is what the digest is built from.
     tracked_columns: tuple[str, ...]
+    #: `restatement/<env>.yml`, resolved against the columns above. Empty - and
+    #: costing nothing, not even a projection - for an environment where no value
+    #: has been corrected, which is most of them most of the time.
+    corrections: restatement.Resolution
     problems: tuple[MappingProblem, ...]
 
     # ------------------------------------------------------------- vocabulary
@@ -376,16 +427,41 @@ class SilverConfig:
                 scoped.add(name)
         return tuple(name for name in self.canonical_names if name in scoped)
 
+    @property
+    def reads_observed_at(self) -> bool:
+        """Is `_extracted_at` an *input* to a published value, rather than a stamp?
+
+        True when the mapping bounds a rule with `effective_from`/`effective_until`,
+        and true when a restatement does. The two are one question wherever the
+        answer is acted on: both compile to a predicate over the same column, and
+        a payload that arrives without it takes the wrong branch of both, silently.
+        """
+        return bool(self.time_scoped_names) or self.corrections.reads_observed_at
+
+    @property
+    def restated_columns(self) -> tuple[str, ...]:
+        """The columns a restatement rewrites, in the order the tables publish them."""
+        restated = set(self.corrections.restated_columns)
+        return tuple(name for name in self.standard_columns if name in restated)
+
     # ---------------------------------------------------------------- shaping
 
     def standardise(self, source: Any, audit: tuple[str, ...] = AUDIT_COLUMNS) -> Any:
         """`(issue_id, payload, audit...)` -> the full standardised column set.
 
-        Two passes on purpose. A canonical column's `CASE` tests `project_key`,
-        and SQL cannot reference an alias defined in the same `SELECT`, so the
-        system columns have to land first. `payload` survives both passes because
-        it is published: it is the last column before the audit tail on every
-        issue table that carries it.
+        Up to three passes, and each boundary is forced by SQL rather than
+        chosen. A canonical column's `CASE` tests `project_key`, and SQL cannot
+        reference an alias defined in the same `SELECT`, so the system columns
+        have to land first. A restatement's `CASE` tests the standardised value
+        it is correcting - and `issue_key`, and `project_key` - so it cannot be
+        in the same `SELECT` as either group, and comes last. `payload` survives
+        all three because it is published: it is the last column before the audit
+        tail on every issue table that carries it, and a restatement deliberately
+        leaves it holding whatever Jira sent.
+
+        The third pass is skipped entirely when nothing is restated, which is the
+        normal case, so the plan is unchanged for a deployment with no
+        `restatement/<env>.yml`.
 
         `audit` is a parameter rather than a constant because
         `silver_issue_current` standardises a *stream* on its way into an AUTO CDC
@@ -394,25 +470,65 @@ class SilverConfig:
         table, so the published column set is the same either way.
 
         It is also the reason for the check below. A time-scoped canonical column
-        reads `_extracted_at` in its second-pass `CASE`, which only works because
-        the audit tail is projected in the first - so narrowing `audit` past that
-        column turns a mapping decision into an `AnalysisException` several frames
-        away, naming a column nobody wrote. Said here instead, once, in terms of
-        the file that caused it.
+        reads `_extracted_at` in its second-pass `CASE`, and a time-scoped
+        restatement reads it in the third - both of which only work because the
+        audit tail is projected in the first. So narrowing `audit` past that
+        column turns a configuration decision into an `AnalysisException` several
+        frames away, naming a column nobody wrote. Said here instead, once, in
+        terms of the file that caused it.
         """
-        scoped = self.time_scoped_names
-        if scoped and OBSERVED_AT not in audit:
-            raise ValueError(
-                f"standardise() was given audit={audit!r}, which omits {OBSERVED_AT!r}, "
-                f"but {len(scoped)} canonical column(s) are scoped in time by "
-                f"`effective_from`/`effective_until` in {self.field_map.path} and read "
-                f"it: {', '.join(scoped)}. Keep {OBSERVED_AT!r} in the audit tail, or "
-                "remove the bounds from the mapping."
-            )
-        system = [f"{sql} AS {name}" for name, sql, _kind in SYSTEM_COLUMNS]
+        self._require_observed_at(audit)
+        system = [f"{sql} AS {name}" for name, sql, _type in SYSTEM_COLUMNS]
         canonical = [f"{sql} AS {name}" for name, sql in self.canonical_columns]
-        return source.selectExpr("issue_id", *system, "payload", *audit).selectExpr(
+        standardised = source.selectExpr("issue_id", *system, "payload", *audit).selectExpr(
             "issue_id", *SYSTEM_COLUMN_NAMES, *canonical, "payload", *audit
+        )
+        if self.corrections.is_empty:
+            return standardised
+        return standardised.selectExpr(
+            "issue_id", *self._restated_columns(), "payload", *audit
+        )
+
+    def _restated_columns(self) -> list[str]:
+        """Every published column, restated where a correction claims it.
+
+        An untouched column is projected by *name* rather than re-derived, so the
+        third pass is a rename-free passthrough for the forty-odd columns no
+        correction mentions and the plan says as much.
+        """
+        return [
+            f"{sql} AS {name}" if (sql := self.corrections.sql_for(name)) else name
+            for name in self.standard_columns
+        ]
+
+    def _require_observed_at(self, audit: tuple[str, ...]) -> None:
+        """Refuse an audit tail that drops a column a published value is computed from."""
+        if OBSERVED_AT in audit or not self.reads_observed_at:
+            return
+        reasons = []
+        if self.time_scoped_names:
+            reasons.append(
+                f"{len(self.time_scoped_names)} canonical column(s) are scoped in time "
+                f"by `effective_from`/`effective_until` in {self.field_map.path} "
+                f"({', '.join(self.time_scoped_names)})"
+            )
+        if self.corrections.reads_observed_at:
+            bounded = sorted(
+                {
+                    resolved.entry.id
+                    for resolved in self.corrections.entries
+                    if resolved.entry.window.is_bounded
+                }
+            )
+            reasons.append(
+                f"{len(bounded)} restatement(s) in {self.corrections.path} "
+                f"are bounded in time ({', '.join(bounded)})"
+            )
+        raise ValueError(
+            f"standardise() was given audit={audit!r}, which omits {OBSERVED_AT!r}, but "
+            + "; and ".join(reasons)
+            + f", and they read it. Keep {OBSERVED_AT!r} in the audit tail, or remove "
+            "the bounds."
         )
 
     # ------------------------------------------------------------------- scd2
@@ -457,9 +573,9 @@ class SilverConfig:
         a field's shape as well as its id needs a second canonical name, because
         one `type` cannot be right on both sides.
         """
-        for name, _sql, kind in SYSTEM_COLUMNS:
-            if name == column:
-                return kind
+        declared = SYSTEM_COLUMN_TYPES.get(column)
+        if declared is not None:
+            return "array" if element_type(declared) else "scalar"
         field = next((f for f in self.field_map.fields if f.name == column), None)
         published_as_array = (
             field is not None and field.is_array and is_supported_type(field.type)
@@ -483,31 +599,94 @@ class SilverConfig:
                 problem.project_key,
                 problem.field_id,
                 problem.message,
+                problem.source_path,
             )
             for problem in self.problems
         ]
 
 
+#: `source_path` is which configuration file the problem is in, and is NULL for
+#: everything raised against `conf/<env>.yml` - the pipeline fills that path in,
+#: so the mapping checks need no opinion about where they live. A restatement
+#: problem carries `restatement/<env>.yml`, which is how one error table reports
+#: on two files without a reader having to guess.
 PROBLEM_SCHEMA = (
     "severity string, check_name string, canonical_name string, "
-    "project_key string, field_id string, message string"
+    "project_key string, field_id string, message string, source_path string"
 )
 
 
-def build_config(field_map: FieldMap) -> SilverConfig:
+def build_config(field_map: FieldMap, corrections: Any = None) -> SilverConfig:
+    """One environment's two configuration files, resolved into column definitions.
+
+    `corrections` is optional and defaults to "nothing has been corrected here",
+    so every caller written before restatements existed - the tests, mostly -
+    still gets the same config it always did.
+
+    Order matters between the two: a restatement names a *published* column, and
+    which columns are published is the mapping's answer. So the mapping resolves
+    first, and the restatement is checked against what came out of it - including
+    the canonical fields that were dropped for taking a reserved name, which are
+    then not restatable either, and say so.
+    """
     resolution = resolve(field_map)
     publishable, reserved = _drop_reserved_names(field_map)
     canonical = tuple(
         (field.name, column_sql(resolution, field)) for field in publishable
     )
     tracked, problems = _resolve_tracked(field_map, tuple(name for name, _ in canonical))
+    restated = restatement.resolve(
+        corrections
+        if corrections is not None
+        else restatement.empty(field_map.environment),
+        _restatable_columns(publishable),
+        _unrestatable_columns(publishable),
+        tracked,
+    )
     return SilverConfig(
         field_map=field_map,
         resolution=resolution,
         canonical_columns=canonical,
         tracked_columns=tracked,
-        problems=tuple(resolution.problems) + tuple(reserved) + tuple(problems),
+        corrections=restated,
+        problems=(
+            tuple(resolution.problems)
+            + tuple(reserved)
+            + tuple(problems)
+            + tuple(restated.problems)
+        ),
     )
+
+
+def _restatable_columns(publishable: tuple[Any, ...]) -> dict[str, str]:
+    """`column -> declared type`, for every column a restatement may correct.
+
+    The system columns and the canonical ones - which is everything the issue
+    tables publish except `payload` and the audit tail.
+
+    A canonical field whose declared `type` is not one this layer can spell is
+    published as `CAST(NULL AS STRING)`, so `string` is what it is offered as
+    here. Typing the literal from the *declared* type instead would emit a cast
+    the column cannot hold, and the reason it cannot is already an error row of
+    its own.
+    """
+    columns = dict(SYSTEM_COLUMN_TYPES)
+    for field in publishable:
+        columns[field.name] = field.type if is_supported_type(field.type) else "string"
+    return columns
+
+
+def _unrestatable_columns(publishable: tuple[Any, ...]) -> tuple[str, ...]:
+    """Columns that exist on the issue tables and may not be corrected.
+
+    `RESERVED_COLUMN_NAMES` is the whole occupied namespace; take the restatable
+    half out of it and what is left is the key both AUTO CDC flows merge on, the
+    verbatim payload, the extraction stamps, and the three columns the SCD2
+    projection adds on top. Named rather than inferred so the error message can
+    say which of "no such column" and "not that one" applies.
+    """
+    restatable = _restatable_columns(publishable)
+    return tuple(name for name in RESERVED_COLUMN_NAMES if name not in restatable)
 
 
 def _drop_reserved_names(
@@ -640,27 +819,47 @@ def _resolve_tracked(
 # Entry point for the pipeline modules
 # ---------------------------------------------------------------------------
 
-_CACHE: dict[str, SilverConfig] = {}
+_CACHE: dict[tuple[str, str], SilverConfig] = {}
 
 
 def silver_config(spark: Any, module_file: str | None = None) -> SilverConfig:
-    """Load `conf/<env>.yml` for the environment this pipeline is deployed to.
+    """Load this environment's `conf/<env>.yml`, and its `restatement/<env>.yml`.
 
-    `module_file` is only the off-platform fallback, for when no
-    `jira.field_map_path` is configured: pass `globals().get("__file__")` rather
-    than `__file__`, because the pipeline runs these modules as notebooks and a
-    notebook has no `__file__` to reference.
+    One environment name - `jira.field_map_env` - picks both files, because they
+    describe the same Jira site and a deployment reading one site's field ids
+    with another site's corrections is not a configuration anybody wants to be
+    able to express.
 
-    Cached per resolved path: the pipeline loads each silver module separately,
-    and all of them need the same answer.
+    The mapping is required and the restatement is not. A missing mapping means
+    silver has no standardised columns and there is nothing to run, so
+    `resolve_field_map_path` raises; a missing restatement means nothing has been
+    corrected, which is the healthy state, so it resolves to `None` and an `info`
+    row naming the paths it looked in.
+
+    `module_file` is only the off-platform fallback, for when neither
+    `jira.field_map_path` nor `jira.restatement_path` is configured: pass
+    `globals().get("__file__")` rather than `__file__`, because the pipeline runs
+    these modules as notebooks and a notebook has no `__file__` to reference.
+
+    Cached per resolved *pair* of paths: the pipeline loads each silver module
+    separately, all of them need the same answer, and a cache keyed on the
+    mapping alone would hand the second module the first module's corrections if
+    the two ever resolved differently.
     """
     environment = spark.conf.get("jira.field_map_env", "dev")
     path = resolve_field_map_path(
         spark.conf.get("jira.field_map_path", ""), environment, module_file
     )
-    key = str(Path(path).resolve())
+    configured = spark.conf.get("jira.restatement_path", "")
+    tried = restatement.candidate_paths(configured, environment, module_file)
+    corrections = restatement.resolve_restatement_path(configured, environment, module_file)
+
+    key = (str(Path(path).resolve()), str(corrections.resolve()) if corrections else "")
     if key not in _CACHE:
-        _CACHE[key] = build_config(load_field_map(path, environment))
+        _CACHE[key] = build_config(
+            load_field_map(path, environment),
+            restatement.load(corrections, environment, tried=tried),
+        )
     return _CACHE[key]
 
 
@@ -683,6 +882,7 @@ __all__ = [
     "SNAPSHOT_TAIL",
     "SYSTEM_COLUMNS",
     "SYSTEM_COLUMN_NAMES",
+    "SYSTEM_COLUMN_TYPES",
     "SilverConfig",
     "build_config",
     "dimension_entities",

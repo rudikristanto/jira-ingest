@@ -11,6 +11,11 @@ resources:
     # refresh replays the same bronze payloads either way, so it changes how they
     # resolve and never which of them exist - docs/silver.md 2.6.
     #
+    # An entry in restatement/<env>.yml needs the same refresh and is the one case
+    # where the row set of silver_issue_scd2 can get *smaller*: a corrected value
+    # feeds the state digest, so the two versions either side of a Jira fix collapse
+    # into one. Nothing else here can remove a version - docs/silver.md 2.7.
+    #
     # It also isolates failure in the direction that matters. Silver is the half
     # with configuration in it: a mapping typo, an unresolvable field id, a bad
     # `extract`, a window that does not cover the payloads it was meant to. In
@@ -64,6 +69,16 @@ resources:
         # a repository-relative path, which is what makes the stubbed tests work.
         jira.field_map_env: ${var.field_map_env}
         jira.field_map_path: ${workspace.file_path}/conf
+        # And the value corrections for the same environment - restatement/<env>.yml,
+        # which asserts that a column held a different value from the one the payload
+        # carried. One environment name picks both files, because they describe the
+        # same Jira site: reading one site's field ids with another site's corrections
+        # is not a configuration worth being able to express.
+        #
+        # Optional, unlike the mapping. No file means nothing has been corrected, which
+        # is the healthy state; the loader says where it looked in an `info` row of
+        # silver_field_mapping_error rather than failing the update.
+        jira.restatement_path: ${workspace.file_path}/restatement
         # Jira timestamps carry an offset; normalise all display/parsing to UTC
         # so nobody has to wonder which timezone a silver timestamp is in.
         spark.sql.session.timeZone: UTC

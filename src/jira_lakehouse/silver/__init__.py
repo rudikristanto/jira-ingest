@@ -5,6 +5,10 @@
                 `extract` grammar, the validity windows that scope a rule in
                 time, and the SQL each canonical field resolves to - over the
                 issue `payload`, and over `_extracted_at` where a rule is bounded
+`restatement`   `restatement/<env>.yml`: values Jira got wrong, what they
+                should have been, and the scoped `CASE` that asserts it - which
+                is what carries a correction into history rather than only into
+                the present
 `schema`        what a standardised issue looks like: dataset names, the
                 system column set, the SCD2 change hash, `SilverConfig`
 `reference`     one projection per reference entity - the columns the 22
@@ -13,7 +17,7 @@
                 newest-run, the recipes every module here shares
 ==============  ===========================================================
 
-All four are importable without a `spark`, which is the point of them living in
+All five are importable without a `spark`, which is the point of them living in
 the wheel rather than beside the pipeline sources: the precedence rules, the
 expression grammar and the definition of "current" are the parts that produce a
 *plausible* wrong answer when they are wrong, so they are unit-tested

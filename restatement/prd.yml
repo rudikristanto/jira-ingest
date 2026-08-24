@@ -1,0 +1,59 @@
+# Value restatements -- PRODUCTION
+#
+# restatement/dev.yml documents the file: the nine keys, what each one scopes,
+# why a correction reaches history at all, and what it does to
+# silver_issue_scd2. Read it there; this file is the same shape.
+#
+# Nothing here is promoted from another environment. An issue key names a
+# different issue on a different Jira site, so an entry copied from
+# restatement/uat.yml corrects whatever issue happens to hold that key here --
+# which is why `environment:` below is cross-checked against the deploy target
+# and a mismatch is an `error` row rather than a warning.
+#
+# Before adding an entry to this file
+# -----------------------------------
+#   1. Establish that Jira itself is right now. A restatement corrects the
+#      history of a value; if the current payload is still wrong, fix Jira first
+#      and let the next run repair silver_issue_current on its own. A correction
+#      standing in for an unfixed field is one nobody will remember to withdraw.
+#
+#   2. Find the instant Jira was fixed, in the gap between two extractor runs,
+#      and bound the entry with it. Unbounded is legal and is a no-op once the
+#      guard stops matching -- but the bound is what records *when we stopped
+#      being wrong*, and it is the only thing that stops the entry silently
+#      re-correcting a value somebody deliberately sets to the old one later:
+#
+#        SELECT max(_extracted_at) FROM main.bronze.bronze_issues
+#        WHERE _key = '<issue id>' AND <the wrong value was still there>;
+#
+#   3. Write `reason` as if the reader has never heard of the incident, because
+#      they have not. `payload` still holds the original value on purpose, so
+#      this sentence is the only account of why the two disagree.
+#
+#   4. Deploy, read the two tables below, and only then full-refresh. An entry
+#      whose scope matches nothing is an `error` row, not a silent no-op:
+#
+#        SELECT * FROM main.bronze.silver_field_mapping_error
+#        WHERE severity IN ('error', 'warning') ORDER BY check_name;
+#
+#        SELECT * FROM main.bronze.silver_restatement ORDER BY restatement_id;
+#
+#   5. Full-refresh the silver pipeline. A correction reaches silver_issue_current
+#      on the next ordinary run and reaches history only here -- the refresh is
+#      what replays bronze through the corrected expression, and it is what
+#      merges the SCD2 versions either side of the Jira fix:
+#
+#        databricks bundle run jira_lakehouse_silver --refresh-all -t prod
+#
+# Withdrawing one
+# ---------------
+# Delete the entry and full-refresh again. Nothing was overwritten -- bronze and
+# `payload` still hold what Jira sent -- so the history goes back to what we
+# observed, versions and all. That reversibility is the reason `payload` is left
+# disagreeing with the corrected column rather than patched to match it.
+
+restatement_version: 1
+environment: prd
+
+# Empty is the healthy state, and the whole file may be deleted when it is.
+restatements: []

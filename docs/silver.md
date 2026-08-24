@@ -435,9 +435,172 @@ completed migration looks like, not a mistake.
 
 ---
 
-## 3. The two observability tables
+### 2.7 Correcting a value Jira got wrong
 
-Read these first when a silver column is unexpectedly NULL.
+§2.6 is about a field *moving*. This is about a field being *wrong*, and it is a
+different problem with a different answer.
+
+An issue is created against team `Platfrom`. Thirty daily runs land thirty
+payloads carrying the typo. Somebody notices, an admin fixes the field in Jira,
+and the next run repairs `silver_issue_current` on its own — that table publishes
+the newest payload, and the newest payload is now right.
+
+`silver_issue_scd2` is **not** repaired, and cannot be. It records what we
+observed, and for thirty days we observed the wrong name. The Jira fix lands there
+as one more version: every point-in-time query over that month still returns the
+typo, and there is now a version boundary describing an *edit to Jira* rather than
+anything the business did.
+
+Bronze cannot be edited either — it is the archive of what Jira said, and what
+Jira said was wrong. Editing it destroys the evidence.
+
+So a correction is a third thing, declared in `restatement/<env>.yml`, a sibling
+of `conf/`:
+
+```yaml
+restatement_version: 1
+environment: prd
+
+restatements:
+  - id: rst-1234-team-name
+    column: team_name
+    reason: >-
+      PROJ-1234 was created against team 'Platfrom'. The admin corrected it in
+      Jira on 2026-08-24; bronze holds 30 days of payloads carrying the typo.
+    issues: ["PROJ-1234"]
+    match: "Platfrom"
+    value: "Platform"
+    effective_until: "2026-08-24T00:00:00Z"
+```
+
+**The file is optional.** No file means nothing has been corrected, which is the
+healthy state and what every environment ships with. It is picked by the same
+`field_map_env` the mapping is, because the two describe the same Jira site.
+
+#### The keys
+
+| | |
+|---|---|
+| `id` | required — the handle the correction is known by, in `silver_restatement`, in an error row, and in the conversation six months from now |
+| `column` | required — any column of the issue tables, system or canonical. Not `issue_id` or `payload` |
+| `value` | required — what it should have held. `value: null` is a real correction and is **not** the same as omitting the key |
+| `reason` | why. Optional, warned about when absent, and the only account of the correction a reader will find |
+| `issues` | issue keys, numeric ids, or a mix |
+| `projects` | project keys |
+| `match` | only correct rows where the column currently holds this. Null-safe, so `match: null` is a valid guard |
+| `effective_from`, `effective_until` | the window, over `_extracted_at`, exactly as in `sources:` |
+
+Everything after `value` is optional and they are **ANDed** — an entry applies to
+a row inside every scope it names. Which is what makes one shape cover both cases
+people bring:
+
+* name `issues` and you have corrected one issue;
+* omit `issues`, keep `match`, and you have a site-wide value remap — *wherever
+  this column read `D-0042` it should have read `D-4200`* — which needs no list
+  of issue keys at all and corrects issues nobody has found yet.
+
+#### Why the versions merge
+
+A correction is one more pass of `selectExpr` inside standardisation, after the
+canonical columns and **before** `state_hash`:
+
+```sql
+CASE WHEN payload IS NOT NULL
+          AND (issue_id IN ('10234') OR issue_key IN ('PROJ-1234'))
+          AND team_name <=> CAST('Platfrom' AS STRING)
+     THEN CAST('Platform' AS STRING)
+     ELSE team_name END AS team_name
+```
+
+Row-local, so it costs a projection and no shuffle, and it is the same expression
+over the streaming snapshot and over every historical payload the SCD2 build
+replays.
+
+That ordering is the whole feature. The digest is taken over the *corrected*
+columns, so after a full refresh the thirty pre-fix payloads and the first
+post-fix one produce the same `state_hash`, `AUTO CDC` opens no version at the
+boundary, and **the two intervals merge into one**, keeping the earlier
+`valid_from_at`. The version that recorded a Jira edit rather than a business
+change stops existing. Nothing writes to the SCD2 table to achieve that; it falls
+out of replaying corrected states through a flow that versions on the digest.
+
+Three things follow:
+
+* **Only for a tracked column.** The digest reads `issue_scd2.tracked_columns`
+  (§2.3), so correcting a column outside that list changes the value on both
+  tables and merges nothing. You get an `untracked_restated_column` **info** row
+  saying so.
+* **It needs a full refresh**, like any mapping edit and for the same reason —
+  only a replay re-standardises payloads already merged. This is the one change
+  that can make the SCD2 row set *smaller*.
+* **`payload` keeps the original value on purpose.** After the correction
+  `team_name` reads `Platform` while `payload:fields.customfield_11101.value`
+  still reads `Platfrom`. That disagreement is the audit trail: it is how you
+  prove the correction was ours rather than Jira's, and it is what makes a
+  correction reversible — delete the entry, refresh again, and the observed
+  history comes back, versions and all.
+
+#### Checking it landed
+
+A correction leaves no mark on the rows it changes — that is the design, so a
+corrected value is indistinguishable from one Jira always had right. The cost is
+that an entry which quietly does nothing looks exactly like one that worked. So
+`silver_restatement` counts what each entry reached:
+
+```sql
+SELECT restatement_id, column_name, issues_in_scope,
+       states_asserting_value, states_still_matching
+FROM   main.bronze.silver_restatement
+ORDER  BY restatement_id;
+```
+
+`issues_in_scope = 0` means the entry names no issue this site has — a mistyped
+key, almost always — and is an **error** row in the mapping-error table rather
+than a silent no-op.
+
+`states_still_matching` is the one to read after a refresh. It counts the states
+that **still** hold the value `match` guards on, so **zero** means the correction
+reached everything it was written for, and anything above zero means it did not —
+a window that closed too early, or a project the scope left out. NULL for an
+entry with no `match`.
+
+**None of the counts uses the entry's window**, and that is deliberate. A state
+row carries the audit tail of the *newest* payload that produced it, because an
+untracked change updates the open row in place — so on an interval a correction
+has merged, `_extracted_at` is the post-fix payload's, outside the window that
+produced the merge. Counting through the window would score zero for exactly the
+corrections that worked best, and `restatement_matched_nothing` would fire on
+them.
+
+Nor does `states_asserting_value` count on the guard, for the mirror-image
+reason: once the correction is applied the column no longer holds the value
+`match` names.
+
+#### What it does not do
+
+* It does not reach the per-issue children, the dimension views or the audit log
+  — those are projections over bronze that never standardise an issue.
+* It does not touch bronze, or the Volume.
+* It is **not** cross-checked between environments. The three `conf/` files are
+  held to the same canonical names, because a column that appears and disappears
+  with the deploy target is the failure that design prevents. A correction is the
+  opposite kind of fact — *this issue, on this site, was wrong* — so requiring
+  the three restatement files to agree would be requiring the same typo in three
+  Jira instances. Do not promote an entry between them: an issue key names a
+  different issue on a different site.
+
+#### What it costs when nothing is corrected
+
+Nothing. With no entries the third pass is not built at all, so the query plan of
+a deployment with no restatement file is byte-for-byte what it was before the
+feature existed.
+
+---
+
+## 3. The three observability tables
+
+Read these first when a silver column is unexpectedly NULL, or holds a value you
+cannot find in Jira.
 
 ### `silver_field_mapping`
 
@@ -465,9 +628,31 @@ WHERE  canonical_name = 'story_points' AND project_key = 'IOS'
 ORDER  BY effective_from NULLS FIRST;
 ```
 
+### `silver_restatement`
+
+One row per value correction declared in `restatement/<env>.yml` (§2.7). Usually
+empty — most environments have corrected nothing.
+
+| Column | |
+|---|---|
+| `restatement_id`, `column_name`, `reason` | what the entry asserts, and why |
+| `issue_keys`, `issue_ids`, `project_keys`, `match_value`, `match_is_set` | its scope |
+| `effective_from`, `effective_until`, `is_current_rule` | its window, and whether it is in force now |
+| `restated_value`, `value_sql` | what the column is set to, and the typed literal it became |
+| `is_tracked_column` | whether the correction can merge SCD2 versions, or only change values |
+| `identity_sql`, `scope_sql`, `predicate_sql` | which issues it is about, which rows it can reach, and the branch it actually became |
+| `issues_in_scope`, `states_in_scope` | what it names in `silver_issue_scd2` — zero issues is an error |
+| `states_asserting_value`, `states_still_matching` | how much of that history agrees with it, and how much still does not. `states_still_matching = 0` is the healthy answer |
+
+The counts are the reason the table exists — see §2.7, *Checking it landed*.
+
 ### `silver_field_mapping_error`
 
-Empty is the healthy state. Three severities:
+Empty is the healthy state. It reports on **both** configuration files —
+`conf/<env>.yml` and `restatement/<env>.yml` — and `mapping_path` on each row
+says which. One table rather than two, because the triage query is the same
+question either way and a second table is a second query somebody has to remember
+to run. Three severities:
 
 | `check_name` | Severity | What it means |
 |---|---|---|
@@ -490,6 +675,25 @@ Empty is the healthy state. Three severities:
 | `self_moving_tracked_column` | info | `issue_scd2.tracked_columns` names a column that moves without the issue changing, so it will version often (§2.3) |
 | `reserved_canonical_name` | error | a canonical field is named after a column the issue tables already publish; it is dropped, because publishing it would emit the name twice and fail the update |
 
+And from `restatement/<env>.yml` (§2.7), told apart by `mapping_path`:
+
+| `check_name` | Severity | What it means |
+|---|---|---|
+| `restatement_matched_nothing` | error | **the headline check** — the entry's scope selects no issue this site has, so it corrects nothing. A mistyped key, almost always; a key is also rewritten when an issue moves between projects, and the numeric id is not |
+| `unknown_restated_column` | error | no such column on the issue tables; the entry is dropped, with the near miss named |
+| `untouchable_restated_column` | error | `issue_id` (the key both AUTO CDC flows merge on), `payload` (the evidence), or an extraction stamp |
+| `invalid_restated_value` | error | `value` or `match` is not of the column's type. Refused rather than coerced, because a `CASE` whose branches disagree could widen the published column |
+| `missing_restated_value` | error | no `value` key — write `value: null` if the correction is that the column should have been empty |
+| `missing_restated_column`, `invalid_restatement_id`, `duplicate_restatement_id` | error | the entry cannot be identified or applied; it is dropped and the rest of the file still works |
+| `unscoped_restatement` | warning | no issues, no projects, no `match`, no window: the entry overwrites the column on every issue on the site, forever |
+| `overlapping_restatement` | warning | two entries on one column can claim the same row; the first in file order wins, so the second is unreachable there |
+| `restated_identity_column` | warning | the entry corrects `issue_key` or `project_key`, which the canonical columns already resolved against one pass earlier — the published column moves and which field id was read does not |
+| `unknown_restatement_key` | warning | an entry has a key that is not read. An ignored `effective_until` never stops asserting the value and looks exactly like a correct file |
+| `missing_restatement_reason` | warning | applied anyway, but `payload` keeps the original value on purpose, so this sentence is the only record of why the two disagree |
+| `untracked_restated_column` | info | the column is not in `issue_scd2.tracked_columns`, so values change and no versions merge (§2.7) |
+| `no_restatement_file` | info | this environment has corrected nothing, and here is where the loader looked |
+| `environment_mismatch` | error | the file says `uat`, the deployment says `prd`. An issue key names a different issue there |
+
 ```sql
 SELECT severity, check_name, canonical_name, project_key, field_id, message
 FROM   main.bronze.silver_field_mapping_error
@@ -504,7 +708,7 @@ ORDER  BY check_name;
 | | grain | built from |
 |---|---|---|
 | `silver_issue_current` | one row per issue | `bronze_issues`, streamed |
-| `silver_issue_scd2` | one row per state we **observed** | `bronze_issues`, streamed |
+| `silver_issue_scd2` | one row per state we **observed**, or restated | `bronze_issues`, streamed |
 
 Both read the same landing table and carry the same columns, from the same
 definitions in `jira_lakehouse.silver.schema`: Jira's system fields, the canonical
@@ -751,10 +955,12 @@ the stored table, not the work per update.
 
 `silver_issue_current` is cheap by comparison, and for a different reason: it is
 the one incremental dataset here. Standardisation is two `selectExpr` passes with
-no join and no shuffle, applied to the rows arriving in this update rather than to
-everything ever landed, and AUTO CDC merges them on the key. Carrying `payload`
-costs storage, not compute — VARIANT is shredded columnar, so a query that touches
-no payload path does not read it.
+no join and no shuffle — three where `restatement/<env>.yml` has an entry, and the
+third is a passthrough by name for every column no correction mentions — applied
+to the rows arriving in this update rather than to everything ever landed, and
+AUTO CDC merges them on the key. Carrying `payload` costs storage, not compute —
+VARIANT is shredded columnar, so a query that touches no payload path does not
+read it.
 
 The two child views are the other recompute: materialized views over bronze's
 full landed history, fine at hundreds of thousands of issues and worth revisiting
@@ -824,6 +1030,50 @@ project_key = 'OPS' LIMIT 20`.
    landing tables — no Jira calls.
 4. Check `silver_field_mapping_error`.
 
+**A value in Jira was wrong, and the history still shows it**
+
+Fix it in Jira first and let the next run repair `silver_issue_current`. Then
+declare a correction in `restatement/<env>.yml` — §2.7 is the whole procedure —
+deploy, check the two tables below, and full-refresh the silver pipeline, which is
+what carries the correction into history and merges the two SCD2 versions either
+side of the Jira fix:
+
+```sql
+SELECT restatement_id, issues_in_scope, states_asserting_value, states_still_matching
+FROM   main.bronze.silver_restatement ORDER BY restatement_id;
+
+SELECT * FROM main.bronze.silver_field_mapping_error
+WHERE  severity IN ('error', 'warning') ORDER BY check_name;
+```
+
+**A correction is deployed and the history is unchanged**
+
+Three causes, in the order to check them:
+
+1. **No full refresh.** A correction reaches `silver_issue_current` on the next
+   ordinary run and reaches history only through a replay. `databricks bundle run
+   jira_lakehouse_silver --refresh-all -t <target>`.
+2. **The entry names nothing.** `restatement_matched_nothing` at `error`, and
+   `issues_in_scope = 0` in `silver_restatement`. A mistyped key, or a key that
+   Jira rewrote when the issue was moved between projects — the numeric id does
+   not move, so scope by id when a move is in play.
+3. **It reached the issues but not their history.** `states_still_matching > 0`
+   with no error row: the entry found the issues and left states still holding
+   the value `match` names. Usually a window that closed too early — the states
+   before `effective_from` or after `effective_until` are untouched. Read what
+   the history actually holds:
+   `SELECT DISTINCT team_name FROM silver_issue_scd2 WHERE issue_key = 'PROJ-1234'`.
+
+If the file is not being read at all, `no_restatement_file` at `info` names every
+path the loader tried.
+
+**Withdrawing a correction**
+
+Delete the entry and full-refresh again. Nothing was overwritten — bronze and
+`payload` still hold what Jira sent — so the observed history comes back, versions
+and all. That reversibility is the reason `payload` is left disagreeing with the
+corrected column rather than patched to match it.
+
 **A Jira admin moved a custom field**
 
 Do **not** simplify the mapping to the new id — bronze still holds payloads that
@@ -854,6 +1104,12 @@ nothing in it survived.
 Something in the tracked set changes every time Jira is read. With `["*"]` the
 usual culprits are aggregate rollups (`aggregate_time_spent_seconds`) on a busy
 parent issue. Narrow `tracked_columns` to the columns you actually reason about.
+
+**A column disagrees with `payload` on the same row**
+
+Expected where a correction covers that row (§2.7): `payload` is the verbatim
+Jira object and deliberately keeps the value Jira sent. `silver_restatement` says
+which entry claims the column, and `predicate_sql` is the exact branch.
 
 **`silver_issue_scd2` disagrees with `silver_issue_current`**
 

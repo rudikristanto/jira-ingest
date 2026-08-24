@@ -97,6 +97,11 @@ variables:
       that instant stays in the conf file next to the rule it bounds rather than
       becoming a variable here: it is a fact about one site's field history, not
       about the deployment, and each site cuts over on its own date.
+      This one name picks a second file too: restatement/<env>.yml, which declares
+      values Jira got wrong and what they should have been. Same reason for sharing
+      the name - the two files describe the same Jira site, and a deployment reading
+      one site's field ids with another site's corrections is not a configuration
+      worth being able to express. That file is optional; conf/<env>.yml is not.
     default: dev
   landing_volume:
     description: UC managed volume used as the raw landing zone.
