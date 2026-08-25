@@ -308,8 +308,14 @@ Jira's search index is eventually consistent, so a payload's own `updated` canno
 say which of two we saw last — but landing order dates an interval in
 extractor-run coordinates, which answers no point-in-time question. So the struct
 carries `(_seq, _row_seq)` first, which decides the merge, and
-`coalesce(updated_at, _extracted_at)` behind it as `at`, which is what the
-interval is published from.
+`SilverConfig.state_dated_at_sql` behind it as `at`, which is what the interval
+is published from. Where neither `conf/<env>.yml` nor `restatement/<env>.yml`
+bounds a rule in time, that property *is* `coalesce(updated_at, _extracted_at)`
+and the plan is unchanged; where one does, business time cannot date a version a
+*boundary* opened — the crossing payload is a re-observation and its `updated`
+has not moved — so a state whose business time predates its own epoch is dated
+from `_extracted_at` instead. Without that the version it closes would have zero
+width. See [scd2-intervals.md](scd2-intervals.md).
 
 The order of those fields is load-bearing, and the case that proves it is a
 tombstone. A tombstone carries no payload and therefore no `updated`, so it dates
@@ -320,7 +326,9 @@ the issue stays deleted on `silver_issue_scd2` forever while
 `silver_issue_current` — sequenced on landing order alone — brings it back. Two
 tables permanently disagreeing about whether an issue exists. With landing order
 in front, the heal works on both; the price is that the reopened interval can
-start before the closed one ended.
+start before the closed one ended. That overlap is now the only thing
+`interval_is_ordered` can report: the *equal* case is removed by the view rather
+than warned about, so `silver_issue_scd2` publishes no interval of zero width.
 
 That makes `__START_AT` a struct, which is why the flow's target
 (`silver_issue_scd2_states`) is internal and `silver_issue_scd2` is a projection

@@ -395,8 +395,11 @@ WHERE  payload:fields.customfield_11230 IS NOT NULL;
 if the two field ids hold *different values* for that issue — so a migration that
 copies the values across resolves identically on both sides and opens no version
 at all. One that does not is a real change in what we observed, and a version is
-the honest answer; note that its interval can be zero-length, because the payload
-that crosses the boundary is a re-*observation* and its `updated` did not move.
+the honest answer. That version is dated from the **run that read it**, not from
+the stale `updated` the crossing payload carries and not from the cutover instant
+the file names: the payload is a re-*observation*, so business time has nothing to
+say about it. A dormant issue therefore moves in this table on the day it was next
+extracted. [docs/scd2-intervals.md](scd2-intervals.md) is the worked example.
 
 **What it does to `silver_issue_current`.** It stays mixed, and that is correct.
 Each merged row is standardised from *its own* payload's `_extracted_at`, and
@@ -751,7 +754,7 @@ interval is still `__START_AT` / `__END_AT` and typed as the sequence struct.
 no window, no join. Query the second; the first is internal and its comment says
 so.
 
-Four things are worth being blunt about.
+Five things are worth being blunt about.
 
 **It is *observed* state history, at extraction granularity.** If a tracked
 column changed twice between two hourly runs, only the later value was ever
@@ -760,6 +763,15 @@ it is a property of snapshot-based history, and the extraction schedule is the
 knob that moves it. The one other thing that can open a version is a mapping
 window boundary (§2.6) — and only when the old and new field ids genuinely held
 different values, which is still a change in what we observed.
+
+**Every interval has width.** A version a configuration boundary opened is dated
+from the run that read it rather than from a business timestamp that did not
+move, so it cannot begin at the instant the version it closes began; anything
+left — a tracked field Jira moved without moving `updated` — is filtered out of
+this view. The timeline stays contiguous either way, because the version before
+an empty one ends exactly where the version after it begins. Both cases, and the
+negative interval the filter deliberately does *not* touch, are in
+[docs/scd2-intervals.md](scd2-intervals.md).
 
 **A change to `conf/<env>.yml` needs a full refresh of this table too, and the
 failure is worse here.** On `silver_issue_current` a stale mapping means one

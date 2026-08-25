@@ -89,6 +89,17 @@ A restatement therefore needs a **full refresh of the silver pipeline** to reach
 history, exactly like an edit to `conf/<env>.yml`, and for exactly the same
 reason - see `..pipelines.silver.10_issue_tables`.
 
+A bound that is a run out is the other case, and it is the one worth checking
+for. If `effective_until` closes a day before the admin's fix, the payload in
+between is outside the correction *and* still carries the wrong value, so the
+entry opens a version rather than merging one. `SilverConfig.state_boundaries`
+reads this file for exactly that reason: the instant is a boundary like a
+`sources:` rule's, so the version it opens is dated from the run that read it and
+appears in the history as a visible day of the uncorrected value - the trace that
+says the date is on the wrong side of a run. Dated from business time it would
+have had zero width and left nothing to find. `docs/scd2-intervals.md` is the
+worked example.
+
 What it does not do
 -------------------
 **It does not touch `payload`.** The verbatim Jira object is republished

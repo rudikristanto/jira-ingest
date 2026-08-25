@@ -170,6 +170,7 @@ src/jira_lakehouse/                  ← everything Python, one package
 docs/
   pipeline.md                        how the declarative pipeline works, in depth
   silver.md                          the mapping file, restatements, the two issue tables
+  scd2-intervals.md                  how issue_scd2 dates a version, and why none is empty
   extract-syntax.md                  conf/<env>.yml `extract`: every Jira value shape
   jira-api-pitfalls.md               rate limits, consistency, timezones, gotchas
   queries.md                         how to query VARIANT + monitoring SQL
@@ -183,6 +184,7 @@ tests/                               pure-Python, no Databricks or Jira needed
   test_child_projection.py           per-issue projections, aliases, the audit tail
   test_fieldmap.py                   mapping precedence, extract grammar, conf files
   test_restatement.py                correction scope, typed literals, the digest order
+  test_scd2_intervals.py             the SCD2 validity interval: no version of zero width
   test_table_naming.py               prefix/suffix across every pipeline module
   test_audit.py                      the delete path: ceiling, key lookup, run order
 ```

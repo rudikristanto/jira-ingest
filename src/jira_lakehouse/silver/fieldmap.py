@@ -1814,6 +1814,83 @@ def _when(projects: tuple[str, ...] | None, window: Window, then: str) -> str:
     return f"WHEN {' AND '.join(tests)} THEN {then}"
 
 
+@dataclass(frozen=True, order=True)
+class Boundary:
+    """One instant at which a canonical column can begin resolving differently.
+
+    The other half of `column_sql`. That function says what a column resolves to
+    at any instant; this one says *when the answer can change*, which is a
+    different question and one nothing could ask before windows existed - without
+    them a column resolves the same way for every payload ever landed and there
+    are no instants to name.
+
+    It is asked because a boundary crossed by a payload whose `updated` has not
+    moved is a change in **our** reading rather than in the issue, and
+    `silver_issue_scd2` has to date that version from something other than
+    business time or publish an interval of zero width. See
+    `schema.SilverConfig.state_dated_at_sql`.
+
+    `projects` is empty for a site-wide rule - which is every project - and named
+    otherwise, because a rule scoped to IOS hands over at its own instant and
+    nothing changes in ADF that day. Ordered on `(at, projects)`, so a set of
+    boundaries sorts chronologically without a key function.
+    """
+
+    at: datetime
+    projects: tuple[str, ...] = ()
+
+    @property
+    def scope_sql(self) -> str:
+        """Where the boundary applies, as a predicate. `''` for everywhere."""
+        return f"project_key IN ({_in_list(self.projects)})" if self.projects else ""
+
+
+def boundaries(resolution: Resolution, canonical: str) -> tuple[Boundary, ...]:
+    """Every instant at which `canonical` can start resolving differently, and where.
+
+    Both ends of every bounded window, from all three chains that can claim a
+    column - named rules, shadows, and the `*` rules - because the two are the
+    same event seen from either side: `effective_until: T` on the old rule and
+    `effective_from: T` on the new one both say "from T, this column reads
+    something else". A rule that names neither contributes nothing, so a mapping
+    written before the keys existed returns `()` here and every caller falls back
+    to what it did before.
+
+    A site-wide boundary absorbs a named one at the same instant. Two rules that
+    hand over on the same day, one of them site-wide, is one boundary everywhere
+    rather than one everywhere and one in a project - and the narrower of the two
+    would be redundant in every expression built from this.
+    """
+    site: set[datetime] = set()
+    scoped: dict[datetime, set[str]] = defaultdict(set)
+
+    def record(window: Window, project: str | None) -> None:
+        for instant in (window.start, window.end):
+            if instant == MIN_INSTANT or instant == MAX_INSTANT:
+                continue
+            if project is None:
+                site.add(instant)
+            else:
+                scoped[instant].add(project)
+
+    for source in resolution.site_sources(canonical):
+        record(source.window, None)
+    for project in resolution.by_project:
+        for source in resolution.project_sources(canonical, project):
+            record(source.window, project)
+    for project, shadows in resolution.shadowed.get(canonical, {}).items():
+        for shadow in shadows:
+            record(shadow.window, project)
+
+    found = [Boundary(instant) for instant in site]
+    found += [
+        Boundary(instant, tuple(sorted(projects)))
+        for instant, projects in scoped.items()
+        if instant not in site
+    ]
+    return tuple(sorted(found))
+
+
 def column_sql(resolution: Resolution, field: CanonicalField) -> str:
     """The single expression that resolves one canonical column, everywhere and always.
 
@@ -1990,6 +2067,7 @@ __all__ = [
     "SEVERITY_WARNING",
     "SITE_SCHEMA",
     "SOURCE_KEYS",
+    "Boundary",
     "CanonicalField",
     "FieldMap",
     "MappingProblem",
@@ -2000,6 +2078,7 @@ __all__ = [
     "Source",
     "Window",
     "adf_text_sql",
+    "boundaries",
     "column_sql",
     "element_type",
     "expression_for",

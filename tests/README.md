@@ -10,6 +10,7 @@ python tests/test_backfill.py               # window planning, kill/crash resump
 python tests/test_audit.py                  # deletes: record ceiling, key lookup, run order
 python tests/test_fieldmap.py               # conf/<env>.yml: precedence, validity windows, extract grammar, tracked columns
 python tests/test_restatement.py            # restatement/<env>.yml: correction scope, typed literals, and the order the digest is taken in
+python tests/test_scd2_intervals.py         # the SCD2 validity interval: boundaries, dating, no version of zero width
 python tests/test_table_naming.py           # bronze_*/silver_* names and every read between them
 python tests/test_reference_projection.py   # the 22 dimension projections
 python tests/test_child_projection.py       # the per-issue link and watcher projections
@@ -29,6 +30,17 @@ extractor has no wall-clock budget, being killed by the job's `timeout_seconds` 
 the only thing that ends a run early, so that is what the fakes simulate. It also
 asserts that steady state is still a single window, so the backfill machinery
 cannot silently regress normal incremental runs.
+
+`test_scd2_intervals.py` is about a row set rather than an expression. An SCD2
+interval of zero width is a state that was valid at no point in time — no `as of`
+query can return one, so it is invisible where it matters and visible where it
+does not — and before `SilverConfig.state_dated_at_sql` it was the *normal*
+outcome of a window boundary in `conf/<env>.yml` or `restatement/<env>.yml`.
+Asserting the SQL string would prove nothing about that, so the file drives real
+payloads through SQLite and a simulator of `create_auto_cdc_flow(stored_as_scd_type
+=2)` and asserts which versions exist. Run it after touching the dating, the
+boundaries, or the view's filter. See
+[docs/scd2-intervals.md](../docs/scd2-intervals.md).
 
 `test_audit.py` guards the most dangerous code path in the repo. Reading deletes
 out of Jira's audit log instead of inferring them from absence changed *which*

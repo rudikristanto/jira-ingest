@@ -53,6 +53,7 @@ which is one layer and one author, is where a uniform cast is cheap.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,8 @@ from ..specs import FULL_REFRESH_ENTITIES
 # here would be a silent choice about which file's rules were meant.
 from . import restatement
 from .fieldmap import (
+    MAX_INSTANT,
+    MIN_INSTANT,
     OBSERVED_AT,
     SCD2_TABLE,
     SEVERITY_ERROR,
@@ -71,8 +74,10 @@ from .fieldmap import (
     FieldMap,
     MappingProblem,
     Resolution,
+    boundaries,
     column_sql,
     element_type,
+    instant_sql,
     is_supported_type,
     load_field_map,
     read_sql,
@@ -338,6 +343,12 @@ RESERVED_COLUMN_NAMES: tuple[str, ...] = (
     "is_current",
 )
 
+#: The issue's own last-modified stamp: business time, and what an SCD2 interval
+#: is published from. Named because two things read it that are not a projection
+#: of the payload - `SELF_MOVING_COLUMNS` below, which keeps it *out* of the
+#: digest, and `SilverConfig.state_dated_at_sql`, which dates a version from it.
+UPDATED_AT = "updated_at"
+
 #: Published columns that `*` does not track, because they move without anything
 #: about *this* issue's own fields changing:
 #:
@@ -532,6 +543,115 @@ class SilverConfig:
         )
 
     # ------------------------------------------------------------------- scd2
+
+    @property
+    def state_boundaries(self) -> tuple[tuple[datetime, str], ...]:
+        """Every instant a *tracked* column can start resolving differently, and where.
+
+        `(instant, scope_sql)` pairs, sorted, deduplicated, from both
+        configuration files at once - `conf/<env>.yml`'s `effective_from` /
+        `effective_until` and `restatement/<env>.yml`'s, which are the same two
+        keys over the same `_extracted_at` and mean the same thing. Empty for a
+        deployment that bounds nothing, which is the normal case and pays nothing
+        for the feature.
+
+        **Tracked only.** A boundary on a column outside `issue_scd2
+        .tracked_columns` cannot open a version, because the digest never reads
+        that column - so counting it here would re-date versions opened for
+        entirely unrelated reasons. Same test, and the same reason, as
+        `ResolvedEntry.is_tracked`.
+
+        **Scoped as narrowly as the rule is.** A mapping rule contributes
+        `project_key IN (...)` or nothing; a restatement contributes its
+        `identity_sql`, which is the issue and project scope *without* the value
+        guard. The guard is deliberately left out: whether a row matched `match`
+        depends on the value, and the value is what the boundary changes, so a
+        guard on either side of it would be answering a different question in
+        each epoch. The cost is that an entry's window bounds every row of the
+        issues it names rather than only the ones it corrected - which reaches
+        further than it strictly must, and never reaches a row the entry could
+        not have touched.
+        """
+        tracked = set(self.tracked_columns)
+        found: set[tuple[datetime, str]] = set()
+        for name in self.canonical_names:
+            if name in tracked:
+                for boundary in boundaries(self.resolution, name):
+                    found.add((boundary.at, boundary.scope_sql))
+        for resolved in self.corrections.entries:
+            if not resolved.is_tracked:
+                continue
+            window = resolved.entry.window
+            for instant in (window.start, window.end):
+                if instant != MIN_INSTANT and instant != MAX_INSTANT:
+                    found.add((instant, resolved.identity_sql))
+        return tuple(sorted(found))
+
+    @property
+    def state_dated_at_sql(self) -> str:
+        """When a state began: business time, unless we could not have seen it then.
+
+        The `at` field of the SCD2 `sequence_by` struct, and therefore
+        `valid_from_at` / `valid_to_at` on `silver_issue_scd2`. With nothing
+        bounded it is `coalesce(updated_at, _extracted_at)` and this property is a
+        string constant - the expression the table always had, and the same query
+        plan.
+
+        A boundary changes that, and has to. Crossing one is a change in what
+        *we* read, not in the issue: the payload is a re-observation, its
+        `updated` has not moved, and the version the new digest opens would
+        therefore start at the same instant the version it closes started. The
+        interval would have zero width - a state valid at no point in time, which
+        no `as of` query can ever return and which nothing in the table's shape
+        would explain.
+
+        So: a state is dated from business time while business time is *inside*
+        the epoch that produced it, and from `_extracted_at` when it is not::
+
+            CASE WHEN coalesce(coalesce(updated_at, _extracted_at) >= floor, true)
+                 THEN coalesce(updated_at, _extracted_at)
+                 ELSE _extracted_at END
+
+        where `floor` is the latest boundary at or before this payload's
+        `_extracted_at` - `greatest` over one `CASE` per boundary, every one of
+        them a literal folded at plan time, so the whole thing stays row-local
+        and the projection stays a projection.
+
+        Two properties make it work, and both are worth stating:
+
+        * **The interval can no longer be empty at a boundary.** A payload in the
+          epoch before the boundary was observed before it, and Jira cannot
+          report an `updated` later than the instant we read it, so that version's
+          `at` is strictly below the boundary. The version the crossing payload
+          opens is dated from an `_extracted_at` at or after it. Strictly greater,
+          always.
+        * **Business time comes straight back.** The floor is a comparison, not a
+          replacement: the first payload after the cutover that carries a *real*
+          edit has `updated` past the boundary, takes the `THEN`, and dates from
+          Jira's own stamp like every other version on the table.
+
+        `coalesce(..., true)` rather than a second reference to `floor`: outside
+        every window `greatest` returns NULL, `NULL >= NULL` is NULL, and a plain
+        `CASE` would fall to the `ELSE` and quietly re-date the whole table in
+        extraction coordinates. Spelling the unbounded case as "no floor, so keep
+        business time" is the one branch that must not be got wrong, and it is
+        also every row of every deployment that bounds nothing.
+        """
+        business = f"coalesce({UPDATED_AT}, {OBSERVED_AT})"
+        bounds = self.state_boundaries
+        if not bounds:
+            return business
+        floors = [
+            "CASE WHEN "
+            + (f"{scope} AND " if scope else "")
+            + f"{OBSERVED_AT} >= {instant_sql(at)} THEN {instant_sql(at)} END"
+            for at, scope in bounds
+        ]
+        floor = floors[0] if len(floors) == 1 else f"greatest({', '.join(floors)})"
+        return (
+            f"CASE WHEN coalesce({business} >= {floor}, true) "
+            f"THEN {business} ELSE {OBSERVED_AT} END"
+        )
 
     @property
     def state_hash_sql(self) -> str:

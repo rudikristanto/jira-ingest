@@ -54,11 +54,17 @@ Three consequences of that, none of them obvious:
   values across resolves identically on both sides and opens nothing at all. One
   that does not is a genuine change in what we observed, and a version is the
   honest answer.
-* **A version opened by a boundary can have a zero-length interval.** The payload
-  that crosses it is a re-*observation*, not an edit, so its `updated` has not
-  moved - and the interval is dated from business time (`SEQUENCE` below). The
-  closing version's `valid_to_at` then equals its own `valid_from_at`.
-  `interval_is_ordered` passes on equality and will not flag it.
+* **A version opened by a boundary is dated from when we saw it**, not from
+  business time. The payload that crosses the boundary is a re-*observation*, not
+  an edit, so its `updated` has not moved; dating the new version from it would
+  give the version it closes an interval of zero width - a state valid at no
+  point in time. So a state keeps business time while business time falls inside
+  the epoch that produced it, and falls back to `_extracted_at` when it does not.
+  `SilverConfig.state_dated_at_sql` is the expression, `SEQUENCE` below is where
+  it lands, and `docs/scd2-intervals.md` is the worked example. A dormant issue
+  therefore changes value in this table on the day we re-read it, which is also
+  the day we learned of the change; the first real edit after the cutover puts
+  business time straight back.
 * **`silver_issue_current` stays mixed, and that is correct.** Each merged row
   carries the values computed from *its own* payload's `_extracted_at`, and
   incremental extraction never re-lands an issue nobody edited. So after a cutover
@@ -100,6 +106,14 @@ What that does to the row set is the part worth knowing:
 * **`payload` keeps the original value on purpose**, so the row carries both the
   correction and the evidence for it - and deleting the entry and refreshing
   again puts the observed history back, versions and all.
+* **A bounded correction is a boundary like any other.** `effective_from` /
+  `effective_until` on a `restatements:` entry are the same two keys over the
+  same `_extracted_at` as a `sources:` rule's, so they date a version the same
+  way - see `SilverConfig.state_boundaries`, which reads both files. It matters
+  when the bound is set a run early or a run late and the correction opens a
+  version instead of merging one: without this, that version and the one it
+  closes would both have zero width and the mis-set date would leave no trace
+  anybody could see.
 
 Why AUTO CDC and not a window over the stream
 ---------------------------------------------
@@ -126,8 +140,11 @@ How a state is dated
 `sequence_by` does two jobs at once: it orders the merge **and** it becomes
 `__START_AT` / `__END_AT`. Those want different answers here, so it is a struct of
 both - `(_seq, _row_seq)` first, which is landing order and decides the merge,
-then `coalesce(updated_at, _extracted_at)` as `at`, which is the business
-timestamp the interval is published from.
+then `SilverConfig.state_dated_at_sql` as `at`, which is the timestamp the
+interval is published from. Where neither configuration file bounds anything that
+property *is* `coalesce(updated_at, _extracted_at)`, so the paragraphs below
+describe the whole of it; the boundary case is the section above and
+`docs/scd2-intervals.md`.
 
 Ordering on business time would be wrong for the reason `silver.sources` gives:
 Jira's search index is eventually consistent, so a payload's own `updated` cannot
@@ -140,7 +157,9 @@ one itself. That view is a pure projection: no window, no join, no shuffle.
 Because the fields are ordered that way, an interval can start before the one it
 replaced ended - a tombstone dated when we learned of the delete, then the issue
 re-landing with an `updated` from before it. The overlap is the price of the
-heal below, and it is bounded by how stale the recovered payload was.
+heal below, and it is bounded by how stale the recovered payload was. It is also
+the only thing `interval_is_ordered` can now report: the *equal* case is removed
+by the view rather than warned about, so a violation there means one thing.
 
 A tombstone carries no payload and therefore no `updated`, so its sequence dates
 from `_extracted_at` - the instant we learned the issue was gone. A delete
@@ -163,6 +182,14 @@ It is **observed** state history, at extraction granularity. If a tracked column
 changed twice between two hourly runs, only the later value was ever visible to
 us, and the table shows one version rather than two. That is a property of
 snapshot-based history and no amount of window function fixes it.
+
+It publishes **no interval of zero width**. A state that ended at the instant it
+began was valid at no point in time, so the `as of` predicate this table exists
+for could never return it; the ones a configuration boundary used to produce are
+now dated properly instead, and anything left - a tracked field Jira moved
+without moving `updated` - is filtered out by the view. The timeline stays
+contiguous either way, because the version before an empty one ends exactly where
+the version after it begins.
 
 So `silver_issue_scd2` answers "what did this issue look like on 3 March, as far
 as we ever saw it". It carries every column, including `payload`, so a whole row
@@ -275,10 +302,16 @@ def expect_observed_at(fn):
 #: the dates are business time however the fields are arranged. It also breaks
 #: the ties landing order leaves, which is a real case - the same issue can land
 #: twice in one run where two windows share a seam.
+#:
+#: `CFG.state_dated_at_sql` rather than `coalesce(updated_at, _extracted_at)`
+#: written out here, because business time alone cannot date a version that a
+#: *configuration* boundary opened - the crossing payload is a re-observation and
+#: its `updated` has not moved. With nothing bounded in either file the property
+#: returns exactly that `coalesce` and this is the expression it always was.
 SEQUENCE = struct(
     col("_seq").alias("seq"),
     col("_row_seq").alias("row_seq"),
-    expr("coalesce(updated_at, _extracted_at)").alias("at"),
+    expr(CFG.state_dated_at_sql).alias("at"),
 )
 
 
@@ -354,7 +387,7 @@ dp.create_auto_cdc_flow(
 # differently. Two streams also means two checkpoints, so the full refresh a
 # mapping change forces on this side does not disturb the spine.
 @dp.temporary_view(name="issue_states")
-@dp.expect("state_is_dated", "coalesce(updated_at, _extracted_at) IS NOT NULL")
+@dp.expect("state_is_dated", f"{CFG.state_dated_at_sql} IS NOT NULL")
 @expect_observed_at
 def issue_states():
     """The same stream, digested, on its way into the SCD2 flow.
@@ -367,6 +400,13 @@ def issue_states():
     a row whose sequence is NULL is the one failure AUTO CDC cannot report: it
     would sort ahead of every real state and be silently ignored. It replaces the
     old `interval_starts` check on the output, and catches the same thing earlier.
+
+    It tests `CFG.state_dated_at_sql` itself, not the `coalesce` inside it, so it
+    stays the check it says it is however the file bounds things. The two agree
+    today - outside every window the floor is NULL, the row keeps business time,
+    and the whole expression is NULL exactly when both timestamps are - and a
+    check that quietly stopped tracking the value it guards would be worth less
+    than the characters it costs.
     """
     landed = spark.readStream.table(BRONZE_ISSUES).selectExpr(  # noqa: F821
         "_key AS issue_id", "payload", *CDC_AUDIT
@@ -427,7 +467,11 @@ dp.create_auto_cdc_flow(
 # Jira's current answer at read time. A violation here is the signal that the
 # assumption broke; before, the same payload was silently discarded as
 # out-of-order history and there was nothing to see.
-@dp.expect("interval_is_ordered", "valid_to_at IS NULL OR valid_to_at >= valid_from_at")
+#
+# Strictly greater, not `>=`, now that the filter below removes the equal case:
+# what reaches here is the *overlap* the tombstone heal can produce and nothing
+# else, so a violation means one thing rather than two.
+@dp.expect("interval_is_ordered", "valid_to_at IS NULL OR valid_to_at > valid_from_at")
 def issue_scd2():
     """The states table with the interval unwrapped. A projection and nothing else.
 
@@ -435,7 +479,7 @@ def issue_scd2():
     is the whole reason `version_number` and the rest were dropped rather than
     rebuilt here. See the module docstring for what went and how to get it back.
     """
-    return spark.read.table(ISSUE_SCD2_STATES).selectExpr(  # noqa: F821
+    states = spark.read.table(ISSUE_SCD2_STATES).selectExpr(  # noqa: F821
         "issue_id",
         *STANDARD,
         # `__START_AT` and `__END_AT` are the sequence struct, so the timestamp
@@ -450,3 +494,11 @@ def issue_scd2():
         S.PAYLOAD_COLUMN,
         *AUDIT,
     )
+    # A state that ended at the instant it began was valid at no point in time,
+    # so no `as of` query could return it and dropping it leaves the timeline
+    # exactly as contiguous as it was: the version before ends where the version
+    # after begins, which is the same instant twice. `state_dated_at_sql` already
+    # gives every version a configuration boundary opened a real width, so what
+    # survives to be filtered here is the case nothing row-local can foresee - a
+    # tracked field that moved in Jira without `updated` moving with it.
+    return states.where("valid_to_at IS NULL OR valid_to_at <> valid_from_at")
