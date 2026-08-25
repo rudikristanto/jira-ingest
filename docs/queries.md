@@ -311,24 +311,40 @@ log. The fields to watch:
 a broken key lookup — check that the extract task is resolving the right `issues`
 table name (see [pipeline.md §5.5](pipeline.md)).
 
-Resurrections — a tombstone that was undone by a later upsert, which is the
-mechanism that restores an issue pulled back out of the project trash:
+Discarded payloads — an issue Jira still gives us that neither issue table
+publishes. This replaces the old "resurrections" query, which counted `D` → `U`
+transitions in bronze. Those transitions still happen, and under business-time
+sequencing they are now *healthy*: a stale search hit lands after a tombstone, is
+discarded, and the issue correctly stays deleted. Counting them reports the guard
+working. What is worth reporting is the opposite — Jira going on telling us an
+issue exists while we publish nothing for it:
 
 ```sql
-WITH ops AS (
-  SELECT _key, _op, _seq,
-         lag(_op) OVER (PARTITION BY _key ORDER BY _seq) AS prev_op
-  FROM   main.bronze.bronze_issues
-)
-SELECT _key AS issue_id, count(*) AS resurrections
-FROM   ops WHERE prev_op = 'D' AND _op = 'U'
-GROUP  BY _key ORDER BY resurrections DESC;
+SELECT issue_id, issue_key, last_landed_at, last_run_id
+FROM   main.silver.silver_issue_discarded
+ORDER  BY last_landed_at DESC;
 ```
 
-A handful is the mechanism working as designed. Many, repeatedly, means either
-issues are being restored from the trash a lot, or — more likely — a tombstone is
-racing an upsert inside a run, which should be impossible now that the audit sweep
-runs after the issue extraction.
+Empty in normal operation. A row means a tombstone was written against the wrong
+issue id — `extract/audit.py` resolves an `ISSUE_DELETE` by issue **key**, since
+Jira Cloud does not populate `objectItem.id` for that event, and a key vacated by
+a project move and taken by another issue names two of them.
+
+It does not self-correct. The live issue's `updated` does not move, so every later
+payload sorts behind the tombstone too, and no watermark reset or full refresh
+changes that. Recover by editing the issue in Jira so `updated` moves past the
+tombstone. See README §9.
+
+The two guards in front of it, from the extract task's audit stats:
+
+| stat | what a non-zero value means |
+| --- | --- |
+| `ambiguous` | a key with two claimants and no way to tell which died — no tombstone written |
+| `stale_candidate` | a claimant we have seen alive since the delete was recorded, past the lookback that would explain it as a stale read — dropped from the candidate set |
+
+Both climbing is the system refusing to guess, which is the intended behaviour.
+`unresolved` climbing with them means deletes are being dropped rather than
+deferred, and is worth looking at.
 
 ### Rate limits and API cost
 

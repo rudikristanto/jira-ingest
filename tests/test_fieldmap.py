@@ -1140,3 +1140,90 @@ for env in ENVIRONMENTS:
     assert again.state_hash_sql == CONFIGS[env].state_hash_sql
     assert again.tracked_columns == CONFIGS[env].tracked_columns
 print("path resolution and deterministic expressions OK")
+
+
+# ===========================================================================
+# `floor_sql`: dating a version from the rule that opened it
+# ===========================================================================
+#
+# A payload that merely re-observes an unedited issue across a mapping cutover
+# resolves to a different value, moves the digest and opens a version - with
+# `updated` unmoved. Dated from business time alone the version it closes starts
+# and ends at the same instant, which the as-of predicate can never return. The
+# floor raises it to the cutover, which is when the value actually changed.
+
+floors = dict(site_migration.canonical_floors)
+print("floor_sql over a two-window site migration")
+print(f"   story_points floor : {floors['story_points'][:64]}...")
+
+# The trap: `Window.is_bounded` is true when EITHER bound is set, and
+# `Window.start` defaults to the year-1 sentinel. The `effective_until`-only rule
+# is a branch like any other, and rendering its start literally would emit a
+# non-NULL year-1 constant that survives `greatest()` and dates every
+# pre-migration payload to 0001-01-01.
+assert "0001-01-01" not in floors["story_points"], (
+    "the MIN_INSTANT sentinel reached the SQL - every pre-cutover payload "
+    "would be dated to year 1"
+)
+# Three: the pre-cutover branch's `<` test, the post-cutover branch's `>=` test,
+# and the post-cutover branch's THEN. The pre-cutover branch has no THEN of its
+# own, which is the whole point of the sentinel guard above.
+assert floors["story_points"].count("2026-08-20") == 3, floors["story_points"]
+
+# Branch for branch with the value expression, or a row is dated from a window
+# that did not supply its value.
+value_sql = dict(site_migration.canonical_columns)["story_points"]
+assert value_sql.count("WHEN") == floors["story_points"].count("WHEN"), (
+    "the floor CASE and the value CASE must select the same branch for every row"
+)
+
+# A mapping that bounds nothing has nothing to date from, and emits no floor at
+# all - so the normal deployment's plan is unchanged.
+unbounded = from_yaml(
+    """
+    mapping_version: 1
+    environment: dev
+    canonical_fields:
+      - name: story_points
+        type: double
+        sources:
+          - projects: ["*"]
+            field_id: customfield_1
+    """
+)
+assert dict(unbounded.canonical_floors)["story_points"] == "CAST(NULL AS TIMESTAMP)"
+assert unbounded.floor_sql == "", "an unbounded mapping must not emit a floor"
+print(f"   unbounded mapping  : floor_sql is {unbounded.floor_sql!r}")
+
+# A tombstone carries no payload, so no rule supplied anything on it - but the
+# window predicates are over `_extracted_at`, which a tombstone does carry, so a
+# purely temporal branch IS taken and its THEN is a constant. Ungated, a delete
+# swept after a cutover would be dated from the cutover and collapse onto the
+# same instant as the payload it has to outrank.
+assert site_migration.floor_sql.startswith("CASE WHEN payload IS NULL"), (
+    "the floor must be gated off tombstones"
+)
+print("   tombstone gate     : payload IS NULL short-circuits the floor")
+
+# Only tracked columns: an untracked column moving opens no version, so dating
+# one from its rule would move a boundary that does not exist.
+untracked = from_yaml(
+    """
+    mapping_version: 1
+    environment: dev
+    issue_scd2:
+      tracked_columns: ["summary"]
+    canonical_fields:
+      - name: story_points
+        type: double
+        sources:
+          - projects: ["*"]
+            field_id: customfield_1
+            effective_from: "2026-08-20"
+    """
+)
+assert "2026-08-20" not in untracked.floor_sql, (
+    "an untracked column's cutover must not date a version"
+)
+print("   untracked column   : its cutover is not a floor")
+print("floor_sql OK")

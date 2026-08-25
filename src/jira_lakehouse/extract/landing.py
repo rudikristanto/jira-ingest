@@ -12,9 +12,23 @@ Contract with the pipeline (`..pipelines.bronze` / `00_landing.py`):
         "_seq":          1753840800123456,   # run-level monotonic sequence
         "_row_seq":      17,                 # tie-breaker inside a run
         "_extracted_at": "2026-07-30T02:00:00.123456+00:00",
+        "_event_at":     "2026-08-06T07:48:49.976+0000" | null,
         "_run_id":       "918273645",
         "_payload":      { ... verbatim Jira object ... }
       }
+
+`_extracted_at` is *our* clock - the instant `write` was called. `_event_at` is
+**Jira's**, and only some rows have one: it is the instant Jira recorded the
+event this row reports, carried across from the source record rather than
+inferred. Today exactly one caller sets it, `extract.audit`, off the `created`
+on the `ISSUE_DELETE` record a tombstone is written from - which matters because
+a tombstone carries no payload, so without it the only date on the row is the
+sweep's own wall clock, and a delete would be dated when we noticed rather than
+when it happened.
+
+Left `None` by every other caller, and deliberately not defaulted to
+`_extracted_at`: silver distinguishes "Jira told us when" from "we guessed", and
+collapsing the two here would take that choice away from it.
 
 Files are written to `<volume>/_staging/...` and only then moved into
 `<volume>/<entity>/ingest_date=.../`, so Auto Loader never sees a half-written
@@ -63,6 +77,7 @@ class LandingWriter:
         *,
         op: str = "U",
         parent_key: str | int | None = None,
+        event_at: str | None = None,
     ) -> None:
         self._row_seq += 1
         record = {
@@ -73,6 +88,7 @@ class LandingWriter:
             "_seq": self.seq,
             "_row_seq": self._row_seq,
             "_extracted_at": datetime.now(UTC).isoformat(),
+            "_event_at": event_at,
             "_run_id": self.run_id,
             "_payload": payload,
         }
@@ -89,9 +105,21 @@ class LandingWriter:
             self._flush_entity(entity)
 
     def tombstone(
-        self, entity: str, key: str | int, *, parent_key: str | int | None = None
+        self,
+        entity: str,
+        key: str | int,
+        *,
+        parent_key: str | int | None = None,
+        event_at: str | None = None,
     ) -> None:
-        self.write(entity, key, None, op="D", parent_key=parent_key)
+        """A row saying this key is gone, and - where we know it - when.
+
+        `event_at` is the source event's own timestamp, not ours. A tombstone
+        carries no payload, so it is the only business time the row will ever
+        have; without it silver has nothing but `_extracted_at` to close an
+        interval with, and dates the delete from the sweep that found it.
+        """
+        self.write(entity, key, None, op="D", parent_key=parent_key, event_at=event_at)
 
     def flush(self) -> None:
         """Force every buffered record out into the entity directories.

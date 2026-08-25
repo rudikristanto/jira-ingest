@@ -238,12 +238,15 @@ Four consequences worth internalising:
 
 - **Out-of-order arrival is fine.** The outcome is "highest sequence wins", so
   replaying the whole bronze history in any order converges to the same state.
-- **A tombstone written in error self-heals.** The next incremental run re-lands
-  the issue with a higher sequence and it reappears. No manual repair. That is
-  also what restores an issue somebody pulled back out of the project trash.
-  The same rule read the other way is why the extractor runs the audit sweep
-  *after* the issue extraction: a stale search hit for a just-deleted issue would
-  otherwise land second and undo the tombstone.
+- **A tombstone is terminal, and that cuts both ways.** The issue flows sequence
+  on business time, so a payload arriving after a tombstone carries an `updated`
+  from before the delete, sorts behind it and is discarded. For a real delete that
+  is correct — Jira Cloud has no restore, so the payload is a stale search hit. For
+  a tombstone written against the wrong issue id it is unrecoverable inside the
+  pipeline: only editing the issue in Jira moves `updated` past the tombstone.
+  `silver_issue_discarded` names those issues. The extractor still runs the audit
+  sweep *after* the issue extraction, which now matters less than it did but is
+  still the cheaper way to be right.
 - **A tombstone for a key the table does not hold is a no-op.** Nothing matches,
   nothing is deleted, no error. This is what happens when an issue is created and
   deleted between two runs.

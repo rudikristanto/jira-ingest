@@ -46,6 +46,10 @@ silver_name = silver_namer(spark)  # noqa: F821
 AUDIT_RECORDS = silver_name(S.AUDIT_RECORDS)
 BRONZE_AUDIT_RECORDS = bronze_name(S.AUDIT_RECORDS)
 
+ISSUE_DISCARDED = silver_name(S.ISSUE_DISCARDED)
+BRONZE_ISSUES = bronze_name("issues")
+ISSUE_CURRENT = silver_name(S.ISSUE_CURRENT)
+
 # `2026-08-06T07:48:49.976+0000` - the same offset-carrying shape as the issue
 # endpoints, so JIRA_TS parses it. The ISO fallback is cheap insurance: this is
 # the one endpoint whose records we cannot re-fetch once retention expires, so a
@@ -102,3 +106,54 @@ AUDIT_COLS = [
 )
 def audit_records():
     return newest_row_per_key(spark, BRONZE_AUDIT_RECORDS).selectExpr(*AUDIT_COLS)  # noqa: F821
+
+
+# ---------------------------------------------------------------------------
+# What the flows threw away
+# ---------------------------------------------------------------------------
+
+
+@dp.materialized_view(
+    name=ISSUE_DISCARDED,
+    comment=(
+        "Issues bronze still holds a live payload for that `silver_issue_current` "
+        "does not publish. Empty in normal operation. A row here means an AUTO CDC "
+        "flow discarded that payload as out-of-order - in practice a tombstone that "
+        "outranks it - so it is the detector for a delete resolved to the wrong "
+        "issue id, which is the one failure the flows cannot report themselves."
+    ),
+)
+def issue_discarded():
+    """Live in bronze, absent from silver. There is exactly one way that happens.
+
+    Both issue flows sequence on business time, so a payload that sorts behind
+    what the table already holds is dropped rather than merged - and AUTO CDC
+    counts none of those anywhere. The scenario worth catching is a tombstone
+    written against an id that was not the one deleted: `extract/audit.py` resolves
+    an `ISSUE_DELETE` by issue **key**, because Jira Cloud does not populate
+    `objectItem.id` for that event, and a key that was vacated by a project move
+    and taken by another issue names two of them. `_issue_id` refuses the
+    ambiguous ones and drops candidates it has seen alive since the delete, which
+    is what makes this table empty rather than merely small - but neither guard is
+    a proof, and a wrong tombstone is now permanent: the issue's `updated` does not
+    move, so every later payload sorts behind the tombstone too, and no re-extract
+    or full refresh recovers it. Only a human editing the issue in Jira does.
+
+    So this exists to say *which* issue to edit. `docs/queries.md` has the runbook.
+
+    The predicate is deliberately about the newest bronze row rather than about
+    the `D` to `U` transition the old resurrection query looked for. A transition
+    still occurs whenever a stale search hit lands after a tombstone, and under
+    this ordering that is *correct* and healthy - the hit is discarded, the issue
+    stays deleted, and reporting it would be noise. What is not healthy is Jira
+    going on telling us an issue exists while we publish nothing for it.
+    """
+    newest = newest_row_per_key(spark, BRONZE_ISSUES)  # noqa: F821
+    live = newest.where("_op IS NULL OR _op <> 'D'").selectExpr(
+        "_key AS issue_id",
+        "try_variant_get(payload, '$.key', 'string') AS issue_key",
+        "_extracted_at AS last_landed_at",
+        "_run_id AS last_run_id",
+    )
+    published = spark.read.table(ISSUE_CURRENT).selectExpr("issue_id")  # noqa: F821
+    return live.join(published, on="issue_id", how="left_anti")

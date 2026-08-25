@@ -136,6 +136,7 @@ import yaml
 from .fieldmap import (
     ALWAYS,
     BOUND_KEYS,
+    MIN_INSTANT,
     OBSERVED_AT,
     SEVERITY_ERROR,
     SEVERITY_INFO,
@@ -885,6 +886,39 @@ class Resolution:
     @property
     def restated_columns(self) -> tuple[str, ...]:
         return tuple(column for column, _sql in self.columns)
+
+    def effective_from_sql(self, columns: tuple[str, ...]) -> tuple[str, ...]:
+        """One expression per bounded entry correcting one of `columns`.
+
+        A correction with an `effective_from` moves a value partway through the
+        observed history, exactly as a bounded mapping rule does, so it can open a
+        version on a payload that merely re-observes an unedited issue. That
+        version began at the correction's start, not at the issue's last edit.
+
+        Only bounded entries, and only ones with a real start - an entry with no
+        window at all is the ordinary shape, and it carries no deploy instant
+        anywhere in the file, so there is nothing to date it from. That entry
+        needs nothing: applying uniformly to every payload, it moves no boundary
+        and *merges* versions rather than opening one.
+
+        `scope_sql`, not `guard_sql`: the floor is about which rows the entry
+        reaches, not about whether the value it names is the one it found. A
+        payload the correction did not change is a payload whose digest the
+        correction did not move.
+        """
+        wanted = set(columns)
+        out: list[str] = []
+        for resolved in self.entries:
+            if resolved.entry.column not in wanted:
+                continue
+            if resolved.entry.window.start == MIN_INSTANT:
+                continue
+            out.append(
+                f"CASE WHEN {resolved.scope_sql} "
+                f"THEN {instant_sql(resolved.entry.window.start)} "
+                f"ELSE CAST(NULL AS TIMESTAMP) END"
+            )
+        return tuple(out)
 
     @property
     def reads_observed_at(self) -> bool:

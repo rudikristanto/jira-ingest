@@ -71,6 +71,7 @@ from .fieldmap import (
     FieldMap,
     MappingProblem,
     Resolution,
+    column_effective_from_sql,
     column_sql,
     element_type,
     is_supported_type,
@@ -114,6 +115,11 @@ ISSUE_WATCHER = "issue_watcher"
 #: it keeps the same name.
 AUDIT_RECORDS = "audit_records"
 
+#: Issues Jira still hands us that neither issue table publishes. Empty in normal
+#: operation, and the one signal that the AUTO CDC flows discarded a payload -
+#: which they now can, since they sequence on business time. See `40_audit.py`.
+ISSUE_DISCARDED = "issue_discarded"
+
 #: The mapping made visible: what it resolved to, and what is wrong with it. The
 #: error table reports on the restatement file as well - one triage query rather
 #: than two - and `mapping_path` on each row says which file it is about.
@@ -134,6 +140,7 @@ SILVER_FACTS = (
     ISSUE_LINK,
     ISSUE_WATCHER,
     AUDIT_RECORDS,
+    ISSUE_DISCARDED,
 )
 
 
@@ -338,8 +345,6 @@ RESERVED_COLUMN_NAMES: tuple[str, ...] = (
     "is_current",
 )
 
-#: Published columns that `*` does not track, because they move without anything
-#: about *this* issue's own fields changing:
 #:
 #: * `updated_at` is the issue's own last-modified stamp, so it moves on every
 #:   transaction - including the ones below. Track it and every payload is a new
@@ -353,6 +358,25 @@ RESERVED_COLUMN_NAMES: tuple[str, ...] = (
 #: the digest, applied to the columns the rollups were projected into. Naming one
 #: explicitly still works: it is then a decision somebody made, and it gets an
 #: `info` row saying what it will cost.
+#: Published columns that decide the **order** of the AUTO CDC merge, and which a
+#: restatement may therefore not touch.
+#:
+#: `updated_at` is the business time both issue flows sequence on. It is an
+#: ordinary system column in every other respect - published, queryable, and
+#: outside the tracked set (`SELF_MOVING_COLUMNS`) - so nothing else in this
+#: module marks it out, and `_restatable_columns` would otherwise offer it like
+#: any other timestamp.
+#:
+#: Correcting it would not merely restate a value: `restatement/<env>.yml` would
+#: become an input to which payload wins. `value: null` is a supported
+#: correction, and a NULL here removes the row's business time altogether; an
+#: instant in the future pins the issue against every later payload. Both are
+#: silent - AUTO CDC reports neither - which is why this is refused at parse time
+#: with the existing "not that one" error rather than left to be discovered.
+ORDERING_COLUMNS: tuple[str, ...] = ("updated_at",)
+
+#: Published columns that `*` does not track, because they move without anything
+#: about *this* issue's own fields changing:
 SELF_MOVING_COLUMNS: tuple[str, ...] = (
     "updated_at",
     "comment_count",
@@ -381,6 +405,11 @@ class SilverConfig:
     field_map: FieldMap
     resolution: Resolution
     canonical_columns: tuple[tuple[str, str], ...]
+    #: `column -> when the rule that supplied it started applying`, branch for
+    #: branch with `canonical_columns`. Every canonical column has an entry; most
+    #: of them are a constant NULL, because most mappings bound nothing in time.
+    #: Combined into one number by `floor_sql`.
+    canonical_floors: tuple[tuple[str, str], ...]
     #: The resolved list: `"*"` expanded, every name checked against the columns
     #: the table actually has. `field_map.declared_tracked_columns` is what the
     #: file said; this is what the digest is built from.
@@ -437,6 +466,50 @@ class SilverConfig:
         a payload that arrives without it takes the wrong branch of both, silently.
         """
         return bool(self.time_scoped_names) or self.corrections.reads_observed_at
+
+    @property
+    def floor_sql(self) -> str:
+        """The earliest instant this payload's *tracked* state can be said to hold from.
+
+        `''` - meaning "no floor, do not emit one" - unless the environment bounds
+        something in time, which is the normal case and costs nothing.
+
+        A version exists because the digest moved. Usually that is Jira: somebody
+        edited the issue, `updated` moved with it, and the version is dated from
+        `updated`. But a bounded mapping rule or a bounded correction can move the
+        digest on a payload that merely **re-observes** an issue nobody touched -
+        the field id changed under us, or we declared the old value wrong - and
+        then `updated` has not moved and the closing version starts and ends at
+        the same instant. Such a version is not queryable: the as-of predicate is
+        closed at the start and open at the end, so no date is ever inside it.
+
+        The floor is when the rule that produced the value started applying. Taken
+        as a floor rather than as the date outright, via `greatest`, because a
+        payload whose issue *was* edited after the cutover is dated from the edit,
+        which is both later and more truthful.
+
+        Two things it is careful about:
+
+        * **Tracked columns only.** An untracked column moving opens no version, so
+          dating one from its rule would move a boundary that does not exist.
+        * **Never a tombstone.** A tombstone carries no payload, so every value on
+          it is NULL and none of these rules supplied anything - but the window
+          predicates are over `_extracted_at`, which a tombstone *does* carry, so a
+          purely temporal branch is taken and its `THEN` is a constant. Left
+          ungated, a delete swept after a cutover would be dated from the cutover,
+          collapsing onto the same instant as the payload it is meant to outrank.
+          `payload IS NULL` is the test, and it is the same one the restatement
+          scopes use.
+        """
+        tracked = set(self.tracked_columns)
+        parts = [sql for name, sql in self.canonical_floors if name in tracked]
+        parts.extend(self.corrections.effective_from_sql(self.tracked_columns))
+        if not parts or not self.reads_observed_at:
+            return ""
+        return (
+            "CASE WHEN payload IS NULL THEN CAST(NULL AS TIMESTAMP) "
+            "ELSE greatest(" + ", ".join(parts) + ") END"
+        )
 
     @property
     def restated_columns(self) -> tuple[str, ...]:
@@ -634,6 +707,10 @@ def build_config(field_map: FieldMap, corrections: Any = None) -> SilverConfig:
     canonical = tuple(
         (field.name, column_sql(resolution, field)) for field in publishable
     )
+    floors = tuple(
+        (field.name, column_effective_from_sql(resolution, field))
+        for field in publishable
+    )
     tracked, problems = _resolve_tracked(field_map, tuple(name for name, _ in canonical))
     restated = restatement.resolve(
         corrections
@@ -647,6 +724,7 @@ def build_config(field_map: FieldMap, corrections: Any = None) -> SilverConfig:
         field_map=field_map,
         resolution=resolution,
         canonical_columns=canonical,
+        canonical_floors=floors,
         tracked_columns=tracked,
         corrections=restated,
         problems=(
@@ -662,7 +740,8 @@ def _restatable_columns(publishable: tuple[Any, ...]) -> dict[str, str]:
     """`column -> declared type`, for every column a restatement may correct.
 
     The system columns and the canonical ones - which is everything the issue
-    tables publish except `payload` and the audit tail.
+    tables publish except `payload`, the audit tail, and `ORDERING_COLUMNS`, the
+    business time the AUTO CDC flows sequence on.
 
     A canonical field whose declared `type` is not one this layer can spell is
     published as `CAST(NULL AS STRING)`, so `string` is what it is offered as
@@ -671,6 +750,8 @@ def _restatable_columns(publishable: tuple[Any, ...]) -> dict[str, str]:
     its own.
     """
     columns = dict(SYSTEM_COLUMN_TYPES)
+    for name in ORDERING_COLUMNS:
+        columns.pop(name, None)
     for field in publishable:
         columns[field.name] = field.type if is_supported_type(field.type) else "string"
     return columns
@@ -869,6 +950,7 @@ __all__ = [
     "FIELD_MAPPING",
     "FIELD_MAPPING_ERROR",
     "ISSUE_CURRENT",
+    "ISSUE_DISCARDED",
     "ISSUE_LINK",
     "ISSUE_SCD2",
     "ISSUE_SCD2_STATES",
@@ -877,6 +959,7 @@ __all__ = [
     "PAYLOAD_COLUMN",
     "PROBLEM_SCHEMA",
     "RESERVED_COLUMN_NAMES",
+    "ORDERING_COLUMNS",
     "SELF_MOVING_COLUMNS",
     "SILVER_FACTS",
     "SNAPSHOT_TAIL",

@@ -127,22 +127,41 @@ MIN_WINDOW = timedelta(seconds=1)
 #: them. `typeName` is the machine name and does not translate.
 ISSUE_DELETE_TYPE = "ISSUE_DELETE"
 
-#: `{issue_key: issue_id}` out of the bronze issues table, which is append-only:
-#: one row per landed payload, oldest and newest alike. Ranking by `(_seq,
-#: _row_seq)` descending and keeping the first is what turns that into "the issue
-#: as it stands", so a key that was renamed by a project move resolves to the name
-#: it has now, and an issue whose newest row is a tombstone is not offered at all.
-#: The same newest-wins rule `silver_issue_current` is merged with, spelled in SQL
-#: because the extract task runs without the pipeline's Spark session helpers.
+#: `{issue_key: {issue_id: last_observed_at}}` out of the bronze issues table,
+#: which is append-only: one row per landed payload, oldest and newest alike.
+#:
+#: **Every** key an id ever carried, not just its newest. That is the change that
+#: makes the ambiguity guard in `_issue_id` mean something. Keeping only the
+#: newest row per id - which is what this did, on the reasoning that "a key that
+#: was renamed by a project move resolves to the name it has now" - quietly
+#: erases the evidence the guard needs: once the moved-away issue is re-read under
+#: its new key, the key it vacated has exactly one claimant again, and a delete
+#: naming that key resolves confidently to the *wrong* issue. The whole history is
+#: already in the scan, so restoring two-candidate detection costs nothing but the
+#: `DISTINCT`.
+#:
+#: `last_observed_at` is the newest `_extracted_at` we hold for that pairing, and
+#: it is what lets a delete's own timestamp break the tie - see `_issue_id`.
+#:
+#: An id whose newest row is a tombstone is still never offered. Jira Cloud
+#: deletes are permanent, so such an id cannot be the subject of a second delete,
+#: and offering it can only produce a wrong answer.
 _BY_KEY_COLUMNS = (
     "_key AS issue_id",
     "try_variant_get(payload, '$.key', 'string') AS issue_key",
-    "_op",
-    "row_number() OVER (PARTITION BY _key ORDER BY _seq DESC, _row_seq DESC) AS _rn",
+    "_extracted_at AS observed_at",
+    # The newest `_op` for this id, on every one of its rows. A window rather
+    # than a rank because the filter below is about the *id*, while the rows kept
+    # are all of them.
+    "first_value(_op) OVER ("
+    "PARTITION BY _key ORDER BY _seq DESC, _row_seq DESC) AS _newest_op",
 )
 
-#: Newest row only, and only if it is a payload rather than a tombstone.
-_BY_KEY_FILTER = "_rn = 1 AND (_op IS NULL OR _op <> 'D') AND issue_id IS NOT NULL"
+#: Any payload row of an id that is not currently tombstoned.
+_BY_KEY_FILTER = (
+    "issue_id IS NOT NULL AND issue_key IS NOT NULL "
+    "AND (_newest_op IS NULL OR _newest_op <> 'D')"
+)
 
 
 class BronzeIssuesUnreadable(RuntimeError):
@@ -189,6 +208,24 @@ def audit_timestamp(dt: datetime) -> str:
     return f"{utc:%Y-%m-%dT%H:%M:%S}.{utc.microsecond // 1000:03d}{utc:%z}"
 
 
+def parse_audit_instant(value: Any) -> datetime | None:
+    """An audit record's `created`, as a UTC instant.
+
+    Jira renders it the way it renders every other timestamp - millisecond
+    precision and a `+HHMM` offset, `2026-08-06T07:48:49.976+0000` - which
+    `fromisoformat` reads from 3.11 on. `None` for anything it cannot read, and
+    every caller treats that as "we do not know when this happened" rather than
+    substituting a clock of our own.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
 class AuditExtractor:
     def __init__(
         self, client: JiraClient, writer: LandingWriter, state: SyncState, cfg: Settings
@@ -198,7 +235,7 @@ class AuditExtractor:
         self.state = state
         self.cfg = cfg
         self.run_start = floor_to_minute(datetime.now(UTC))
-        self._issue_ids: dict[str, set[str]] | None = None
+        self._issue_ids: dict[str, dict[str, datetime]] | None = None
         #: Set once the issues table turns out not to exist yet. From then on no
         #: delete can be resolved, so the run stops advancing the audit watermark
         #: and leaves the rest for a run that happens after `publish_bronze`.
@@ -220,6 +257,13 @@ class AuditExtractor:
             "tombstoned": 0,
             "unresolved": 0,
             "ambiguous": 0,
+            #: Deletes whose key resolved to candidates we have seen *alive* since
+            #: the delete was recorded, by more than the extraction lookback. That
+            #: is not index lag, it is the key having moved on to another issue -
+            #: so the candidate is dropped rather than tombstoned. Non-zero means
+            #: the guard did its job; it is the mis-tombstone that used to happen
+            #: silently.
+            "stale_candidate": 0,
             #: Deletes left for the next run because the issues table did not
             #: exist yet. Not lost - the watermark is held back with them - but a
             #: number that is still non-zero a day later means the pipeline is not
@@ -391,7 +435,15 @@ class AuditExtractor:
                 continue
             self.stats["issue_deletes"] += 1
 
-            issue_id = self._issue_id(item)
+            # The record's own `created`: when Jira recorded the delete, as
+            # against `_extracted_at`, which is when this sweep noticed it. The
+            # two differ by however long the sweep lagged - a run interval in
+            # steady state, up to `audit_initial_days` after an outage - and only
+            # the first one answers "when did this issue stop existing". It is
+            # also what disambiguates the key lookup below.
+            deleted_at = parse_audit_instant(record.get("created"))
+
+            issue_id = self._issue_id(item, deleted_at)
             if issue_id is None or issue_id in self._tombstoned:
                 continue
 
@@ -405,12 +457,39 @@ class AuditExtractor:
                     self._cap_reported = True
                 return
 
-            self.writer.tombstone("issues", issue_id)
+            self.writer.tombstone(
+                "issues",
+                issue_id,
+                event_at=None if deleted_at is None else deleted_at.isoformat(),
+            )
             self._tombstoned.add(issue_id)
             self.stats["tombstoned"] += 1
 
-    def _issue_id(self, item: dict[str, Any]) -> str | None:
-        """The numeric issue id an `ISSUE_DELETE` record refers to, if we can tell."""
+    def _issue_id(
+        self, item: dict[str, Any], deleted_at: datetime | None = None
+    ) -> str | None:
+        """The numeric issue id an `ISSUE_DELETE` record refers to, if we can tell.
+
+        `deleted_at` is the record's own `created`. It is not decoration: the key
+        lookup below is the *normal* path on Jira Cloud, not a fallback for an odd
+        site - the observed shape of this event carries only `objectItem.name`
+        (docs/jira-api-pitfalls.md, and the sample in README) - so whatever
+        protects that lookup protects essentially every delete this system writes.
+
+        What it protects against is a key that has moved on. `_by_key` answers
+        "which ids have ever held this key"; the record names "who held it at
+        delete time", and nothing aligns those two instants. An issue that left
+        the project vacates its key, another takes it, and a delete naming that
+        key has two claimants - of which we have gone on seeing one of them alive.
+        Being seen alive *after* the delete was recorded is the disqualifier, and
+        it is checked before the count is, so the common case resolves rather than
+        being refused as ambiguous.
+
+        The tolerance is one `lookback`, because that is the window a payload can
+        legitimately be re-read in: Jira's search index is eventually consistent,
+        so a copy read minutes after the delete is staleness rather than evidence
+        (docs/jira-api-pitfalls.md). Beyond it, it is the key that moved.
+        """
         raw_id = item.get("id")
         if raw_id is not None and str(raw_id).strip():
             return str(raw_id).strip()
@@ -428,7 +507,29 @@ class AuditExtractor:
             self.stats["deferred"] += 1
             return None
 
-        candidates = by_key.get(str(issue_key)) or set()
+        candidates = dict(by_key.get(str(issue_key)) or {})
+        if candidates and deleted_at is not None:
+            grace = deleted_at + self.cfg.lookback
+            alive = {
+                issue_id: seen
+                for issue_id, seen in candidates.items()
+                if seen is not None and seen > grace
+            }
+            for issue_id, seen in sorted(alive.items()):
+                log.error(
+                    "audit: %s names issue id %s, which we last saw alive at %s - "
+                    "%s after the delete was recorded at %s, and past the %s "
+                    "lookback that would explain it as a stale search hit. The key "
+                    "has moved to another issue; not tombstoning this id",
+                    issue_key, issue_id, seen.isoformat(), seen - deleted_at,
+                    deleted_at.isoformat(), self.cfg.lookback,
+                )
+                self.stats["stale_candidate"] += 1
+            candidates = {k: v for k, v in candidates.items() if k not in alive}
+            if not candidates:
+                self.stats["unresolved"] += 1
+                return None
+
         if not candidates:
             # The common, benign case, and the one worth reading the README on:
             # an issue created and deleted between two runs was never ingested,
@@ -455,8 +556,8 @@ class AuditExtractor:
             return None
         return next(iter(candidates))
 
-    def _by_key(self) -> dict[str, set[str]] | None:
-        """`{issue_key: {issue_id, ...}}` from bronze, read once per run and cached.
+    def _by_key(self) -> dict[str, dict[str, datetime]] | None:
+        """`{issue_key: {issue_id: last_observed_at}}`, read once per run and cached.
 
         `None` - distinct from an empty mapping - means the table does not exist
         yet, so no key can be resolved and the run defers rather than failing.
@@ -475,7 +576,11 @@ class AuditExtractor:
                 self.state.spark.table(self.cfg.issues_table)
                 .selectExpr(*_BY_KEY_COLUMNS)
                 .where(_BY_KEY_FILTER)
-                .selectExpr("issue_key", "issue_id")
+                .groupBy("issue_key", "issue_id")
+                .agg({"observed_at": "max"})
+                .selectExpr(
+                    "issue_key", "issue_id", "`max(observed_at)` AS observed_at"
+                )
                 .collect()
             )
         except Exception as exc:
@@ -503,10 +608,19 @@ class AuditExtractor:
             )
             return None
 
-        by_key: dict[str, set[str]] = {}
-        for issue_key, issue_id in rows:
-            if issue_key:
-                by_key.setdefault(str(issue_key), set()).add(str(issue_id))
+        by_key: dict[str, dict[str, datetime]] = {}
+        for issue_key, issue_id, observed_at in rows:
+            if not issue_key:
+                continue
+            seen = observed_at
+            if seen is not None and seen.tzinfo is None:
+                # Bronze stores it as a timestamp; whether the session hands it
+                # back aware depends on the Spark timezone setting, and comparing
+                # a naive one against the record's offset-carrying `created`
+                # raises rather than returning a wrong answer. UTC, because that
+                # is what `landing.py` wrote.
+                seen = seen.replace(tzinfo=UTC)
+            by_key.setdefault(str(issue_key), {})[str(issue_id)] = seen
         self._issue_ids = by_key
         return by_key
 

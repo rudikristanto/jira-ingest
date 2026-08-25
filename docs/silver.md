@@ -745,6 +745,25 @@ closes it and opens the next.
 | `state_hash` | the digest that defined this state, for debugging |
 | `payload` | the verbatim Jira object *as of this version*, not the current one |
 
+**How a version is dated.** From `updated` — Jira's own last-modified stamp —
+raised to a cutover where a bounded rule in `conf/<env>.yml` or a bounded
+correction in `restatement/<env>.yml` is what changed the value. That floor is the
+difference between a queryable version and an invisible one: a payload
+re-observing an unedited issue across a cutover moves the digest with `updated`
+standing still, and without the floor the version it closes would start and end at
+the same instant. The as-of predicate below is closed at the start and open at the
+end, so nothing is ever *inside* such an interval — the pre-cutover value would sit
+in the table and never be returned.
+
+`interval_is_nonempty` reports the ones that are left. The main remaining cause is
+a denormalised name — `status_name`, `assignee_display_name`, `project_name` —
+changing under a full re-extract when nobody edited the issue. That case is open;
+see §"Known gaps".
+
+A delete closes the interval at `_event_at`, the `created` on the `ISSUE_DELETE`
+audit record, so it is dated when Jira recorded the delete rather than when the
+sweep found it.
+
 Two tables, not one: the flow's target is `silver_issue_scd2_states`, where the
 interval is still `__START_AT` / `__END_AT` and typed as the sequence struct.
 `silver_issue_scd2` is a projection over it that unwraps those into timestamps —

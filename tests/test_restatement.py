@@ -928,3 +928,56 @@ assert not recorder.reads_by.get("silver_restatement"), (
 print("no corrections: the table is still published and reads nothing at all")
 print()
 print("all restatement checks passed")
+
+
+# ===========================================================================
+# The ordering column is not restatable
+# ===========================================================================
+#
+# `updated_at` is the business time both AUTO CDC flows sequence on. Correcting
+# it would not restate a value, it would decide which payload wins - and
+# `value: null` is a supported correction, so the file could remove a row's
+# business time altogether. Refused at parse time, with the "not that one" error
+# rather than the "no such column" one, because the column does exist.
+
+cfg = config(
+    """
+    restatement_version: 1
+    environment: dev
+    restatements:
+      - id: rst-ordering
+        column: updated_at
+        reason: "Trying to move the column the merge is ordered by."
+        issues: ["PROJ-1"]
+        value: null
+    """
+)
+refused = problems(cfg, "untouchable_restated_column")
+print("updated_at is refused as a restatement target")
+print(f"   problems         : {[p.check for p in cfg.problems]}")
+print(f"   corrections left : {len(cfg.corrections.entries)}")
+assert refused, "the ordering column must be refused"
+assert "updated_at" in refused[0].message
+assert cfg.corrections.is_empty, "nothing may be corrected"
+assert "updated_at" not in cfg.corrections.restated_columns
+print("   PASS\n")
+
+# `created_at` is an ordinary system column and stays correctable: nothing
+# sequences on it, so it carries none of the risk above.
+ok = config(
+    """
+    restatement_version: 1
+    environment: dev
+    restatements:
+      - id: rst-created
+        column: created_at
+        reason: "A migrated issue landed with the import date as its creation date."
+        issues: ["PROJ-1"]
+        value: "2024-01-05T00:00:00Z"
+    """
+)
+assert not problems(ok, "untouchable_restated_column"), [p.message for p in ok.problems]
+assert "created_at" in ok.corrections.restated_columns
+print("created_at is still correctable - only the ordering column is held back")
+print()
+print("all ordering-column checks passed")

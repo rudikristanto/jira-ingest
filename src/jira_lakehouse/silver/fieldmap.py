@@ -1882,6 +1882,76 @@ def column_sql(resolution: Resolution, field: CanonicalField) -> str:
     return "CASE " + " ".join(branches) + f" ELSE {default} END"
 
 
+def _floor_then(window: Window) -> str:
+    """The `THEN` of one branch of a column's floor `CASE`.
+
+    `instant_sql(window.start)` where the rule actually names a start, and a typed
+    NULL where it does not - which is the whole subtlety, because
+    `Window.is_bounded` is true when *either* bound is set. A rule written with
+    only `effective_until` is a branch like any other and its `.start` is
+    `MIN_INSTANT`, the year-1 sentinel. Rendered literally that is not a crash and
+    not a NULL: it is a non-NULL year-1 constant, which survives a `greatest(...)`
+    whenever it is the only non-NULL input and dates every pre-cutover payload to
+    0001-01-01. `window_sql` guards the same sentinel the same way, at the top of
+    this module.
+    """
+    if window.start == MIN_INSTANT:
+        return "CAST(NULL AS TIMESTAMP)"
+    return instant_sql(window.start)
+
+
+def column_effective_from_sql(resolution: Resolution, field: CanonicalField) -> str:
+    """When the rule that supplies this column *started* applying, per row.
+
+    A branch-for-branch mirror of `column_sql`: same three loops, same grouping,
+    same order, same predicates - only the `THEN` differs. That is not tidiness,
+    it is the correctness condition. The two `CASE`s have to select the same
+    branch for every row, or a payload is dated from a window that did not supply
+    its value.
+
+    Which is also why no branch is ever *omitted*, however uninteresting its
+    floor. Drop the branch a row would have matched and the row does not stop
+    matching - it falls through to a later branch whose predicate it also
+    satisfies, and takes that rule's start instead. A named-project rule open at
+    the start, sitting in front of a `*` rule with an `effective_from`, is exactly
+    that shape. So every branch is emitted and the ones with nothing to say say
+    `NULL`, which `greatest` skips.
+
+    The value is a floor rather than a date in its own right: a version opened
+    because a *rule* changed did not begin when Jira last touched the issue - the
+    issue was not touched - it began at the cutover. See `SilverConfig.floor_sql`,
+    which is where this is combined with the payload's own business time and
+    where it is kept away from tombstones.
+    """
+    branches: list[str] = []
+
+    per_claim: dict[tuple[str, Window], list[str]] = defaultdict(list)
+    for project in sorted(resolution.by_project):
+        for source in resolution.project_sources(field.name, project):
+            per_claim[(source.sql, source.window)].append(project)
+    for (_sql, window), projects in sorted(
+        per_claim.items(), key=lambda kv: (kv[1], kv[0][1])
+    ):
+        branches.append(_when(tuple(projects), window, _floor_then(window)))
+
+    per_shadow: dict[Window, list[str]] = defaultdict(list)
+    for project, shadows in sorted(resolution.shadowed.get(field.name, {}).items()):
+        for shadow in shadows:
+            per_shadow[shadow.window].append(project)
+    for window, projects in sorted(per_shadow.items(), key=lambda kv: (sorted(kv[1]), kv[0])):
+        branches.append(_when(tuple(sorted(projects)), window, _floor_then(window)))
+
+    # The unbounded `*` rule is the `ELSE` in `column_sql` and has no start, so the
+    # `ELSE` here is NULL either way - both for it and for "no rule said".
+    for source in resolution.site_sources(field.name):
+        if source.window.is_bounded:
+            branches.append(_when(None, source.window, _floor_then(source.window)))
+
+    if not branches:
+        return "CAST(NULL AS TIMESTAMP)"
+    return "CASE " + " ".join(branches) + " ELSE CAST(NULL AS TIMESTAMP) END"
+
+
 #: `spark.createDataFrame` takes these as-is. Three frames rather than the two
 #: there used to be, because a window splits what was one answer per (field,
 #: project) into a *timeline* - consecutive, non-overlapping stretches covering
@@ -1983,6 +2053,7 @@ __all__ = [
     "MAX_INSTANT",
     "MIN_INSTANT",
     "OBSERVED_AT",
+    "column_effective_from_sql",
     "PROJECT_SCHEMA",
     "SCD2_TABLE",
     "SEVERITY_ERROR",

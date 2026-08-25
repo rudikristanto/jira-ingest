@@ -48,6 +48,12 @@ ENVELOPE = [
     "try_variant_get(rec, '$._seq', 'bigint')              AS _seq",
     "try_variant_get(rec, '$._row_seq', 'bigint')          AS _row_seq",
     "try_variant_get(rec, '$._extracted_at', 'timestamp')  AS _extracted_at",
+    # Jira's clock rather than ours, and NULL on all but the rows that have one.
+    # Written only where the source record carries the instant the event actually
+    # happened - today, the `created` on the `ISSUE_DELETE` a tombstone is made
+    # from. Every record landed before this column existed reads NULL here, which
+    # is correct and is what the consumers are written to expect.
+    "try_variant_get(rec, '$._event_at', 'timestamp')      AS _event_at",
     "try_variant_get(rec, '$._run_id', 'string')           AS _run_id",
     "try_variant_get(rec, '$._payload')                    AS payload",
     "_metadata.file_path                                   AS _source_file",

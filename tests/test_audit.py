@@ -106,15 +106,20 @@ class FakeSpark:
     """Stands in for the bronze issues table, which is append-only.
 
     The sweep does not get "the current issues" handed to it - it reads landed
-    payloads and applies newest-payload-wins itself. This fake checks the shape of
-    that read rather than executing it: that the key comes out of the payload
-    VARIANT, that the rank is by arrival descending, and that tombstones are
-    excluded. Getting any of those wrong resolves a deleted issue's key to an id
-    that has since been renamed, or offers an id that is already gone.
+    payloads and works out which id a key belongs to itself. This fake checks the
+    shape of that read rather than executing it: that the key comes out of the
+    payload VARIANT, that the tombstone test is by arrival descending, that
+    tombstoned ids are excluded, and that the read is *not* narrowed to the newest
+    row per issue - keeping every key an id ever carried is what lets the
+    ambiguity guard see two claimants for a vacated key.
+
+    `issue_rows` takes `(issue_key, issue_id)` or `(issue_key, issue_id,
+    observed_at)`. Without a third element the pairing has no observation time,
+    which is the "we cannot tell" case, and the staleness guard leaves it alone.
     """
 
     def __init__(self, issue_rows, readable=True, error="[TABLE_OR_VIEW_NOT_FOUND]"):
-        self.issue_rows = issue_rows  # [(issue_key, issue_id)]
+        self.issue_rows = [tuple(r) + (None,) * (3 - len(r)) for r in issue_rows]
         self.readable = readable
         #: Spark puts the condition in front of the message, and the extractor
         #: reads it to tell "not created yet" (defer) from "read failed" (raise).
@@ -128,23 +133,41 @@ class FakeSpark:
         rows = list(self.issue_rows)
 
         class DF:
-            def __init__(self, projected=False):
-                self.projected = projected
+            def __init__(self, stage="raw"):
+                self.stage = stage
 
             def selectExpr(self, *cols):  # noqa: N802 - Spark's spelling
-                if not self.projected:
+                if self.stage == "raw":
                     sql = " ".join(cols)
                     assert "_key AS issue_id" in sql, cols
                     assert "'$.key'" in sql, "the issue key must come off the payload"
                     assert "_seq DESC, _row_seq DESC" in sql, "not ranked by arrival"
-                    return DF(projected=True)
+                    assert "observed_at" in sql, "no observation time to date a key by"
+                    assert "_rn" not in sql, (
+                        "narrowed to the newest row per issue - that erases the "
+                        "vacated key the ambiguity guard exists to catch"
+                    )
+                    return DF("projected")
+                assert self.stage == "aggregated", self.stage
+                assert list(cols) == [
+                    "issue_key",
+                    "issue_id",
+                    "`max(observed_at)` AS observed_at",
+                ], cols
+                return DF("final")
+
+            def where(self, cond):
+                assert "_rn = 1" not in cond, "still the newest row per issue only"
+                assert "_newest_op" in cond, "tombstoned issues are not excluded"
+                return self
+
+            def groupBy(self, *cols):  # noqa: N802 - Spark's spelling
                 assert list(cols) == ["issue_key", "issue_id"], cols
                 return self
 
-            def where(self, cond):
-                assert "_rn = 1" in cond, "more than the newest row per issue"
-                assert "_op" in cond, "tombstoned issues are not excluded"
-                return self
+            def agg(self, spec):
+                assert spec == {"observed_at": "max"}, spec
+                return DF("aggregated")
 
             def collect(self):
                 return rows
@@ -653,3 +676,71 @@ print("12. --audit-chunk-days / --audit-initial-days reach Settings")
 print(f"    extract task and all {len(pipeline_ymls)} pipelines read all four "
       "naming knobs from the same variables")
 print("   PASS")
+
+# --------------------------------------------------------------------------
+# 13. The tombstone carries Jira's own delete instant, not the sweep's clock
+#
+# A tombstone has no payload, so `_event_at` is the only business time it will
+# ever have. Without it silver closes the interval at `_extracted_at` - when the
+# sweep noticed - and the history claims the issue lived until then.
+# --------------------------------------------------------------------------
+
+deleted_at = NOW - timedelta(minutes=10)
+spark = FakeSpark([("UTS-3", "10500", NOW - timedelta(hours=2))])
+stats, files, client, state = run(
+    [record(56480, deleted_at, "ISSUE_DELETE", "UTS-3")], spark
+)
+tomb = [r for r in files["issues"] if r["_op"] == "D"]
+print("13. the tombstone's own timestamp")
+print(f"    _event_at     : {tomb[0]['_event_at']}")
+print(f"    _extracted_at : {tomb[0]['_extracted_at']}")
+assert len(tomb) == 1 and tomb[0]["_key"] == "10500"
+assert tomb[0]["_event_at"] is not None, "no delete instant on the tombstone"
+assert datetime.fromisoformat(tomb[0]["_event_at"]) == deleted_at.replace(microsecond=(deleted_at.microsecond // 1000) * 1000)
+assert tomb[0]["_event_at"] != tomb[0]["_extracted_at"], "Jira's clock, not ours"
+print("    PASS - dated from the audit record's `created`\n")
+
+# --------------------------------------------------------------------------
+# 14. A key whose other claimant is still alive resolves rather than refusing
+#
+# The vacated-key case, which is only visible because `_by_key` keeps every key
+# an id ever carried. 10500 held UTS-3 and moved away - we have gone on seeing it
+# long after the delete, so it is not what died. 20500 is.
+# --------------------------------------------------------------------------
+
+deleted_at = NOW - timedelta(hours=3)
+spark = FakeSpark([
+    # Seen 2h55m after the delete - well past the 90-minute lookback that would
+    # explain it as a stale read, so this id is not what died.
+    ("UTS-3", "10500", NOW - timedelta(minutes=5)),
+    ("UTS-3", "20500", NOW - timedelta(hours=4)),      # last seen before the delete
+])
+stats, files, client, state = run(
+    [record(56481, deleted_at, "ISSUE_DELETE", "UTS-3")], spark
+)
+print("14. UTS-3 has two claimants; one is demonstrably still alive")
+print(f"    stale_candidate : {stats['stale_candidate']}")
+print(f"    tombstones      : {[r['_key'] for r in files.get('issues', [])]}")
+assert stats["stale_candidate"] == 1
+assert stats["ambiguous"] == 0, "the guard should resolve this, not refuse it"
+assert [r["_key"] for r in files["issues"]] == ["20500"]
+print("    PASS - the live id dropped, the dead one tombstoned\n")
+
+# --------------------------------------------------------------------------
+# 15. Being seen just after the delete is index lag, not a moved key
+#
+# Jira's JQL index is eventually consistent, so a copy read minutes after the
+# delete is a stale hit rather than evidence. One `lookback` is the tolerance.
+# --------------------------------------------------------------------------
+
+deleted_at = NOW - timedelta(minutes=40)
+spark = FakeSpark([("UTS-3", "10500", NOW - timedelta(minutes=35))])
+stats, files, client, state = run(
+    [record(56482, deleted_at, "ISSUE_DELETE", "UTS-3")], spark
+)
+print("15. last seen 5 minutes after the delete, inside the 90-minute lookback")
+print(f"    stale_candidate : {stats['stale_candidate']}")
+print(f"    tombstones      : {[r['_key'] for r in files.get('issues', [])]}")
+assert stats["stale_candidate"] == 0, "index lag must not look like a moved key"
+assert [r["_key"] for r in files["issues"]] == ["10500"]
+print("    PASS - stale read tolerated, delete applied\n")

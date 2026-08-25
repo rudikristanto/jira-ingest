@@ -54,19 +54,26 @@ Three consequences of that, none of them obvious:
   values across resolves identically on both sides and opens nothing at all. One
   that does not is a genuine change in what we observed, and a version is the
   honest answer.
-* **A version opened by a boundary can have a zero-length interval.** The payload
-  that crosses it is a re-*observation*, not an edit, so its `updated` has not
-  moved - and the interval is dated from business time (`SEQUENCE` below). The
-  closing version's `valid_to_at` then equals its own `valid_from_at`.
-  `interval_is_ordered` passes on equality and will not flag it.
+* **A version opened by a boundary is dated from the boundary.** The payload that
+  crosses it is a re-*observation*, not an edit, so its `updated` has not moved,
+  and dating the version from business time alone would give the version it closes
+  a `valid_to_at` equal to its own `valid_from_at`. A version that starts and ends
+  at the same instant is not merely odd, it is unreachable: the as-of predicate is
+  closed at the start and open at the end, so no date is ever inside it, and the
+  pre-cutover value drops out of every point-in-time answer while still sitting in
+  the table. So `SilverConfig.floor_sql` raises the date to the cutover instead -
+  the version genuinely began when the rule did - and the closing version gets a
+  real interval ending there. `interval_is_nonempty` reports what is left.
 * **`silver_issue_current` stays mixed, and that is correct.** Each merged row
   carries the values computed from *its own* payload's `_extracted_at`, and
   incremental extraction never re-lands an issue nobody edited. So after a cutover
   a dormant issue keeps resolving through the retired rule - reading the field
   that payload actually carried, which is the best answer available for it. No
   silver refresh changes that, because it replays the same payloads; only a full
-  re-*extract* (`extract/full.py`) gives those issues a post-migration payload to
-  standardise.
+  re-*extract* - clearing the issues watermark, README §9 - gives those issues a
+  post-migration payload to standardise. Not `extract/full.py`, which iterates
+  `SPECS` and has no issues entry: the issue family is watermarked, never
+  full-refreshed.
 
 Correcting a value Jira got wrong
 ---------------------------------
@@ -121,41 +128,73 @@ untracked column on a **closed** interval now shows its value as the state
 is `payload` and the audit tail, so this reads as "the last payload that produced
 this state" instead of the first. Narrow the tracked list and it reaches further.
 
-How a state is dated
---------------------
+How a state is dated, and how the merge is decided
+-------------------------------------------------
 `sequence_by` does two jobs at once: it orders the merge **and** it becomes
-`__START_AT` / `__END_AT`. Those want different answers here, so it is a struct of
-both - `(_seq, _row_seq)` first, which is landing order and decides the merge,
-then `coalesce(updated_at, _extracted_at)` as `at`, which is the business
-timestamp the interval is published from.
+`__START_AT` / `__END_AT`. Those want different answers here, so it is a struct
+carrying both - and because the projection below reads the published field *by
+name*, they can be two separate fields rather than one overloaded one.
 
-Ordering on business time would be wrong for the reason `silver.sources` gives:
-Jira's search index is eventually consistent, so a payload's own `updated` cannot
-decide which of two payloads we saw last - and a tombstone has no `updated` at
-all. Dating in extractor-run coordinates would answer no point-in-time question.
-The struct keeps both, at the cost of `__START_AT` being a struct, which is why
-the table people query is a view over the streaming one rather than the streaming
-one itself. That view is a pure projection: no window, no join, no shuffle.
+`order_at` leads and decides the merge. It is business time and nothing else:
+`updated`, or a tombstone's `_event_at`, raised to a rule's cutover by
+`floor_sql`. The extractor's own clock is deliberately absent, because a row that
+fell back to it would be stamped "now", outrank every later payload of that issue,
+and discard all of them silently - one undated payload would kill a key forever.
+The single exception is `_op = 'D'`, where the wall clock cannot do that: a Jira
+Cloud delete is permanent, so a tombstone is the last thing that ever happens to
+an issue.
 
-Because the fields are ordered that way, an interval can start before the one it
-replaced ended - a tombstone dated when we learned of the delete, then the issue
-re-landing with an `updated` from before it. The overlap is the price of the
-heal below, and it is bounded by how stale the recovered payload was.
+`(seq, row_seq)` follows and breaks the ties, which is the common comparison
+rather than the rare one. The lookback exceeds the run interval, so an unedited
+issue is re-read on consecutive runs carrying an identical `updated`; those tie on
+`order_at` and fall through to landing order exactly as they did before.
 
-A tombstone carries no payload and therefore no `updated`, so its sequence dates
-from `_extracted_at` - the instant we learned the issue was gone. A delete
-closes the interval there.
+`at` trails, is never compared, and is what `issue_scd2` projects the interval
+out of. Keeping it separate is what lets the field that *orders* refuse the wall
+clock while the field that *dates* still accepts it as a last resort.
+
+What ordering on business time buys, and what it costs
+------------------------------------------------------
+It buys two things, both of which were bugs:
+
+* **A stale search hit can no longer overwrite a fresher row.** Jira's JQL index
+  is eventually consistent, so a run can hand back an older copy of an issue than
+  the previous run did. Sequenced on landing order, the older copy won - on
+  `silver_issue_current` it moved the spine backwards, and on this table it opened
+  a spurious version and rewrote the open row's `payload` to the stale copy.
+  Neither healed. Now it sorts behind what we hold and is discarded.
+* **A delete is terminal**, which is what Jira Cloud actually offers: there is no
+  restore, so a payload arriving after a tombstone is by construction a stale
+  read, and it now sorts behind the tombstone that outdates it.
+
+It costs the self-heal a tombstone written in error used to get, and that is the
+part to keep in mind. `extract/audit.py` resolves an `ISSUE_DELETE` by issue
+**key** - Jira Cloud does not populate `objectItem.id` for that event, so this is
+the normal path and not a fallback - and a key vacated by a project move and taken
+by another issue names two of them. Get it wrong and the *live* issue is
+tombstoned; its `updated` does not move, so every later payload sorts behind the
+tombstone too. No incremental run, no watermark reset and no full refresh recovers
+it, because all three replay the same unchanged `updated`. Only a human editing
+the issue in Jira does.
+
+Three things answer that, and all three ship with the ordering rather than after
+it: `_issue_id` refuses an ambiguous key and drops any candidate it has seen alive
+since the delete was recorded; `_by_key` keeps every key an id ever carried, so a
+vacated key has two claimants to be ambiguous *about*; and
+`silver_issue_discarded` names the issues Jira still gives us that neither table
+publishes, so there is something to read rather than a silence.
 
 Deletes arrive as tombstone rows (`_op = 'D'`) written by the audit sweep in
-`extract/audit.py`, off the `ISSUE_DELETE` records in Jira's own audit log. On the
-current table `apply_as_deletes` removes the row; on the SCD2 table it closes the
-open interval and leaves the history in front of it. Because the sequence *leads*
-with extraction order, a tombstone written in error still heals itself: the next
-incremental run re-lands the issue with a higher `_seq`, and AUTO CDC re-inserts
-it on one table and opens a new version on the other - whatever `updated` the
-recovered payload happens to carry. That is also why the audit sweep runs *after*
-the issue extraction within a run - see `extract.cli.extract` - so a stale search
-hit can never outrank the tombstone for the same issue.
+`extract/audit.py`, off the `ISSUE_DELETE` records in Jira's own audit log. A
+tombstone carries no payload and therefore no `updated`; it dates from
+`_event_at`, the `created` on the audit record, which is when Jira recorded the
+delete rather than when we noticed it - the two differ by however long the sweep
+lagged, a run interval in steady state and up to `audit_initial_days` after an
+outage. On the current table `apply_as_deletes` removes the row; on the SCD2 table
+it closes the open interval and leaves the history in front of it. The sweep still
+runs *after* the issue extraction within a run - see `extract.cli.extract` - which
+now matters less than it did, since a stale hit no longer wins on landing order,
+but it is still the cheaper way to be right.
 
 What the SCD2 table is, and is not
 ----------------------------------
@@ -225,7 +264,13 @@ AUDIT = list(S.AUDIT_COLUMNS)
 #: canonical column's own `CASE` reads it - so narrowing this tuple past that
 #: column stops being a cosmetic choice. `SilverConfig.standardise` refuses it
 #: outright rather than letting Spark raise on a column nobody wrote.
-CDC_AUDIT = ("_op", *S.AUDIT_COLUMNS)
+#: `_event_at` rides here and is deliberately **not** in `S.AUDIT_COLUMNS`. It is
+#: Jira's own clock for the event a row reports, and today only a tombstone has
+#: one - so publishing it would add a column that is NULL on every row of both
+#: issue tables, since a tombstone never becomes a row on either. It is needed all
+#: the same: it is what dates a delete from when Jira recorded it rather than from
+#: when the sweep noticed, and `except_column_list` drops it before the merge.
+CDC_AUDIT = ("_op", *S.AUDIT_COLUMNS, "_event_at")
 
 
 def expect_observed_at(fn):
@@ -252,34 +297,86 @@ def expect_observed_at(fn):
         return fn
     return dp.expect("observed_at_present", f"{S.OBSERVED_AT} IS NOT NULL")(fn)
 
-#: When this state began, and - via the leading pair - which payload we saw last.
+#: The instant a row's state is ordered by, and the one thing that decides which
+#: payload wins.
 #:
-#: `sequence_by` does two jobs: it *orders* the merge, and it *becomes*
-#: `__START_AT` / `__END_AT`. Those want different answers, so this carries both,
-#: and the order of the fields decides which job wins where a struct compares
-#: field by field.
+#: Business time, and business time only - the extractor's own clock is not in it.
+#: That is the point: `_extracted_at` is `datetime.now(UTC)` at write time, so any
+#: row that fell back to it would be stamped "now", outrank every later payload of
+#: that issue on the leading field, and silently discard all of them. One undated
+#: payload would kill a key permanently. So the wall clock is admitted on exactly
+#: one branch, `_op = 'D'`, where it cannot do that: a tombstone is the last thing
+#: that ever happens to an issue, since a Jira Cloud delete is permanent.
 #:
-#: Landing order leads. `_seq` is constant per extractor run and `_row_seq`
-#: increments within it, so the pair says which payload we saw last - the only
-#: question ordering has to answer, and the one `at` cannot: a tombstone carries
-#: no payload and therefore no `updated`, so it dates from `_extracted_at`, which
-#: can easily be *later* than the `updated` of the issue that re-lands after it.
-#: With `at` in front, that re-landed payload sorts behind its own tombstone,
-#: AUTO CDC discards it as out-of-order history, and the issue stays deleted on
-#: this table while `silver_issue_current` - sequenced on landing order alone -
-#: brings it back. The two tables would then disagree about whether the issue
-#: exists, permanently.
+#: `_event_at` is Jira's own instant for the delete, off the `created` on the
+#: `ISSUE_DELETE` record. It is the honest answer for a tombstone, which carries
+#: no payload and therefore no `updated`, and `_extracted_at` behind it is the
+#: fallback for a record whose `created` we could not read.
 #:
-#: `at` still trails, and is still what the interval is published from:
-#: `__START_AT`.at and `__END_AT`.at are read by name in `issue_scd2` below, so
-#: the dates are business time however the fields are arranged. It also breaks
-#: the ties landing order leaves, which is a real case - the same issue can land
-#: twice in one run where two windows share a seam.
+#: `CFG.floor_sql` raises it to the cutover where a bounded mapping rule or a
+#: bounded correction is what changed the value - see `SilverConfig.floor_sql`.
+#: `greatest` skips NULLs, so with nothing bounded in time it is not emitted at
+#: all and this is the coalesce alone.
+_BUSINESS_AT = (
+    "coalesce(updated_at, _event_at, CASE WHEN _op = 'D' THEN _extracted_at END)"
+)
+ORDER_AT = _BUSINESS_AT if not CFG.floor_sql else f"greatest({_BUSINESS_AT}, {CFG.floor_sql})"
+
+#: What the interval is *published* from. The same number, with one last fallback
+#: so a row that somehow reaches the flow undated still carries a date rather than
+#: a NULL - the expectations below drop that row first, so this is belt and
+#: braces rather than a live path.
+PUBLISH_AT = f"coalesce({ORDER_AT}, _extracted_at)"
+
+#: Four fields, doing two jobs, and the order is which job wins where a struct
+#: compares field by field.
+#:
+#: `order_at` leads, so the merge is decided by business time: a payload that
+#: Jira's search index handed back stale sorts behind what we already hold and is
+#: discarded rather than overwriting it, and a payload for an issue that has been
+#: deleted sorts behind its own tombstone and cannot resurrect it. Landing order
+#: follows and breaks the ties, which is the common case rather than the rare one:
+#: the lookback exceeds the run interval, so an unedited issue is re-read on
+#: consecutive runs with an identical `updated`, ties on `order_at`, and falls
+#: through to `(seq, row_seq)` exactly as it did before.
+#:
+#: `at` trails and is never compared, because the fields in front of it are total.
+#: It is there to be read by name: `__START_AT`/`__END_AT` are this whole struct,
+#: and `issue_scd2` below projects `.at` out of them. Carrying it separately is
+#: what lets the field that orders refuse the wall clock while the field that
+#: dates still accepts it.
+#:
+#: What this costs, and it is not nothing: AUTO CDC discards an out-of-order
+#: record silently - there is no counter and no expectation channel for it - so
+#: the discards this ordering introduces are invisible. `silver_issue_discarded`
+#: in `40_audit.py` is the detector that replaces the signal `interval_is_ordered`
+#: used to give.
 SEQUENCE = struct(
+    expr(ORDER_AT).alias("order_at"),
     col("_seq").alias("seq"),
     col("_row_seq").alias("row_seq"),
-    expr("coalesce(updated_at, _extracted_at)").alias("at"),
+    expr(PUBLISH_AT).alias("at"),
 )
+
+#: The same ordering for the SCD1 flow, minus the published date it has no use
+#: for. Both flows must lead with the same field: sequenced differently, one table
+#: can hold an issue the other says was deleted, permanently and with no run that
+#: reconciles them.
+SEQUENCE_SCD1 = struct(
+    expr(ORDER_AT).alias("order_at"),
+    col("_seq").alias("seq"),
+    col("_row_seq").alias("row_seq"),
+)
+
+#: A payload with no business time cannot be ordered, and under the ordering above
+#: it must not be guessed at either. Dropped rather than warned about: admitted, it
+#: would date from `_extracted_at` and pin the issue against everything after it.
+#:
+#: A tombstone is exempt and must stay exempt. It has no payload and so never has
+#: `updated_at`; dropping it would mean the delete is never applied, while the
+#: audit watermark has already advanced past the record it came from - so the
+#: delete would be lost rather than deferred.
+SEQUENCE_IS_DATED = "_op = 'D' OR updated_at IS NOT NULL"
 
 
 # ---------------------------------------------------------------------------
@@ -299,6 +396,9 @@ SEQUENCE = struct(
 @dp.temporary_view(name="issue_changes")
 @dp.expect("issue_key_resolves", "_op = 'D' OR issue_key IS NOT NULL")
 @dp.expect("project_key_resolves", "_op = 'D' OR project_key IS NOT NULL")
+# Both flows sequence on the same field, so both need the same guarantee about
+# it. See `SEQUENCE_IS_DATED`.
+@dp.expect_or_drop("sequence_is_dated", SEQUENCE_IS_DATED)
 @expect_observed_at
 def issue_changes():
     """Every landed payload, standardised, as a stream into the CDC flow.
@@ -333,10 +433,14 @@ dp.create_auto_cdc_flow(
     target=ISSUE_CURRENT,
     source="issue_changes",
     keys=["issue_id"],
-    # _seq is constant per extractor run; _row_seq breaks ties inside a run. No
-    # business time here: SCD1 keeps one row per key and publishes no interval, so
-    # landing order alone is the whole question.
-    sequence_by=struct(col("_seq"), col("_row_seq")),
+    # The same leading field as the SCD2 flow, and for a reason that has nothing
+    # to do with this table publishing an interval - it does not. Sequenced on
+    # landing order alone while the history table sequences on business time, the
+    # two disagree the first time a stale search hit arrives after a tombstone:
+    # this table takes it and brings the issue back, the history table discards it
+    # and leaves it dead, and no later run reconciles them. `_seq`/`_row_seq`
+    # still break the ties, which is most comparisons.
+    sequence_by=SEQUENCE_SCD1,
     apply_as_deletes=expr("_op = 'D'"),
     except_column_list=["_op"],
     stored_as_scd_type=1,
@@ -354,7 +458,7 @@ dp.create_auto_cdc_flow(
 # differently. Two streams also means two checkpoints, so the full refresh a
 # mapping change forces on this side does not disturb the spine.
 @dp.temporary_view(name="issue_states")
-@dp.expect("state_is_dated", "coalesce(updated_at, _extracted_at) IS NOT NULL")
+@dp.expect_or_drop("sequence_is_dated", SEQUENCE_IS_DATED)
 @expect_observed_at
 def issue_states():
     """The same stream, digested, on its way into the SCD2 flow.
@@ -364,9 +468,13 @@ def issue_states():
     `issue_scd2.tracked_columns`, evaluated as the payload arrives.
 
     The expectation is on the sequence rather than on a business column, because
-    a row whose sequence is NULL is the one failure AUTO CDC cannot report: it
-    would sort ahead of every real state and be silently ignored. It replaces the
-    old `interval_starts` check on the output, and catches the same thing earlier.
+    a row whose sequence cannot be trusted is the one failure AUTO CDC cannot
+    report. It used to be a warning that the sequence was not NULL; it is now a
+    drop, and it tests `updated_at` rather than the coalesce over it. Both changes
+    follow from business time leading the struct: the old check passed on exactly
+    the row that is now dangerous - a payload with no `updated` but an
+    `_extracted_at`, which resolves to the extractor's wall clock and outranks
+    every payload of that issue that comes after it.
     """
     landed = spark.readStream.table(BRONZE_ISSUES).selectExpr(  # noqa: F821
         "_key AS issue_id", "payload", *CDC_AUDIT
@@ -427,7 +535,17 @@ dp.create_auto_cdc_flow(
 # Jira's current answer at read time. A violation here is the signal that the
 # assumption broke; before, the same payload was silently discarded as
 # out-of-order history and there was nothing to see.
-@dp.expect("interval_is_ordered", "valid_to_at IS NULL OR valid_to_at >= valid_from_at")
+# Not `valid_to_at >= valid_from_at`, which this used to assert and which the
+# ordering above now makes unfalsifiable: a record only merges if it sorts after
+# what it replaces, and `order_at` leads, so the interval cannot run backwards.
+# What is still reachable is an interval of zero length - a version that starts
+# and ends at the same instant, which the as-of predicate (closed at the start,
+# open at the end) can never return at any date. `floor_sql` removes the two
+# causes that are configuration; what is left is two genuinely different states
+# sharing one `updated`, which is a denormalised name changing under a re-extract
+# more often than it is anything else. Warn rather than drop: the row is real
+# history and the next version carries the value on.
+@dp.expect("interval_is_nonempty", "valid_to_at IS NULL OR valid_to_at > valid_from_at")
 def issue_scd2():
     """The states table with the interval unwrapped. A projection and nothing else.
 
@@ -438,9 +556,12 @@ def issue_scd2():
     return spark.read.table(ISSUE_SCD2_STATES).selectExpr(  # noqa: F821
         "issue_id",
         *STANDARD,
-        # `__START_AT` and `__END_AT` are the sequence struct, so the timestamp
-        # comes off its first field. An open interval has `__END_AT` NULL, and a
-        # closed one was closed either by the next state or by a tombstone.
+        # `__START_AT` and `__END_AT` are the sequence struct, and the timestamp
+        # comes off the field named `at` - not off a position. That is what lets
+        # the struct order on one field and publish another; reading positionally
+        # here would silently publish `order_at` the day the fields move. An open
+        # interval has `__END_AT` NULL, and a closed one was closed either by the
+        # next state or by a tombstone.
         "`__START_AT`.at AS valid_from_at",
         "`__END_AT`.at AS valid_to_at",
         "`__END_AT` IS NULL AS is_current",

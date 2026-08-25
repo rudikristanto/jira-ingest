@@ -43,6 +43,11 @@ pipeline you run and monitor. The transformation half is explained in full in
 [docs/pipeline.md](docs/pipeline.md) — the four table patterns, refresh
 semantics, and what is safe to prune.
 
+> **Deploying the SCD2 sequencing change?** Read
+> [docs/scd2-sequencing.md](docs/scd2-sequencing.md) first. Both issue tables need
+> a full refresh, a tombstone is now terminal, and one recovery path in §9 no
+> longer works.
+
 ```
                         ┌──────────────────────────────────────────┐
   Jira Cloud            │  Lakeflow job: jira-lakehouse-ingest     │
@@ -332,6 +337,7 @@ happened"; aggregation and the definitions it needs are gold's job.
 | `silver_issue_link` | one directed link | `relationship` reads as a sentence, with the issue as subject |
 | `silver_issue_watcher` | one (issue, watcher) | only fetched when `watchCount > 0` |
 | `silver_audit_records` | newest row per record id | the whole Jira audit log, every category. `is_issue_delete` is what tombstoned an issue. *Extra vs. the managed connector* |
+| `silver_issue_discarded` | one row per issue | issues Jira still returns that neither issue table publishes. Empty in normal operation; a row means a delete resolved to the wrong issue id — see §9 |
 | `silver_field_mapping`, `silver_field_mapping_error` | one row per (canonical field, project, window) | what the mapping resolved to, and what is wrong with it. A field whose Jira id migrated has a row per side of the cutover, so `WHERE is_current_rule` for a single answer |
 | `silver_projects`, `silver_boards`, `silver_sprints`, `silver_project_board`, `silver_project_components`, `silver_version`, `silver_project_categories`, `silver_project_roles`, `silver_project_role_actor`, `silver_project_permissions`, `silver_permission_schemes`, `silver_security_schemes`, `silver_security_level`, `silver_issue_fields`, `silver_issue_types`, `silver_status`, `silver_status_category`, `silver_priority`, `silver_resolutions`, `silver_users`, `silver_user_group`, `silver_application_roles` | full refresh, latest run wins | 22 dimensions from the declarative registry in `specs.py`; each names the fields its own endpoint returns, and keeps `payload` for the rest |
 
@@ -556,10 +562,16 @@ lookup misses. Rare, and it needs both events inside one hour.
 ### After that
 
 **Tombstones** are ordinary landed records with `_op = "D"`, so `apply_as_deletes`
-in `AUTO CDC` turns them into real row removals. Because the sequence is
-extraction order, a tombstone written in error **self-heals**: the next incremental
-run re-lands the issue with a higher sequence and it comes back. That is also what
-restores an issue somebody pulled back out of the project trash.
+in `AUTO CDC` turns them into real row removals. They carry `_event_at` — the
+`created` on the `ISSUE_DELETE` audit record — so the history closes at the instant
+Jira recorded the delete rather than at the instant our sweep noticed it.
+
+Because both flows sequence on **business time**, a tombstone is **terminal**. A
+payload landing afterwards carries the issue's unchanged `updated`, sorts behind
+the tombstone and is discarded. That is right for a real delete — Jira Cloud has
+no restore, so such a payload is a stale search hit — and it is the cost of a
+tombstone written in error, which no longer self-heals and cannot be reset away.
+`silver_issue_discarded` is where those show up; see §9.
 
 A tombstone for an id the table does not hold is a **no-op** — nothing matches,
 nothing is deleted, no error.
@@ -611,6 +623,29 @@ DELETE FROM main.bronze.jira_sync_state WHERE entity = 'issues';
 Then run `jira_lakehouse_ingest`. It re-discovers the origin and works through the
 windows over several runs. The raw tables keep the old records; `AUTO CDC` upserts
 over them, so nothing is lost in the meantime.
+
+**It does not undo a delete.** Both issue flows sequence on business time, and a
+re-read carries the issue's `updated` unchanged — so a payload for a tombstoned
+issue sorts behind its own tombstone and is discarded, on this run and on every
+run after it. That is deliberate: a Jira Cloud delete is permanent, so anything
+arriving after a correct tombstone is a stale search hit. It also means a
+tombstone written against the *wrong* issue id cannot be reset away. See
+**A live issue is missing from silver** below.
+
+**A live issue is missing from silver**
+Jira still returns it, `silver_issue_current` does not publish it. Exactly one
+thing causes that: it was tombstoned by mistake, because an `ISSUE_DELETE` naming
+a key that had moved between issues resolved to this id. Find them:
+```sql
+SELECT issue_id, issue_key, last_landed_at FROM main.silver.silver_issue_discarded;
+```
+Empty in normal operation. To recover, **edit the issue in Jira** — any edit — so
+its `updated` moves past the tombstone; the next run then wins on business time
+and the issue comes back on both tables. Nothing inside the pipeline recovers it:
+a watermark reset, a full refresh and a pipeline restart all replay the same
+unchanged `updated` and converge on the same tombstone. Check
+`stale_candidate` and `ambiguous` in the extract task's audit stats to see how the
+guards are performing.
 
 **Backfill looks stuck**
 Check that the watermark is actually moving:
